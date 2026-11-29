@@ -98,13 +98,11 @@ jobs:
     needs: quality
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
-    # Miri runs one test at a time, and the extended set (mostly KM
-    # handshakes' PBKDF2) outgrew one 45-minute job: every scheduled run was
-    # cancelled from 2026-10-05 on. It runs as parallel nextest processes
-    # split across three jobs instead. On hosted runners the partitions took
-    # 5, 5 and 21 minutes of test time (run 41571914552); the budget is about
-    # twice the slowest.
-    timeout-minutes: 45
+    # Keep the complete extended set in three nextest partitions. After the
+    # handshake suite grew, partitions 1 and 3 were still making progress when
+    # the 45-minute job limit cancelled them (run 45111557684). Give the slow
+    # interpreted crypto tests room to finish without changing test selection.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
