@@ -98,11 +98,10 @@ jobs:
     needs: quality
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
-    # Keep the complete extended set in three nextest partitions. After the
-    # handshake suite grew, partitions 1 and 3 were still making progress when
-    # the 45-minute job limit cancelled them (run 45111557684). Give the slow
-    # interpreted crypto tests room to finish without changing test selection.
-    timeout-minutes: 90
+    # Keep all extended tests in three nextest partitions. On run 46262010376,
+    # partition 1 finished in 64 minutes, but partition 3 was still executing
+    # two encrypted-handshake cases at the 90-minute job limit.
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
