@@ -1915,17 +1915,12 @@ fn service_pool_events(
     }
 }
 
-fn maintain_pool_peers(
+fn collect_pool_promotions(
     peers: &mut srt_transport::advanced::admission::PeerTable,
-    listener: &UdpSocket,
-    start: Instant,
     stream_len: Duration,
 ) -> Vec<SocketAddr> {
-    let now = crate::now_ts(start);
     let mut newly_connected = Vec::new();
     for (peer, p) in peers.iter_direct_for_bench() {
-        p.timers.fire_expired(now, &mut p.conn);
-        let _ = drain_conn_outputs(&mut p.conn, &mut p.timers, listener, *peer, now);
         let mut just_connected = false;
         while let Some(event) = p.conn.poll_event() {
             just_connected |= p.apply_event(&event);
@@ -2053,6 +2048,7 @@ fn run_pool_acceptor(
     let mut admit_batch = RecvBatch::new();
     let mut buf = [0u8; 2048];
     let mut admission_pending = false;
+    let mut outbound = Vec::new();
 
     {
         let mut context = PoolAcceptorContext {
@@ -2100,7 +2096,16 @@ fn run_pool_acceptor(
                 &mut admission_pending,
             );
 
-            let newly_connected = maintain_pool_peers(&mut peers, &listener, start, stream_len);
+            // Drain table-owned INDUCTION replies and all pending peer
+            // packets before moving a connected peer off the listener.
+            let now = crate::now_ts(start);
+            while peers.has_pending_output(now) {
+                peers.poll_outbound(now, &mut outbound);
+                for (peer, packet) in outbound.drain(..) {
+                    let _ = listener.send_to(&packet, peer);
+                }
+            }
+            let newly_connected = collect_pool_promotions(&mut peers, stream_len);
             promote_pool_peers(&mut context, &mut peers, newly_connected);
             maintain_slots(context.slots, start);
         }
