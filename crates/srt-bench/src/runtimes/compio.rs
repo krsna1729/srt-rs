@@ -869,17 +869,12 @@ fn drain_acceptor_inbox(
     }
 }
 
-async fn maintain_acceptor_peers(
+fn collect_acceptor_promotions(
     peers: &mut srt_transport::advanced::admission::PeerTable,
-    listener: &compio::net::UdpSocket,
-    start: Instant,
     stream_len: Duration,
 ) -> Vec<(SocketAddr, Option<GroupExtensionData>)> {
-    let now = crate::now_ts(start);
     let mut relocate = Vec::new();
     for (peer, p) in peers.iter_direct_for_bench() {
-        p.timers.fire_expired(now, &mut p.conn);
-        let _ = drain_pending_outputs(&mut p.conn, &mut p.timers, listener, *peer).await;
         let mut newly_connected = false;
         while let Some(event) = p.conn.poll_event() {
             newly_connected |= p.apply_event(&event);
@@ -1044,6 +1039,7 @@ async fn run_acceptor(
     let connect_deadline = Instant::now() + crate::CONNECT_TIMEOUT;
     let stream_len = Duration::from_secs_f64(cfg.duration_secs);
     let run_deadline = Instant::now() + stream_len + IDLE_GRACE + Duration::from_secs(30);
+    let mut outbound = Vec::new();
 
     {
         let mut context = AcceptorContext {
@@ -1071,8 +1067,16 @@ async fn run_acceptor(
 
             compio::time::sleep(TIMER_TICK).await;
             drain_acceptor_inbox(&inbox_rx, &recycle_tx, &mut peers, &context);
-            let relocations =
-                maintain_acceptor_peers(&mut peers, &listener, start, stream_len).await;
+            // Drain table-owned INDUCTION replies and all pending peer
+            // packets before moving a connected peer off the listener.
+            let now = crate::now_ts(start);
+            while peers.has_pending_output(now) {
+                peers.poll_outbound(now, &mut outbound);
+                for (peer, packet) in outbound.drain(..) {
+                    let BufResult(_, _) = listener.send_to(packet, peer).await;
+                }
+            }
+            let relocations = collect_acceptor_promotions(&mut peers, stream_len);
             apply_acceptor_promotions(&mut context, &mut peers, relocations);
             drain_acceptor_handoffs(&mut context, &mut peers, &handoffs);
         }
@@ -1113,29 +1117,6 @@ async fn run_acceptor(
         first.datapath_queue.merge(inbox_rx.stats());
     }
     stats
-}
-
-async fn drain_pending_outputs(
-    conn: &mut SrtConnection,
-    timers: &mut srt_transport::advanced::driver::ManualTimerStore,
-    listener: &compio::net::UdpSocket,
-    destination: SocketAddr,
-) -> bool {
-    use srt_proto::ConnectionOutput;
-    let now = crate::now_ts(Instant::now());
-    let mut refused = false;
-    while let Some(out) = conn.poll_output().expect("exact-size output materializes") {
-        match out {
-            ConnectionOutput::SendPacket(bytes) => {
-                let BufResult(res, _buf) = listener.send_to(bytes, destination).await;
-                if res.is_err() {
-                    refused = true;
-                }
-            }
-            other => timers.apply_output(&other, now),
-        }
-    }
-    refused
 }
 
 /// Relocate a connection that must move to a different worker: bind a
