@@ -16,7 +16,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::net::UdpSocket;
-use zeroize::Zeroize;
 
 /// Per-connection state for tokio: protocol + async socket + timer deadlines.
 pub struct Conn {
@@ -1605,7 +1604,8 @@ impl Owner {
                 // tracks `PoolOutcome::Queued` through the pool's own
                 // outcome stream; that path is `mio::Owner`'s, which keeps
                 // a real queue.
-                callers: crate::CallerPool::with_queue_capacity(max_in_flight, 0),
+                callers: crate::CallerPool::with_queue_capacity(max_in_flight, 0)
+                    .with_automatic_key_refresh(),
                 recv_batch: RecvBatch::with_capacity(
                     prepared.transport.recv_batch_capacity(),
                     RecvBatch::DEFAULT_BUF_LEN,
@@ -3298,10 +3298,9 @@ fn route_listener_event(
             controls,
             pending_sends,
         ),
-        srt_proto::ConnectionEvent::KeyRefreshNeeded { key_length } => {
-            route_listener_key_refresh(owner, id, key_length, now);
-        }
-        srt_proto::ConnectionEvent::StateChanged(_) | srt_proto::ConnectionEvent::Error(_) => {}
+        srt_proto::ConnectionEvent::StateChanged(_)
+        | srt_proto::ConnectionEvent::KeyRefreshNeeded { .. }
+        | srt_proto::ConnectionEvent::Error(_) => {}
     }
 }
 
@@ -3418,20 +3417,6 @@ fn route_listener_disconnected(
     owner.retire_listener_peer(id);
 }
 
-fn route_listener_key_refresh(
-    owner: &mut Owner,
-    id: crate::LogicalPeerId,
-    key_length: usize,
-    now: Timestamp,
-) {
-    let refreshed = owner
-        .listener_peer_mut(id)
-        .is_some_and(|mut peer| refresh_key(key_length, |sek| peer.provide_new_sek(sek, now)));
-    if !refreshed && let Some(mut peer) = owner.listener_peer_mut(id) {
-        peer.disconnect(now);
-    }
-}
-
 /// Route one caller-side event: fulfill a pending [`Facade::connect`] once
 /// it reaches `Connected`, forward `DataReceived` to its `Session`'s
 /// inbound channel, or retire it and fail any still-pending connect once
@@ -3511,10 +3496,9 @@ fn route_caller_event(
                 pending_sends,
             )
         }
-        srt_proto::ConnectionEvent::KeyRefreshNeeded { key_length } => {
-            route_caller_key_refresh(owner, event.id, key_length, now);
-        }
-        srt_proto::ConnectionEvent::StateChanged(_) | srt_proto::ConnectionEvent::Error(_) => {}
+        srt_proto::ConnectionEvent::StateChanged(_)
+        | srt_proto::ConnectionEvent::KeyRefreshNeeded { .. }
+        | srt_proto::ConnectionEvent::Error(_) => {}
     }
 }
 
@@ -3643,30 +3627,6 @@ fn route_caller_ended(
     }
     clear_caller_session(id, target, caller_inboxes, controls, pending_sends);
     owner.retire_caller(id);
-}
-
-fn route_caller_key_refresh(
-    owner: &mut Owner,
-    id: crate::LogicalCallerId,
-    key_length: usize,
-    now: Timestamp,
-) {
-    let refreshed = owner
-        .caller_mut(id)
-        .is_some_and(|mut caller| refresh_key(key_length, |sek| caller.provide_new_sek(sek, now)));
-    if !refreshed && let Some(mut caller) = owner.caller_mut(id) {
-        caller.disconnect(now);
-    }
-}
-
-fn refresh_key(
-    key_length: usize,
-    provide: impl FnOnce(&[u8]) -> Result<(), srt_proto::Error>,
-) -> bool {
-    let mut sek = vec![0; key_length];
-    let result = getrandom::fill(&mut sek).is_ok() && provide(&sek).is_ok();
-    sek.zeroize();
-    result
 }
 
 /// A managed, ergonomic async facade (A05 checkpoint 1) around [`Owner`]:

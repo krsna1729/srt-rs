@@ -602,6 +602,9 @@ pub struct CryptoContext {
     cipher_mode: CipherMode,
     /// Number of packets encrypted so far.
     encrypted_packet_count: u64,
+    /// Sequence positions skipped by an Owner-managed bonded leg in this
+    /// transmit generation. They count toward nonce space, not KM cadence.
+    skipped_tx_sequences: u64,
     /// KM refresh state.
     km_refresh_state: KmRefreshState,
     /// The next key (generated while pre-announcing).
@@ -772,6 +775,7 @@ impl CryptoContext {
             key_length,
             cipher_mode,
             encrypted_packet_count: 0,
+            skipped_tx_sequences: 0,
             km_refresh_state: KmRefreshState::Idle,
             next_key: None,
             ctr_even: None,
@@ -1100,6 +1104,24 @@ impl CryptoContext {
             && self.encrypted_packet_count >= Self::KM_REFRESH_PERIOD - Self::KM_PRE_ANNOUNCE_PERIOD
     }
 
+    /// A key's nonce is derived from the 31-bit wire sequence number. Count
+    /// every position since the first use of the active transmit generation,
+    /// including gaps, so cycling back to a previously used nonce is impossible.
+    pub(crate) fn has_tx_sequence_space(&self, packets: usize) -> bool {
+        const SEQUENCE_SPACE: u64 = 1 << 31;
+        self.encrypted_packet_count
+            .saturating_add(self.skipped_tx_sequences)
+            .saturating_add(packets as u64)
+            <= SEQUENCE_SPACE
+    }
+
+    pub(crate) fn skip_tx_sequences(&mut self, skipped: u32) {
+        if self.encrypted_packet_count != 0 {
+            self.skipped_tx_sequences =
+                self.skipped_tx_sequences.saturating_add(u64::from(skipped));
+        }
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn set_encrypted_packet_count_for_test(&mut self, count: u64) {
         self.encrypted_packet_count = count;
@@ -1237,6 +1259,7 @@ impl CryptoContext {
         if let Some(next_key) = self.next_key.take() {
             self.current_key = next_key;
             self.encrypted_packet_count = 0;
+            self.skipped_tx_sequences = 0;
             self.km_refresh_state = KmRefreshState::PostAnnounce;
         }
     }

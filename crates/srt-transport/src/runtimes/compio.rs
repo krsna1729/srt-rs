@@ -1867,7 +1867,7 @@ impl OwnerCallerSide {
     ) -> Result<Self, crate::RuntimeBuildError> {
         let mut side = Self {
             sockets: [None, None],
-            pool: crate::CallerPool::new(max_in_flight),
+            pool: crate::CallerPool::new(max_in_flight).with_automatic_key_refresh(),
             transport,
             local_bind,
             connect_config,

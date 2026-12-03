@@ -14,7 +14,7 @@ use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::os::fd::AsRawFd;
 use std::time::Duration;
 
-use srt_proto::crypto::KeyLength;
+use srt_proto::crypto::{CipherMode, KeyLength};
 use srt_proto::handshake::{GroupExtensionData, GroupType, SRTGROUP_MASK};
 use srt_proto::{ConnectionOptions, SrtConnection, Timestamp};
 use zeroize::Zeroize;
@@ -314,12 +314,19 @@ impl Bandwidth {
 
 /// Encryption material for one session.
 ///
-/// Normal callers should provide only a passphrase. Explicit salt and SEK are
-/// deterministic-test/interoperability escape hatches and are never printed.
+/// A caller defaults to AES-256-GCM. Use a unique, randomly generated
+/// passphrase (for example, 32 random bytes encoded as 64 hex characters),
+/// not a human-chosen password. A listener accepts the cipher and key length
+/// in the caller's KM request.
+///
+/// Explicit salt and SEK are deterministic-test/interoperability escape hatches
+/// and are never printed.
 #[derive(Clone, PartialEq, Eq)]
 pub struct EncryptionConfig {
     pub passphrase: String,
     pub key_length: KeyLength,
+    /// `None` uses GCM, or CTR for an explicitly selected AES-192 key.
+    pub cipher_mode: Option<CipherMode>,
     pub explicit_salt: Option<[u8; 16]>,
     pub explicit_sek: Option<Vec<u8>>,
 }
@@ -329,6 +336,7 @@ impl fmt::Debug for EncryptionConfig {
         f.debug_struct("EncryptionConfig")
             .field("passphrase", &"[REDACTED]")
             .field("key_length", &self.key_length)
+            .field("cipher_mode", &self.cipher_mode)
             .field("explicit_salt", &self.explicit_salt.map(|_| "[REDACTED]"))
             .field(
                 "explicit_sek",
@@ -355,7 +363,8 @@ impl EncryptionConfig {
     pub fn new(passphrase: impl Into<String>) -> Self {
         Self {
             passphrase: passphrase.into(),
-            key_length: KeyLength::Aes128,
+            key_length: KeyLength::Aes256,
+            cipher_mode: None,
             explicit_salt: None,
             explicit_sek: None,
         }
@@ -365,6 +374,21 @@ impl EncryptionConfig {
     pub fn key_length(mut self, key_length: KeyLength) -> Self {
         self.key_length = key_length;
         self
+    }
+
+    /// Override the caller's cipher. Use CTR for peers without compatible
+    /// GCM support. GCM requires AES-128 or AES-256.
+    #[must_use]
+    pub fn cipher_mode(mut self, cipher_mode: CipherMode) -> Self {
+        self.cipher_mode = Some(cipher_mode);
+        self
+    }
+
+    fn effective_cipher_mode(&self) -> CipherMode {
+        self.cipher_mode.unwrap_or(match self.key_length {
+            KeyLength::Aes192 => CipherMode::Ctr,
+            KeyLength::Aes128 | KeyLength::Aes256 => CipherMode::Gcm,
+        })
     }
 
     /// Supply deterministic crypto material. Prefer generated material in
@@ -387,6 +411,12 @@ impl EncryptionConfig {
             return Err(ConfigError::new(
                 "session.encryption.passphrase",
                 "must be 10 through 79 bytes for libsrt interoperability",
+            ));
+        }
+        if self.key_length == KeyLength::Aes192 && self.effective_cipher_mode() == CipherMode::Gcm {
+            return Err(ConfigError::new(
+                "session.encryption.cipher_mode",
+                "AES-192 is not supported with GCM mode; use CTR or another key length",
             ));
         }
         if let Some(sek) = &self.explicit_sek
@@ -957,6 +987,8 @@ impl SessionConfig {
             Some(mut encryption) => {
                 self.connection.passphrase = Some(std::mem::take(&mut encryption.passphrase));
                 self.connection.key_length = encryption.key_length;
+                self.connection.cipher_mode = encryption.effective_cipher_mode();
+                self.connection.advertise_listener_key_length = false;
                 self.connection.crypto_salt = encryption.explicit_salt.take();
                 self.connection.crypto_sek = encryption.explicit_sek.take();
             }
@@ -977,6 +1009,7 @@ impl SessionConfig {
             .map(|passphrase| EncryptionConfig {
                 passphrase,
                 key_length: self.connection.key_length,
+                cipher_mode: Some(self.connection.cipher_mode),
                 explicit_salt: self.connection.crypto_salt,
                 explicit_sek: self.connection.crypto_sek.clone(),
             })
@@ -2703,11 +2736,58 @@ mod tests {
     #[test]
     fn encryption_debug_redacts_every_secret() {
         let encryption =
-            EncryptionConfig::new("production-secret").explicit_material([7; 16], vec![9; 16]);
+            EncryptionConfig::new("production-secret").explicit_material([7; 16], vec![9; 32]);
         let debug = format!("{encryption:?}");
         assert!(!debug.contains("production-secret"));
         assert!(!debug.contains("7, 7"));
         assert!(!debug.contains("9, 9"));
+    }
+
+    #[test]
+    fn typed_encryption_defaults_to_aes256_gcm_without_changing_plaintext() {
+        let mut session = SessionConfig::default();
+        assert_eq!(session.resolved_cipher_mode(), None);
+        assert_eq!(session.connection_options().cipher_mode, CipherMode::Ctr);
+        assert_eq!(session.connection_options().key_length, KeyLength::Aes128);
+
+        session.set_encryption(Some(EncryptionConfig::new("test-passphrase")));
+        assert_eq!(session.resolved_cipher_mode(), Some(CipherMode::Gcm));
+        assert_eq!(session.connection_options().key_length, KeyLength::Aes256);
+        assert!(!session.connection_options().advertise_listener_key_length);
+        session.validate().expect("valid default encryption");
+
+        session.set_encryption(None);
+        assert_eq!(session.resolved_cipher_mode(), None);
+        session.validate().expect("plaintext is still valid");
+    }
+
+    #[test]
+    fn typed_encryption_preserves_legacy_ctr_options() {
+        let mut session = SessionConfig::default();
+        for key_length in [KeyLength::Aes128, KeyLength::Aes192, KeyLength::Aes256] {
+            session.set_encryption(Some(
+                EncryptionConfig::new("test-passphrase")
+                    .cipher_mode(CipherMode::Ctr)
+                    .key_length(key_length),
+            ));
+            session.validate().expect("valid CTR key length");
+            assert_eq!(session.resolved_cipher_mode(), Some(CipherMode::Ctr));
+            assert_eq!(session.connection_options().key_length, key_length);
+        }
+
+        let aes192 = EncryptionConfig::new("test-passphrase").key_length(KeyLength::Aes192);
+        session.set_encryption(Some(aes192.clone()));
+        session.validate().expect("AES-192 alone selects CTR");
+        assert_eq!(session.resolved_cipher_mode(), Some(CipherMode::Ctr));
+
+        session.set_encryption(Some(aes192.cipher_mode(CipherMode::Gcm)));
+        assert!(
+            session
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("AES-192")
+        );
     }
 
     #[test]

@@ -1970,31 +1970,35 @@ fn rust_gcm_caller_sends_to_libsrt_listener() {
     }
 
     let payload = test_payload();
-    let gcm_caller = LiveOptions {
-        encryption: Some(("interop-passphrase", KeyLength::Aes128)),
-        cipher_mode: CipherMode::Gcm,
-        ..Default::default()
-    };
-    let gcm_listener = LiveOptions {
-        encryption: Some(("interop-passphrase", KeyLength::Aes128)),
-        ..Default::default()
-    };
-    let (result, output) =
-        send_to_libsrt_listener(&payload, gcm_caller, gcm_listener, Duration::from_secs(10));
-    assert!(
-        result.connected,
-        "Rust GCM caller never reached Connected: {:?}",
-        result.events
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success(),
-        "libsrt GCM listener failed: {stderr}"
-    );
-    assert_eq!(
-        output.stdout, payload,
-        "libsrt did not decrypt Rust GCM caller's payload"
-    );
+    for key_length in [KeyLength::Aes128, KeyLength::Aes256] {
+        let gcm_caller = LiveOptions {
+            encryption: Some(("interop-passphrase", key_length)),
+            cipher_mode: CipherMode::Gcm,
+            ..Default::default()
+        };
+        // libsrt AUTO reads the cipher from KMREQ. Match PBKEYLEN so the
+        // responder's advertised preference doesn't replace the test key size.
+        let gcm_listener = LiveOptions {
+            encryption: Some(("interop-passphrase", key_length)),
+            ..Default::default()
+        };
+        let (result, output) =
+            send_to_libsrt_listener(&payload, gcm_caller, gcm_listener, Duration::from_secs(10));
+        assert!(
+            result.connected,
+            "Rust GCM {key_length:?} caller never reached Connected: {:?}",
+            result.events
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "libsrt GCM {key_length:?} listener failed: {stderr}"
+        );
+        assert_eq!(
+            output.stdout, payload,
+            "libsrt did not decrypt Rust GCM {key_length:?} caller's payload"
+        );
+    }
 }
 
 /// AES-GCM interop (reverse): libsrt caller encrypts with GCM, Rust listener decrypts.

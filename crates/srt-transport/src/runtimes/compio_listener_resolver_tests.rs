@@ -2,8 +2,7 @@
 //! (`Owner::listen_with_resolver`): per-StreamID crypto/latency/authorization,
 //! Reject, bounded Defer, resolver-invocation bounds, and the listener-owned
 //! receiving-group identity. Every case drives real UDP sockets through Owner
-//! RX with synthetic timestamps; nothing calls `PeerTable` directly except the
-//! bounded-TTL prune, which mirrors the existing caller-table Defer test.
+//! RX with synthetic timestamps, including static caller/listener encryption.
 
 use super::*;
 use crate::caller::LogicalCallerState;
@@ -201,6 +200,150 @@ async fn connect_direct(
     )
     .await;
     (caller, id, connected_at)
+}
+
+#[test]
+fn owner_rotates_caller_and_listener_keys_without_polling_app_events() {
+    use srt_proto::ConnectionEvent;
+    use srt_proto::crypto::{CipherMode, CryptoContext, KeyLength};
+
+    let runtime = compio::runtime::Runtime::new().expect("compio runtime builds");
+    runtime.block_on(async {
+        let listener_config = crate::ListenerConfig::builder("127.0.0.1:0".parse().unwrap())
+            .topology(crate::ListenerTopology::PerPort)
+            .encryption(crate::EncryptionConfig::new(PASS_A))
+            .build()
+            .expect("listener config");
+        let mut listener = Owner::new(64);
+        listener.listen(&listener_config).expect("listen");
+        let addr = listener.listener_local_addr().expect("listener address");
+
+        for (start, encryption, gcm_overhead) in [
+            (0, crate::EncryptionConfig::new(PASS_A), 16),
+            (
+                2_000_000,
+                crate::EncryptionConfig::new(PASS_A)
+                    .cipher_mode(CipherMode::Ctr)
+                    .key_length(KeyLength::Aes192)
+                    .explicit_material([7; 16], vec![9; 24]),
+                0,
+            ),
+        ] {
+            let caller_config = CallerConfig::builder(addr)
+                .ownership(crate::SocketOwnership::Shared)
+                .encryption(encryption)
+                .build()
+                .expect("caller config");
+            let mut caller = Owner::new(64);
+            let caller_id = admitted(
+                caller
+                    .connect(&caller_config, Timestamp::from_micros(start))
+                    .expect("connect"),
+            );
+            let mut peer = None;
+            let mut listener_events = Vec::new();
+            let up = pump(
+                &mut [&mut listener, &mut caller],
+                start + 1_000,
+                100,
+                |owners, _| {
+                    owners[0].poll_listener_events(&mut listener_events);
+                    for event in &listener_events {
+                        if matches!(event.event, ConnectionEvent::Connected) {
+                            peer = Some((event.logical_peer, event.representative_peer));
+                        }
+                    }
+                    peer.is_some()
+                        && owners[1]
+                            .logical_caller_mut(&caller_id)
+                            .is_some_and(|mut caller| caller.can_send())
+                },
+            )
+            .await;
+            let (peer_id, peer_addr) = peer.expect("encrypted session connected");
+            let table = &mut listener.listener.as_mut().unwrap().table;
+            let slot = table
+                .peer_slot_index_for_test(peer_addr)
+                .expect("peer slot");
+            let listener_conn = &mut table.direct_peer_mut_for_test(slot).unwrap().conn;
+            let caller_conn = caller
+                .caller
+                .as_mut()
+                .unwrap()
+                .pool
+                .table_mut()
+                .direct_connection_mut_for_test(&caller_id)
+                .unwrap();
+            for conn in [caller_conn, listener_conn] {
+                assert_eq!(conn.effective_max_payload_size(), 1456 - gcm_overhead);
+                conn.seed_encrypted_packet_count_for_test(CryptoContext::KM_REFRESH_PERIOD - 2)
+                    .expect("seed refresh threshold");
+            }
+
+            let caller_km = caller.tx_class_totals().km;
+            let listener_km = listener.tx_class_totals().km;
+            let send = |caller: &mut Owner, listener: &mut Owner, micros, payload| {
+                let now = Timestamp::from_micros(micros);
+                caller
+                    .logical_caller_mut(&caller_id)
+                    .unwrap()
+                    .send_shared(Bytes::from_static(payload), now)
+                    .expect("caller sends");
+                listener
+                    .listener_peer_mut(peer_id)
+                    .unwrap()
+                    .send_shared(Bytes::from_static(payload), now)
+                    .expect("listener sends");
+            };
+            send(&mut caller, &mut listener, up + 1_000, b"pre-announce");
+            let mut exchanged = false;
+            let now = pump(
+                &mut [&mut listener, &mut caller],
+                up + 1_000,
+                80,
+                |owners, _| {
+                    exchanged = owners[0].tx_class_totals().km >= listener_km + 2
+                        && owners[1].tx_class_totals().km >= caller_km + 2;
+                    exchanged
+                },
+            )
+            .await;
+            assert!(exchanged, "both directions must send a KMREQ and KMRSP");
+
+            // Give the submitted responses another service turn before the
+            // next admission reaches the key-switch boundary.
+            let now = pump(&mut [&mut listener, &mut caller], now + 1_000, 4, |_, _| {
+                false
+            })
+            .await;
+            send(&mut caller, &mut listener, now + 1_000, b"switch");
+            let payload: &'static [u8] = b"after rotation";
+            send(&mut caller, &mut listener, now + 2_000, payload);
+            let (mut from_caller, mut from_listener) = (false, false);
+            let mut caller_events = Vec::new();
+            pump(
+                &mut [&mut listener, &mut caller],
+                now + 2_000,
+                100,
+                |owners, _| {
+                    owners[0].poll_listener_events(&mut listener_events);
+                    owners[1].poll_caller_events(&mut caller_events);
+                    let got_payload = |event: &ConnectionEvent| match event {
+                        ConnectionEvent::DataReceived { payload: got, .. } => got.eq(payload),
+                        _ => false,
+                    };
+                    from_caller |= listener_events.iter().any(|e| got_payload(&e.event));
+                    from_listener |= caller_events.iter().any(|e| got_payload(&e.event));
+                    from_caller && from_listener
+                },
+            )
+            .await;
+            assert!(
+                from_caller && from_listener,
+                "both directions deliver after refresh"
+            );
+        }
+    });
 }
 
 /// First synthetic time the listener sees `payload` after `send_at`.

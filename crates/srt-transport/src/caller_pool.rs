@@ -216,6 +216,7 @@ fn config_error(error: crate::ConfigError) -> srt_proto::Error {
 
 pub struct CallerPool {
     callers: CallerTable,
+    automatic_key_refresh: bool,
     max_in_flight: usize,
     /// Deadline (protocol micros) for each admitted attempt that has not
     /// yet reached `Connected`, computed at admission from that request's own
@@ -254,6 +255,7 @@ impl CallerPool {
         let queue_capacity = queue_capacity.min(MAX_CALLER_POOL_QUEUE);
         Self {
             callers: CallerTable::with_max_callers(max_in_flight.max(DEFAULT_MAX_CALLERS)),
+            automatic_key_refresh: false,
             max_in_flight,
             in_flight: HashMap::new(),
             deadlines: BTreeSet::new(),
@@ -269,6 +271,15 @@ impl CallerPool {
             failed: 0,
             cancelled: 0,
         }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(feature = "compio", feature = "mio", feature = "tokio")
+    ))]
+    pub(crate) fn with_automatic_key_refresh(mut self) -> Self {
+        self.automatic_key_refresh = true;
+        self
     }
 
     /// Immutable access to the underlying table, for read-only operations
@@ -463,9 +474,17 @@ impl CallerPool {
         // counts), with saturating arithmetic.
         let attempt_micros =
             u64::try_from(request.attempt_deadline().as_micros()).unwrap_or(u64::MAX);
+        let automatic_key_refresh = self.automatic_key_refresh;
+        let new_connection = |prepared: &PreparedCaller| {
+            let mut connection = prepared.connection(now).map_err(config_error)?;
+            if automatic_key_refresh {
+                connection.enable_automatic_key_refresh();
+            }
+            Ok::<_, srt_proto::Error>(connection)
+        };
         let id = match request {
             PoolRequest::Direct(prepared) => {
-                let connection = prepared.connection(now).map_err(config_error)?;
+                let connection = new_connection(&prepared)?;
                 self.callers
                     .add_direct(CallerLeg::new(prepared.remote, connection))?
             }
@@ -475,7 +494,7 @@ impl CallerPool {
                 // route or bookkeeping behind.
                 let mut legs = Vec::with_capacity(prepared.legs.len());
                 for leg in &prepared.legs {
-                    let connection = leg.caller.connection(now).map_err(config_error)?;
+                    let connection = new_connection(&leg.caller)?;
                     legs.push(CallerGroupLeg::new(
                         leg.member_id,
                         leg.weight,

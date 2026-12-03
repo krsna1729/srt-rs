@@ -30,14 +30,20 @@ of that tenant credential during KM, but authorization decisions should be
 confirmed or bound to an authenticated protocol inside the SRT payload when
 identity matters.
 
-SRT's standard passphrase mode provides confidentiality using AES-CTR and key
-exchange compatibility with libsrt. It does **not** provide cryptographic
-integrity or peer authentication: ciphertext is malleable, and possession of a
-shared passphrase is not an identity. Use a strong unique passphrase, protect
-the surrounding network where integrity matters, and put an authenticated
-protocol inside the SRT payload when tamper detection or endpoint identity is
-required. Never reuse an explicitly supplied salt/SEK pair across sessions.
-Callers that omit them use fresh operating-system randomness.
+New encrypted callers configured with `EncryptionConfig::new` default to
+AES-256-GCM. GCM authenticates DATA but does not establish endpoint identity
+or provide forward secrecy. A listener takes the cipher and key length from
+the caller's KM request; a raw listener can advertise a key-length preference
+in INDUCTION. AES-CTR remains available for legacy peers, but is malleable
+and provides no cryptographic integrity. For peer identity or a stronger
+security boundary, use an authenticated protocol inside the SRT payload.
+
+Generate a distinct high-entropy passphrase for each trust domain, for example
+`openssl rand -hex 32` (64 ASCII characters within SRT's 10–79 byte limit).
+Do not use a human-chosen password: SRT's fixed PBKDF2-HMAC-SHA1 cost permits
+offline guesses against captured key material. AES-256 alone does not make
+the passphrase exchange post-quantum secure. Never reuse an explicitly
+supplied salt/SEK pair across sessions; omitted material uses fresh OS randomness.
 The layered transport facade likewise generates nonzero socket IDs and initial
 sequence numbers unless raw `ConnectionOptions` explicitly override them.
 

@@ -675,7 +675,7 @@ impl Owner {
             let max_in_flight = prepared.connect.max_in_flight;
             self.caller = Some(OwnerCallerSide {
                 socket,
-                callers: crate::CallerPool::new(max_in_flight),
+                callers: crate::CallerPool::new(max_in_flight).with_automatic_key_refresh(),
                 recv_batch: crate::RecvBatch::with_capacity(
                     prepared.transport.recv_batch_capacity(),
                     crate::RecvBatch::DEFAULT_BUF_LEN,

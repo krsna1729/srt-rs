@@ -354,7 +354,7 @@ session.set_bandwidth(Bandwidth::BitsPerSecond(
 //     input: NonZeroU64::new(8_000_000).unwrap(),
 //     overhead_percent: 25,
 // });
-session.set_encryption(Some(EncryptionConfig::new("production secret")));
+session.set_encryption(Some(EncryptionConfig::new(std::env::var("SRT_PASSPHRASE")?)));
 session.set_stream_id(Some("publish/live".to_owned()));
 
 let listener = ListenerConfig::builder("0.0.0.0:9000".parse()?)
@@ -383,6 +383,26 @@ let admission = runtime_listener.prepared.admission_options();
 
 Input-relative overhead must be 5 through 100 percent. `ProtocolDefault` and
 the `BytesPerSecond`/`BitsPerSecond` variants retain fixed `MAXBW` behavior.
+
+Encryption is opt-in. A typed `EncryptionConfig::new` caller proposes
+AES-256-GCM; a typed listener uses the caller's KM request to select its cipher
+and key size. An explicitly advertised listener key length can override the
+caller's proposed size. GCM interop needs a compatible SRT 1.5.4+ peer; libsrt
+1.5.x also needs an AEAD-enabled build (`ENABLE_AEAD_API_PREVIEW` with
+OpenSSL-EVP or Botan). For CTR-only peers, select `.cipher_mode(CipherMode::Ctr)`
+and the desired `.key_length(...)` using the enums in `srt_proto::crypto`.
+GCM supports AES-128 and AES-256, not AES-192; selecting AES-192 without an
+explicit cipher selects CTR. Raw `ConnectionOptions` keep their AES-128-CTR
+defaults and listener key-length advertisement.
+
+Generate each passphrase with a CSPRNG (for example `openssl rand -hex 32`)
+and distribute it as a secret; SRT requires 10–79 bytes but length alone is
+not a strength measure. See [security guidance](../../SECURITY.md).
+
+The Compio, Mio and Tokio Owners refresh each encrypted connection's transmit
+key in either role without waiting for the application to poll events. Raw
+drivers must still answer `KeyRefreshNeeded` with a fresh key unless they opt
+into `SrtConnection::enable_automatic_key_refresh`.
 
 ### Per-StreamID listener policy
 
