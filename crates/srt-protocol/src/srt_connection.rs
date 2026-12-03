@@ -3489,6 +3489,15 @@ impl SrtConnection {
         Ok(())
     }
 
+    /// Transmit-key refresh progress, or `None` without encryption.
+    ///
+    /// Available only with the opt-in `test-support` feature, so a runtime
+    /// test can prove which layer starts a rotation.
+    #[cfg(feature = "test-support")]
+    pub fn km_refresh_state_for_test(&self) -> Option<crate::crypto_impl::KmRefreshState> {
+        self.crypto.as_ref().map(|crypto| crypto.km_refresh_state())
+    }
+
     // ========================================================================
     // Private methods
     // ========================================================================
