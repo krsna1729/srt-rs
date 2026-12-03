@@ -270,7 +270,7 @@ impl std::fmt::Debug for SrtGroup {
             .field("group_id", &self.group_id)
             .field("mode", &self.mode)
             .field("peer_group_id", &self.peer_group_id)
-            .field("members", &self.members)
+            .field("member_count", &self.members.len())
             .finish_non_exhaustive()
     }
 }

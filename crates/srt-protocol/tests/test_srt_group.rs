@@ -31,6 +31,27 @@ fn group_member_limit_is_enforced() {
     assert_eq!(group.members().len(), srt_proto::MAX_GROUP_MEMBERS);
 }
 
+#[test]
+fn group_debug_counts_members_without_listing_them() {
+    let mut group = SrtGroup::new(0x4000_0100, GroupMode::Broadcast).unwrap();
+    for member_id in 0..2 {
+        group
+            .add_member(
+                member_id,
+                1,
+                SrtConnection::new_caller(ConnectionOptions::default()),
+            )
+            .unwrap();
+    }
+    for debug in [
+        format!("{group:?}"),
+        format!("{:?}", group.into_retirement()),
+    ] {
+        assert!(debug.contains("member_count: 2"));
+        assert!(!debug.contains("SrtGroupMember"));
+    }
+}
+
 fn transfer(caller: &mut SrtConnection, listener: &mut SrtConnection, now: Timestamp) {
     while let Some(output) = caller.poll_output().unwrap() {
         if let ConnectionOutput::SendPacket(packet) = output {
