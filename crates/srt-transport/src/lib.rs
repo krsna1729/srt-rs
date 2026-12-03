@@ -302,7 +302,7 @@ pub(crate) use admission::{
     LogicalPeerId, LogicalPeerMut, LogicalPeerStats, NewlyConnectedPeer, PeerTable,
     PeerTableConfig, RejectionReason, RemovedLogicalPeer, RemovedPeerLeg, is_ordered_close,
 };
-#[cfg(any(feature = "mio", feature = "tokio"))]
+#[cfg(feature = "tokio")]
 pub(crate) use batch::destined_send_limit;
 pub(crate) use batch::drain_recv_fd_with_capacity;
 #[cfg(feature = "mio")]
