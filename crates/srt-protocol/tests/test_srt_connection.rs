@@ -204,6 +204,19 @@ fn connection_options_debug_redacts_secret_material() {
     assert_eq!(debug.matches("[REDACTED]").count(), 2);
 }
 
+#[test]
+fn connection_debug_omits_private_configuration() {
+    let conn = SrtConnection::new_caller(ConnectionOptions {
+        passphrase: Some("do-not-log-this-passphrase".to_string()),
+        stream_id: Some("do-not-log-this-stream-id".to_string()),
+        ..Default::default()
+    });
+    let debug = format!("{conn:?}");
+    assert!(debug.contains("role: Caller"));
+    assert!(!debug.contains("do-not-log-this-passphrase"));
+    assert!(!debug.contains("do-not-log-this-stream-id"));
+}
+
 /// イベントから受信データを収集
 fn collect_received_data(conn: &mut SrtConnection) -> Vec<Vec<u8>> {
     let mut data = Vec::new();

@@ -958,6 +958,17 @@ pub struct SrtConnection {
     wire_checker: Option<Box<crate::test_support::wire_checker::WireChecker>>,
 }
 
+/// Identity and lifecycle only: the buffers and queues are too large to print.
+impl std::fmt::Debug for SrtConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SrtConnection")
+            .field("role", &self.role)
+            .field("state", &self.state)
+            .field("peer_socket_id", &self.peer_socket_id)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Drop for SrtConnection {
     fn drop(&mut self) {
         self.clear_config_secrets();
