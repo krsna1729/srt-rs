@@ -6,8 +6,11 @@
 //! [`SessionConfig`] exposes the underlying protocol options directly.
 
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::net::SocketAddr;
+#[cfg(target_os = "linux")]
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, UdpSocket};
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
+#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::time::Duration;
 
@@ -16,15 +19,76 @@ use srt_proto::handshake::{GroupExtensionData, GroupType, SRTGROUP_MASK};
 use srt_proto::{ConnectionOptions, SrtConnection, Timestamp};
 use zeroize::Zeroize;
 
+#[cfg(target_os = "linux")]
+use crate::set_sock_bufs;
 use crate::{
     AdmissionOptions, BondedInputPolicy, MAX_DENSE_SLOTS, OutputDrainBudget, PeerTable,
-    PeerTableConfig, RecvBatch, RecvBudget, SOCK_BUF_BYTES, set_sock_bufs,
+    PeerTableConfig,
 };
 
 const DEFAULT_MESSAGE_PAYLOAD: usize = 1_316;
 const DEFAULT_CONNECT_DEADLINE: Duration = Duration::from_secs(15);
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_BATCH_SIZE: usize = 32;
+pub(crate) const DEFAULT_RECV_BATCH_CAPACITY: usize = 32;
+pub(crate) const MAX_RECV_BATCH_CAPACITY: usize = 1024;
+/// Default requested socket buffer size. On Linux the kernel doubles and
+/// clamps the request, so the granted size can be smaller.
+pub const SOCK_BUF_BYTES: usize = 16 << 20;
+
+/// Per-wake bound on batched receive so a busy socket cannot starve
+/// timers and sibling work. Both fields are enforced exactly (T02): a
+/// drain never performs more than `max_rounds` `recvmmsg` calls, never
+/// feeds more than `max_datagrams` datagrams to the protocol, and a
+/// `recvmmsg` call itself never asks the kernel for more than the
+/// remaining datagram budget. `0` in either field means "do no receive
+/// work this call" -- not "at least one", so a caller that genuinely
+/// wants to pause receiving gets that, truthfully, rather than a silently
+/// forced minimum.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecvBudget {
+    /// Maximum number of `recvmmsg` syscalls. `0` performs none.
+    pub max_rounds: usize,
+    /// Maximum number of (non-truncated) datagrams fed to the protocol.
+    /// `0` feeds none.
+    pub max_datagrams: usize,
+}
+
+impl RecvBudget {
+    #[must_use]
+    pub const fn new(max_rounds: usize, max_datagrams: usize) -> Self {
+        Self {
+            max_rounds,
+            max_datagrams,
+        }
+    }
+
+    /// One readiness visit expressed as receive rounds of 32 datagrams.
+    #[must_use]
+    pub const fn from_rounds(rounds: usize) -> Self {
+        Self::new(rounds, rounds.saturating_mul(DEFAULT_RECV_BATCH_CAPACITY))
+    }
+
+    /// Build a budget for a datagram quantum using the actual receive batch
+    /// capacity. The syscall count is derived, so batching and non-batching
+    /// paths expose the same maximum number of datagrams to the protocol.
+    #[must_use]
+    pub const fn for_datagrams(max_datagrams: usize, batch_capacity: usize) -> Self {
+        let capacity = if batch_capacity == 0 {
+            1
+        } else {
+            batch_capacity
+        };
+        let rounds = max_datagrams.saturating_add(capacity.saturating_sub(1)) / capacity;
+        Self::new(rounds, max_datagrams)
+    }
+}
+
+impl Default for RecvBudget {
+    fn default() -> Self {
+        Self::from_rounds(2)
+    }
+}
 
 /// A configuration error found before sockets or protocol state are created.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1618,10 +1682,10 @@ impl TransportConfig {
                     "the selected runtime adapter has no batched receive implementation",
                 ))
             }
-            BatchingPolicy::MaxDatagrams(count) if count.get() > RecvBatch::MAX_CAPACITY => {
+            BatchingPolicy::MaxDatagrams(count) if count.get() > MAX_RECV_BATCH_CAPACITY => {
                 Err(ConfigError::new(
                     "transport.batching",
-                    format!("must not exceed {} datagrams", RecvBatch::MAX_CAPACITY),
+                    format!("must not exceed {MAX_RECV_BATCH_CAPACITY} datagrams"),
                 ))
             }
             BatchingPolicy::MaxDatagrams(count) => Ok(Some(count)),
@@ -1638,7 +1702,7 @@ impl TransportConfig {
             SocketBufferConfig::Auto if shared_listener => SOCK_BUF_BYTES,
             SocketBufferConfig::Auto => 0,
         };
-        if socket_buffer_bytes > libc::c_int::MAX as usize {
+        if socket_buffer_bytes > i32::MAX as usize {
             return Err(ConfigError::new(
                 "transport.socket_buffers",
                 "exceeds the OS socket-option range",
@@ -1687,8 +1751,7 @@ pub struct ResolvedTransportConfig {
     pub recv_budget: RecvBudget,
     /// `false` (Shared) forces `promotion == Never` above and socket-ID
     /// demux; callers must not `connect()` a socket built for this plan
-    /// (K01). [`PreparedCaller::bind_socket`] and
-    /// [`PreparedListener::bind_sockets`] already honor this.
+    /// (K01). The Linux socket-binding helpers honor this plan.
     pub exclusive: bool,
     /// See [`TransportConfig::receive_timestamps`].
     pub receive_timestamps: bool,
@@ -2042,7 +2105,7 @@ impl CallerBuilder {
     }
 
     /// Which side owns the UDP 4-tuple (K01). Defaults to `Exclusive`; see
-    /// [`PreparedCaller::bind_socket`] for what `Shared` does and does not
+    /// the Linux caller socket bind for what `Shared` does and does not
     /// give you out of the box.
     #[must_use]
     pub fn ownership(mut self, ownership: SocketOwnership) -> Self {
@@ -2191,6 +2254,7 @@ impl PreparedListener {
 
     /// Bind all ingress sockets described by the resolved topology. SharedPool
     /// advances the port for each listener; reuseport variants share one addr.
+    #[cfg(target_os = "linux")]
     pub fn bind_sockets(&self) -> std::io::Result<Vec<UdpSocket>> {
         let count = self.transport.topology.listener_socket_count().get();
         let reuse_port = self.transport.topology.uses_reuse_port();
@@ -2229,6 +2293,7 @@ impl PreparedListener {
     /// the socket of a single Owner in a multi-Owner layout (one reuseport
     /// group member, or one port of a shared pool), whose sibling Owners bind
     /// their own sockets on their own threads.
+    #[cfg(target_os = "linux")]
     pub fn bind_owner_socket(&self, address: SocketAddr) -> std::io::Result<UdpSocket> {
         bind_udp(
             address,
@@ -2466,6 +2531,7 @@ impl PreparedCaller {
     /// unconnected `Shared` caller socket themselves; a `Shared` caller
     /// needs a custom driver using `send_to`, the same pattern this
     /// crate's listener side already uses for its own unconnected sockets.
+    #[cfg(target_os = "linux")]
     pub fn bind_socket(&self) -> std::io::Result<UdpSocket> {
         let local = self
             .local_bind
@@ -2500,6 +2566,7 @@ impl PreparedCaller {
 /// `SO_REUSEPORT` group at `address`, `connect()`ed to `peer` so the kernel
 /// delivers that 4-tuple to it alone. The listener side drains it zero-copy,
 /// so it takes `receive_gro` too.
+#[cfg(target_os = "linux")]
 pub(crate) fn bind_promoted_socket(
     address: SocketAddr,
     transport: &ResolvedTransportConfig,
@@ -2513,6 +2580,7 @@ pub(crate) fn bind_promoted_socket(
     Ok(socket)
 }
 
+#[cfg(target_os = "linux")]
 fn bind_udp(
     address: SocketAddr,
     reuse_port: bool,
@@ -2536,6 +2604,7 @@ fn bind_udp(
     Ok(socket.into())
 }
 
+#[cfg(target_os = "linux")]
 fn unspecified_for(remote: SocketAddr) -> SocketAddr {
     match remote.ip() {
         IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
@@ -2765,7 +2834,7 @@ mod tests {
                 listeners: WorkerCount::Count(NonZeroUsize::MIN),
             },
             batching: BatchingPolicy::MaxDatagrams(
-                NonZeroUsize::new(RecvBatch::MAX_CAPACITY + 1).expect("non-zero batch capacity"),
+                NonZeroUsize::new(MAX_RECV_BATCH_CAPACITY + 1).expect("non-zero batch capacity"),
             ),
             ..TransportConfig::default()
         };
@@ -3023,6 +3092,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn reuseport_ephemeral_bind_keeps_every_acceptor_on_one_port() {
         let mut listener = ListenerConfig::builder(address(0)).into_config();
@@ -3040,6 +3110,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn opted_in_listener_sockets_stamp_arrivals() {
         use std::os::fd::AsRawFd;
@@ -3066,6 +3137,7 @@ mod tests {
         assert!(!stamped(RuntimeFlavor::Tokio, false));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn prepared_caller_binds_and_connects_standard_socket() {
         let receiver = UdpSocket::bind(address(0)).expect("receiver");
@@ -3127,6 +3199,7 @@ mod tests {
     /// `resolve()`'s whole Shared+promotion safety guarantee assumes this
     /// socket stays free to receive from (and, for a custom send_to-based
     /// driver, send to) more than just `remote`.
+    #[cfg(target_os = "linux")]
     #[test]
     fn prepared_caller_leaves_shared_socket_unconnected() {
         let receiver = UdpSocket::bind(address(0)).expect("receiver");

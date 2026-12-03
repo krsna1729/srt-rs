@@ -17,20 +17,19 @@ srt_proto = { package = "srt-proto", version = "=0.1.0", path = "../srt-protocol
 # checks), so mechanism depends on policy. Acyclic: lifecycle depends only
 # on the protocol crate and never on this one.
 srt-lifecycle = { version = "=0.1.0", path = "../srt-lifecycle" }
-# Unconditional: `bind_reuseport`/`set_sock_bufs`/`recvmsg_batch` in the
-# shared-utilities section are raw fd/libc mechanics with no runtime
-# dependency, usable by any adapter's ingress strategy (batched admission,
-# SO_REUSEPORT sharing) -- not gated behind any one runtime's feature.
-libc = "0.2"
-# "all" gates set_reuse_port -- explicit here rather than relying on
-# transitive feature unification from a runtime dependency that happens
-# to also pull in socket2/all (e.g. mio).
-socket2 = { version = "0.6", features = ["all"] }
 getrandom = "0.4"
 # `BytesRecvBatch`: datagrams received straight into refcounted chunks, so a
 # DATA payload is a zero-copy slice (`SrtConnection::feed_recv_bytes`).
 bytes = "1"
 zeroize = "1.8"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Raw fd helpers are Linux-only, but independent of the runtime features.
+libc = "0.2"
+# "all" gates set_reuse_port -- explicit here rather than relying on
+# transitive feature unification from a runtime dependency that happens
+# to also pull in socket2/all (e.g. mio).
+socket2 = { version = "0.6", features = ["all"] }
 
 # Runtime-specific dependencies (optional, feature-gated)
 mio = { version = "1", features = ["os-poll", "net"], optional = true }

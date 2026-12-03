@@ -5931,6 +5931,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn recvmsg_batch_rejects_mismatched_slices() {
         let mut bufs = (0..2).map(|_| Vec::with_capacity(64)).collect::<Vec<_>>();
@@ -5948,6 +5949,7 @@ mod tests {
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn recvmsg_batch_accepts_an_empty_batch_without_touching_the_fd() {
         assert_eq!(
@@ -6032,7 +6034,7 @@ mod tests {
             std::io::ErrorKind::InvalidInput
         );
         config.output_drain.max_packets = 1;
-        config.socket_buffer_bytes = libc::c_int::MAX as usize + 1;
+        config.socket_buffer_bytes = i32::MAX as usize + 1;
         assert_eq!(
             config.validate().unwrap_err().kind(),
             std::io::ErrorKind::InvalidInput

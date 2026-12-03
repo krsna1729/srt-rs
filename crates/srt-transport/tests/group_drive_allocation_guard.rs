@@ -1,3 +1,5 @@
+#![cfg(target_os = "linux")]
+
 //! Allocation-guard regression test for `GroupConn::drive` (D02, Opus
 //! review).
 //!

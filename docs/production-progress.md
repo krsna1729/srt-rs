@@ -567,9 +567,9 @@ receive path (`feed_recv_bytes`, reached from `feed_established_direct_bytes` in
 the listener table), a retained payload is a frozen `Bytes` slice of a
 `BytesRecvBatch` chunk of `DEFAULT_CHUNK_SLOTS * slot_len`, 128 * 2,048 = 256 KiB,
 so one retained packet pins its whole chunk, about 177 times its 1,484-byte
-reservation charge when a peer interleaves discarded datagrams. That gap stays
-open and is now written down; closing it needs copy-on-retain for packets held out
-of order or in the future [INFERENCE: design suggestion].
+reservation charge. The readiness receive drain now bounds that backing
+allocation to 8 KiB; see the current bound in `docs/owner-contract.md`.
+
 ## Per-entry work audit and the discarded-datagram budget hole (2026-10-15)
 
 The earlier review asked for a per-entry invariant: for every packet input, timer,

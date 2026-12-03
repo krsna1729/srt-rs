@@ -6,7 +6,7 @@
 //! implementation in `runtimes/tokio.rs`, which has its own, separately
 //! written `report.legs.clear()` fix and so needs its own proof, not just
 //! an inference from the generic implementation's test passing.
-#![cfg(feature = "tokio")]
+#![cfg(all(target_os = "linux", feature = "tokio"))]
 
 use srt_proto::handshake::GroupType;
 use srt_proto::{ConnectionOutput, SrtConnection, Timestamp};

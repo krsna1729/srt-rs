@@ -2,8 +2,12 @@
 
 Application-facing configuration and adapter plumbing between
 [`srt-protocol`](../srt-protocol) (sans-I/O) and runtime-specific I/O.
-Runtime adapters are feature-gated; the configuration, admission, socket
-preparation, and lifecycle surfaces are runtime-neutral.
+The session tables (`advanced::admission::PeerTable` and
+`advanced::caller::CallerTable`), configuration, and driver budgets are
+portable and run without the built-in I/O adapters. On non-Linux targets,
+supply your own sockets, event loop and clock. The built-in runtime
+adapters, socket-binding methods, `advanced::native_io` and
+`advanced::platform` are Linux-only.
 
 ## Which adapter shape an application builds against
 
@@ -16,7 +20,7 @@ deployment needs per SRT destination:
 | `tokio` | `tokio::Conn`, and the managed `tokio::Facade` | `tokio::Owner` |
 | `compio` | `compio::Conn` — simple endpoint / interop API | **`compio::Owner`** |
 
-`Mio` and `Tokio` are the portability/reference adapters. `Compio` is the
+`Mio` and `Tokio` are the reference adapters. `Compio` is the
 production high-density substrate, and its two shapes are not
 interchangeable:
 
@@ -161,7 +165,7 @@ budget, and snapshot surface. Custom owners should use the explicit
 are implementation details and are available only through the
 `bench-internals` `test_support` module.
 
-1. **Shared utilities** (always compiled, no runtime deps)
+1. **Shared utilities** (no runtime deps; socket and wait helpers are Linux-only)
    - `ManualTimerStore` — a fixed `[Option<Timestamp>; TimerId::COUNT]`
      array with a scan on fire. Every native runtime adapter's `Conn` uses
      this same store; there is no per-runtime timer-future type.
@@ -191,8 +195,10 @@ are implementation details and are available only through the
      current one), otherwise the drain's `now`.
      `TransportConfig::receive_gro` lets the zero-copy paths
      (`BytesRecvBatch::with_gro`) accept `UDP_GRO`-coalesced messages and
-     split them into logical datagrams sharing one arrival time. Both are
-     off by default: stamps cost about a tenth per received datagram.
+     split them into logical datagrams sharing one arrival time. The
+     built-in readiness drains cap retained backing chunks at 8 KiB
+     without reducing the number of messages per receive syscall.
+     Arrival stamps and GRO are off by default.
    - `SessionConfig`, `TransportConfig`, `AdmissionConfig`, `CallerConfig`,
      and `ListenerConfig` — layered application configuration with capability-
      checked `Auto` policies, profiles, typed units, and raw escape hatches.
@@ -285,7 +291,8 @@ are implementation details and are available only through the
 | `tokio` | current-thread + tasks | readiness |
 | `compio` | single runtime | completion (owned buffers) |
 
-Features are additive: enable exactly the ones your binary links.
+These features enable Linux I/O only. Non-Linux builds can use the
+runtime-neutral APIs without enabling any of them.
 
 ```toml
 [dependencies]
