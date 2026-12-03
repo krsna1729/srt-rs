@@ -25,10 +25,6 @@ pub struct DenseDueIndex {
     generations: Vec<u32>,
 }
 
-#[allow(
-    dead_code,
-    reason = "bench-internals exports the full deadline index API"
-)]
 impl DenseDueIndex {
     /// Set or update the deadline of an occupied slot; an empty slot is
     /// ignored.
@@ -51,6 +47,7 @@ impl DenseDueIndex {
     }
 
     /// Drain every currently due deadline.
+    #[allow(dead_code, reason = "tests and benchmarks drain without a work budget")]
     pub fn pop_due<T>(
         &mut self,
         now: Timestamp,
@@ -111,18 +108,27 @@ impl DenseDueIndex {
     /// The deadline indexed for `slot_idx`.
     #[must_use]
     #[inline]
+    #[allow(dead_code, reason = "index tests and bench-internals inspect one slot")]
     pub fn get(&self, slot_idx: usize) -> Option<Timestamp> {
         self.heap.get(slot_idx as u32).map(Timestamp::from_micros)
     }
 
     #[must_use]
     #[inline]
+    #[allow(
+        dead_code,
+        reason = "index tests and bench-internals inspect occupancy"
+    )]
     pub fn len(&self) -> usize {
         self.heap.len()
     }
 
     #[must_use]
     #[inline]
+    #[allow(
+        dead_code,
+        reason = "index tests and bench-internals inspect occupancy"
+    )]
     pub fn is_empty(&self) -> bool {
         self.heap.is_empty()
     }

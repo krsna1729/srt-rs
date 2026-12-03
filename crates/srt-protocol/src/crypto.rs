@@ -326,7 +326,7 @@ impl CachedCtr {
 /// Keyed GCM object (nonce still per-packet).
 #[expect(
     clippy::large_enum_variant,
-    reason = "keyed AES-GCM state kept inline; boxing would defeat the per-SEK cache"
+    reason = "inline AES-GCM state avoids heap allocation and indirection for cached keys"
 )]
 enum CachedGcm {
     Aes128(Aes128Gcm),

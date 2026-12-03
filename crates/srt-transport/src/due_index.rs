@@ -135,7 +135,7 @@ where
     #[must_use]
     #[allow(
         dead_code,
-        reason = "dead in some runtime-feature builds, used in others"
+        reason = "admission and index tests inspect the number of scheduled keys"
     )]
     pub fn len(&self) -> usize {
         self.heap.len()
@@ -144,7 +144,7 @@ where
     #[must_use]
     #[allow(
         dead_code,
-        reason = "dead in some runtime-feature builds, used in others"
+        reason = "index tests verify that draining removes every scheduled key"
     )]
     pub fn is_empty(&self) -> bool {
         self.heap.is_empty()

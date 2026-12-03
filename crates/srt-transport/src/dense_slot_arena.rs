@@ -23,13 +23,18 @@ pub const MAX_DENSE_SLOTS: usize = 1 << 16;
 const MIN_ROUTE_SLOTS: usize = if cfg!(kani) { 2 } else { 64 };
 /// One peer slot returned when removing an active peer from the arena.
 #[derive(Debug, Clone)]
-#[allow(
-    dead_code,
-    reason = "dead in some runtime-feature builds, used in others"
-)]
 pub struct PeerSlot<T> {
+    #[allow(
+        dead_code,
+        reason = "arena tests and bench-internals inspect removed slots"
+    )]
     pub generation: u32,
+    #[allow(
+        dead_code,
+        reason = "arena tests and bench-internals inspect removed slots"
+    )]
     pub socket_id: u32,
+    #[allow(dead_code, reason = "bench-internals consumes removed peer addresses")]
     pub address: SocketAddr,
     pub value: T,
 }
@@ -64,12 +69,16 @@ pub struct SlotRef<'a, T> {
 }
 
 /// Mutable view into an occupied slot.
-#[allow(
-    dead_code,
-    reason = "dead in some runtime-feature builds, used in others"
-)]
 pub struct SlotMut<'a, T> {
+    #[allow(
+        dead_code,
+        reason = "arena tests and bench-internals inspect mutable slots"
+    )]
     pub socket_id: u32,
+    #[allow(
+        dead_code,
+        reason = "arena tests and bench-internals inspect mutable slots"
+    )]
     pub address: SocketAddr,
     pub value: &'a mut T,
 }
@@ -94,12 +103,9 @@ pub struct DenseSlotArena<T> {
     /// (never re-allocated) until that member reports the session gone.
     lent: std::collections::HashSet<u32>,
 }
-#[allow(
-    dead_code,
-    reason = "dead in some runtime-feature builds, used in others"
-)]
 impl<T> DenseSlotArena<T> {
     /// Create a new slot arena bounded by `max_slots`.
+    #[allow(dead_code, reason = "arena tests and bench-internals")]
     pub fn new(max_slots: usize) -> Self {
         Self::with_partition(max_slots, 0, 1)
     }
@@ -175,18 +181,21 @@ impl<T> DenseSlotArena<T> {
 
     /// Maximum active slots allowed.
     #[inline]
+    #[allow(dead_code, reason = "arena tests and bench-internals")]
     pub fn max_slots(&self) -> usize {
         self.max_slots
     }
 
     /// Bitmask used to extract slot index from socket ID.
     #[inline]
+    #[allow(dead_code, reason = "arena tests and bench-internals")]
     pub fn slot_mask(&self) -> usize {
         self.slot_mask
     }
 
     /// Number of low bits used for slot index.
     #[inline]
+    #[allow(dead_code, reason = "arena tests and bench-internals")]
     pub fn slot_bits(&self) -> u32 {
         self.slot_bits
     }
@@ -198,6 +207,7 @@ impl<T> DenseSlotArena<T> {
     }
 
     /// Estimated heap and inline memory footprint of the arena in bytes.
+    #[allow(dead_code, reason = "arena footprint tests and bench-internals")]
     pub fn memory_footprint_bytes(&self) -> usize {
         let base = std::mem::size_of::<Self>();
         let slots = self.slots.capacity() * std::mem::size_of::<RouteSlot<T>>();
@@ -275,6 +285,7 @@ impl<T> DenseSlotArena<T> {
     ///
     /// Validates full 32-bit socket ID and UDP source address without hashing.
     #[inline]
+    #[allow(dead_code, reason = "arena tests and bench-internals")]
     pub fn get(&self, destination_socket_id: u32, source_addr: SocketAddr) -> Option<&T> {
         let slot_idx = self.slot_index_for_socket_id(destination_socket_id);
         let slot = self.slots.get(slot_idx)?;
@@ -289,6 +300,7 @@ impl<T> DenseSlotArena<T> {
     ///
     /// Validates full 32-bit socket ID and UDP source address without hashing.
     #[inline]
+    #[allow(dead_code, reason = "arena tests and bench-internals")]
     pub fn get_mut(
         &mut self,
         destination_socket_id: u32,
@@ -329,6 +341,7 @@ impl<T> DenseSlotArena<T> {
 
     /// Check if a given socket ID and source address currently occupy their slot.
     #[inline]
+    #[allow(dead_code, reason = "arena tests and bench-internals")]
     pub fn contains(&self, socket_id: u32, source_addr: SocketAddr) -> bool {
         self.get(socket_id, source_addr).is_some()
     }
@@ -357,6 +370,7 @@ impl<T> DenseSlotArena<T> {
 
     /// Return a lent slot to the free list. `false` if it was not lent
     /// (duplicate or forged release).
+    #[allow(dead_code, reason = "runtime relocation releases lent slots")]
     pub fn reclaim_lent(&mut self, slot_idx: usize) -> bool {
         if !self.lent.remove(&(slot_idx as u32)) {
             return false;
@@ -373,6 +387,7 @@ impl<T> DenseSlotArena<T> {
     /// Reserve the foreign slot of `socket_id` for a session relocated from
     /// its owner member. `None` if the slot is local, occupied, or the arena
     /// is full.
+    #[allow(dead_code, reason = "runtime relocation adopts foreign slots")]
     pub fn adopt_socket_id(&mut self, socket_id: u32) -> Option<usize> {
         let slot_idx = self.slot_index_for_socket_id(socket_id);
         if socket_id == 0
@@ -509,6 +524,7 @@ impl<T> DenseSlotArena<T> {
     }
 
     /// Mutable iterator over all occupied peer slots.
+    #[allow(dead_code, reason = "arena tests and bench-internals")]
     pub fn iter_mut(&mut self) -> impl Iterator<Item = SlotMut<'_, T>> {
         self.slots.iter_mut().filter_map(|slot| {
             let socket_id = slot.socket_id;
@@ -523,6 +539,7 @@ impl<T> DenseSlotArena<T> {
     }
 
     /// Mutable iterator over occupied slots yielding borrowed address reference.
+    #[allow(dead_code, reason = "legacy reuseport promotion benchmark")]
     pub fn iter_direct_mut(&mut self) -> impl Iterator<Item = (&SocketAddr, &mut T)> {
         self.slots.iter_mut().filter_map(|slot| {
             let addr = &slot.address;
@@ -532,6 +549,7 @@ impl<T> DenseSlotArena<T> {
     }
 
     /// Consuming iterator over all occupied peer slots.
+    #[allow(dead_code, reason = "arena tests and benchmark PeerTable iteration")]
     pub fn into_occupied(self) -> impl Iterator<Item = PeerSlot<T>> {
         let slot_bits = self.slot_bits;
         self.slots.into_iter().filter_map(move |slot| {
