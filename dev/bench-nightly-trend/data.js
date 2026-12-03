@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796208419622,
+  "lastUpdate": 1796294828965,
   "repoUrl": "https://github.com/krsna1729/srt-rs",
   "entries": {
     "Benchmark": [
@@ -517,6 +517,43 @@ window.BENCHMARK_DATA = {
           {
             "name": "tokio",
             "value": 61288.4,
+            "unit": "pkt/s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Saikrishna Edupuganti",
+            "username": "krsna1729",
+            "email": "6157640+krsna1729@users.noreply.github.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "b0b9298c4969b06d0ae13f5b4e612eba5b307faa",
+          "message": "fix(bench): drain shared-listener admission replies before promotion (#198)\n\nThe Mio and Compio reuseport-multi listeners serviced only materialized peers. Stateless INDUCTION replies live on PeerTable, so the nightly and weekly trend cells admitted no connections. Drain the table at a fixed timestamp before moving connected peers to their sockets; keep the existing plans and production transport unchanged.\n\nIndependent review approved. Linux x86-64: eight 200-connection matrix cells (Mio/Compio, plain/AES-128, promotion all/never, concurrency 50) completed and delivered 81,281–98,584 packets per listener. Plain established 200/200; encrypted established 183–188/200 with the existing key-derivation budget. Format check and optimized build passed.",
+          "timestamp": "2026-11-29T18:16:48Z",
+          "url": "https://github.com/krsna1729/srt-rs/commit/b0b9298c4969b06d0ae13f5b4e612eba5b307faa"
+        },
+        "date": 1796294828128,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "compio",
+            "value": 26806.3,
+            "unit": "pkt/s"
+          },
+          {
+            "name": "mio",
+            "value": 67728.7,
+            "unit": "pkt/s"
+          },
+          {
+            "name": "tokio",
+            "value": 42279.6,
             "unit": "pkt/s"
           }
         ]
