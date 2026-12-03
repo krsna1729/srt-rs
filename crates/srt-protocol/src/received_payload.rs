@@ -243,6 +243,13 @@ impl PartialEq<[u8]> for ReceivedPayload {
 pub struct PayloadChunks {
     storage: ChunkStorage,
 }
+
+impl std::fmt::Debug for PayloadChunks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PayloadChunks").finish_non_exhaustive()
+    }
+}
+
 enum ChunkStorage {
     Single(Option<Bytes>),
     Paged {
@@ -310,6 +317,13 @@ impl std::iter::FusedIterator for PayloadChunks {}
 pub struct PayloadRetirement {
     storage: RetirementStorage,
 }
+
+impl std::fmt::Debug for PayloadRetirement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PayloadRetirement").finish_non_exhaustive()
+    }
+}
+
 enum RetirementStorage {
     Single(Option<Bytes>),
     Paged(PayloadPages),

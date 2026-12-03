@@ -164,6 +164,17 @@ pub struct SrtGroupMember {
     reserved_packets: u32,
 }
 
+impl std::fmt::Debug for SrtGroupMember {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SrtGroupMember")
+            .field("id", &self.id)
+            .field("weight", &self.weight)
+            .field("state", &self.state)
+            .field("connection", &self.connection)
+            .finish_non_exhaustive()
+    }
+}
+
 impl SrtGroupMember {
     /// This member's group-member ID.
     pub fn id(&self) -> u32 {
@@ -252,6 +263,17 @@ pub const BACKUP_MIN_STABILITY_TIMEOUT_MICROS: u64 = 60_000;
 /// output queue, so a replay plus its live traffic never overflows the new
 /// leg's queue (an overflow disconnects it).
 pub const MAX_BACKUP_HISTORY: usize = crate::srt_connection::MAX_OUTPUT_QUEUE_ACTIONS / 2;
+
+impl std::fmt::Debug for SrtGroup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SrtGroup")
+            .field("group_id", &self.group_id)
+            .field("mode", &self.mode)
+            .field("peer_group_id", &self.peer_group_id)
+            .field("members", &self.members)
+            .finish_non_exhaustive()
+    }
+}
 
 impl SrtGroup {
     /// Create an empty group. `group_id` must carry [`SRTGROUP_MASK`], as it

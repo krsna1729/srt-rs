@@ -10,6 +10,15 @@ pub struct GroupRetirement {
     payload: PayloadRetirement,
 }
 
+impl std::fmt::Debug for GroupRetirement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GroupRetirement")
+            .field("group", &self.group)
+            .field("connection", &self.connection)
+            .finish_non_exhaustive()
+    }
+}
+
 impl SrtGroup {
     /// Relinquish the entire group's authority without merging or destroying
     /// member reservation indexes, pending messages, or connection windows.

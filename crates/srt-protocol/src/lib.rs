@@ -1,3 +1,5 @@
+#![warn(missing_debug_implementations)]
+
 /// Count `units` of loop work under a `test_support::WorkCounters`
 /// counter. Expands to nothing outside this crate's own unit tests, so
 /// production builds, benches and dependents' tests (even with
