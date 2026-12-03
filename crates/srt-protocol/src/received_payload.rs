@@ -246,7 +246,9 @@ pub struct PayloadChunks {
 
 impl std::fmt::Debug for PayloadChunks {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PayloadChunks").finish_non_exhaustive()
+        f.debug_struct("PayloadChunks")
+            .field("remaining_chunks", &self.remaining_chunks())
+            .finish_non_exhaustive()
     }
 }
 
@@ -320,7 +322,10 @@ pub struct PayloadRetirement {
 
 impl std::fmt::Debug for PayloadRetirement {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PayloadRetirement").finish_non_exhaustive()
+        f.debug_struct("PayloadRetirement")
+            .field("remaining_chunks", &self.remaining_chunks())
+            .field("complete", &self.is_complete())
+            .finish_non_exhaustive()
     }
 }
 
@@ -397,6 +402,22 @@ mod tests {
             }));
         }
         pages.finish()
+    }
+
+    #[test]
+    fn owned_payload_debug_shows_progress_without_printing_content() {
+        let bytes = Bytes::from_static(b"do-not-log-this-payload");
+        let chunks = ReceivedPayload::from(bytes).into_chunks();
+        let debug = format!("{chunks:?}");
+        assert!(debug.contains("remaining_chunks: 1"));
+        assert!(!debug.contains("do-not-log-this-payload"));
+
+        let mut retired = chunks.retire();
+        let debug = format!("{retired:?}");
+        assert!(debug.contains("complete: false"));
+        assert!(!debug.contains("do-not-log-this-payload"));
+        assert_eq!(retired.reclaim(1), 1);
+        assert!(format!("{retired:?}").contains("complete: true"));
     }
 
     #[test]
