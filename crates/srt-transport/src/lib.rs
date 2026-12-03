@@ -295,60 +295,62 @@ pub use config::{
 
 // --- Internal utility imports ---
 
-#[allow(unused_imports)]
+#[expect(unused_imports, reason = "internal facade; no build uses every name")]
 pub(crate) use admission::{
     AdmissionDecision, AdmissionDropReason, AdmissionEvent, AdmissionOptions, AdmissionRequest,
     AdmissionResolution, Admit, BondedInputPolicy, ListenerAdmissionResolver, LogicalPeer,
     LogicalPeerId, LogicalPeerMut, LogicalPeerStats, NewlyConnectedPeer, PeerTable,
     PeerTableConfig, RejectionReason, RemovedLogicalPeer, RemovedPeerLeg, is_ordered_close,
 };
-#[cfg(any(feature = "mio", feature = "tokio"))]
+#[cfg(feature = "tokio")]
 pub(crate) use batch::destined_send_limit;
 pub(crate) use batch::drain_recv_fd_with_capacity;
 #[cfg(feature = "mio")]
 pub(crate) use batch::flush_destined_bounded;
-#[allow(unused_imports)]
+#[expect(unused_imports, reason = "internal facade; no build uses every name")]
 pub(crate) use batch::{
     BatchIoStats, BytesRecvBatch, RecvBatch, RecvBudget, RecvDrainReport, SendFlushReport,
     apply_send_result, drain_recv_fd, drain_recv_fd_bytes, flush_destined,
 };
-#[allow(unused_imports)]
+#[expect(unused_imports, reason = "internal facade; no build uses every name")]
 pub(crate) use caller::{
     CallerEvent, CallerGroupFault, CallerGroupLeg, CallerLeg, CallerTable, DEFAULT_MAX_CALLERS,
     LogicalCaller, LogicalCallerId, LogicalCallerMut, LogicalCallerState, LogicalCallerStats,
     MAX_CALLERS, RemovedCallerLeg, RemovedLogicalCaller,
 };
-#[allow(unused_imports)]
+#[expect(unused_imports, reason = "internal facade; no build uses every name")]
 pub(crate) use caller_pool::{
     CallerPool, CallerPoolStats, MAX_CALLER_POOL_IN_FLIGHT, MAX_CALLER_POOL_QUEUE, PoolEvent,
     PoolOutcome, PoolRequestId,
 };
-#[allow(unused_imports)]
+#[expect(unused_imports, reason = "internal facade; no build uses every name")]
 pub(crate) use cpu::{available_cpus, current_cpu_spec, parse_cpu_spec, restrict_to_cpu_list};
-#[allow(unused_imports)]
+#[allow(
+    unused_imports,
+    reason = "test builds without mio or tokio import it but do not call it"
+)]
 #[cfg(any(test, feature = "mio", feature = "tokio"))]
 pub(crate) use deadline_heap::schedule_wait_micros;
 pub(crate) use due_index::DueIndex;
-#[allow(unused_imports)]
+#[expect(unused_imports, reason = "internal facade; no build uses every name")]
 pub(crate) use group_conn::{
     GroupAggregateStats, GroupBuildError, GroupCallerLeg, GroupConn, GroupConnectionLeg,
     GroupConnectionStats, GroupDriveReport, GroupLegDriveReport, GroupLegStats, InboundGroupStats,
 };
-#[allow(unused_imports)]
+#[expect(unused_imports, reason = "internal facade; no build uses every name")]
 pub(crate) use handoff::{Handoff, WorkerMessage};
-#[allow(unused_imports)]
+#[expect(unused_imports, reason = "internal facade; no build uses every name")]
 pub(crate) use high_res_waiter::{
     HighResWaiter, MAX_WAITER_KEYS, MonotonicDeadline, PlannedWait, WaitBackend, WaitOutcome,
     deadline_from_wait, plan_wait,
 };
-#[allow(unused_imports)]
+#[expect(unused_imports, reason = "internal facade; no build uses every name")]
 pub(crate) use socket_io::{
     SOCK_BUF_BYTES, SocketBufferStats, bind_reuseport, recvmsg_batch, sendmsg_batch,
     sendmsg_connected_batch, set_sock_bufs, socket_buffer_stats,
 };
-#[allow(unused_imports)]
+#[expect(unused_imports, reason = "internal facade; no build uses every name")]
 pub(crate) use telemetry::{IngressTelemetry, ShardTelemetry};
-#[allow(unused_imports)]
 pub(crate) use timer::ManualTimerStore;
 
 // --- Public re-exports: telemetry snapshots ---

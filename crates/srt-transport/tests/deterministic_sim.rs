@@ -78,7 +78,10 @@ fn connected_pair() -> (SrtConnection, SrtConnection) {
     (caller, listener)
 }
 
-#[allow(clippy::cognitive_complexity)]
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "single seeded simulation loop; splitting would thread rng and clock through helpers"
+)]
 fn run_sim(cfg: &SimConfig) -> SimOutcome {
     let (mut caller, mut listener) = connected_pair();
 

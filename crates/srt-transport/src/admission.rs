@@ -1038,7 +1038,10 @@ struct GroupMemberHandle {
     member_id: u32,
 }
 
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "direct peers live inline in the slot arena; boxing adds an allocation and pointer chase per lookup"
+)]
 enum PeerSlotTarget {
     Direct(AdmissionPeer),
     GroupLeg(GroupMemberHandle),
@@ -2610,7 +2613,10 @@ impl PeerTable {
     /// reuseport group so a CONCLUSION carrying someone else's cookie can
     /// be routed home rather than answered here (cookie validation would
     /// reject it) or dropped (a handshake retry).
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "peer, bytes, clock, options, worker shard and telemetry are all per-datagram inputs"
+    )]
     pub fn admit(
         &mut self,
         peer: std::net::SocketAddr,
@@ -2635,7 +2641,10 @@ impl PeerTable {
 
     /// Admit a datagram, authorizing a valid CONCLUSION before it is fed to
     /// the protocol core and can transition to `Connected`.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "peer, bytes, clock, options, worker shard and telemetry are all per-datagram inputs, plus the authorizer"
+    )]
     pub fn admit_with_authorizer<F>(
         &mut self,
         peer: std::net::SocketAddr,
@@ -2668,7 +2677,10 @@ impl PeerTable {
     /// Resolve typed per-peer policy from the caller's claimed identity and
     /// raw handshake context. The resolver runs synchronously in the packet
     /// path and should use bounded, cached work.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "peer, bytes, clock, options, worker shard and telemetry are all per-datagram inputs, plus the resolver"
+    )]
     pub fn admit_with_resolver<F>(
         &mut self,
         peer: std::net::SocketAddr,
@@ -2701,7 +2713,10 @@ impl PeerTable {
     /// and managed receive paths (and every runtime) call THIS, so who is
     /// authorized and which crypto/latency/group policy applies can never
     /// depend on how the datagram arrived.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "listener resolver plus the per-datagram peer, bytes, clock, options, shard, telemetry"
+    )]
     pub fn admit_with_listener_resolver(
         &mut self,
         resolver: Option<&ListenerAdmissionResolver>,
@@ -2748,7 +2763,10 @@ impl PeerTable {
     /// datagram that is not established direct traffic -- handshake, group
     /// leg, unknown socket ID, malformed -- is handled on the same bytes as
     /// the borrowing entry point.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "owned-bytes twin of admit_with_listener_resolver; same per-datagram inputs"
+    )]
     pub fn admit_bytes_with_listener_resolver(
         &mut self,
         resolver: Option<&ListenerAdmissionResolver>,
@@ -2790,7 +2808,10 @@ impl PeerTable {
     /// not modeled by [`ListenerPeerPolicy`]. The hook is invoked only after
     /// capacity and cookie checks and immediately before protocol input. It
     /// must not retain the connection reference or perform unbounded I/O.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "peer, bytes, clock, options, worker shard and telemetry are all per-datagram inputs, plus the hook"
+    )]
     pub fn admit_with_connection_hook<F>(
         &mut self,
         peer: std::net::SocketAddr,
@@ -2933,7 +2954,10 @@ impl PeerTable {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared core of every admit_* entry point; takes their union of per-datagram inputs"
+    )]
     fn admit_with_policy_hook<F>(
         &mut self,
         peer: std::net::SocketAddr,
@@ -3257,7 +3281,10 @@ impl PeerTable {
     /// The send lives here rather than in each adapter because every one
     /// of them did exactly this, and the routing decision is worthless
     /// without the delivery that follows it.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "admit inputs plus the worker senders the routed datagram is forwarded on"
+    )]
     pub fn admit_and_forward(
         &mut self,
         peer: std::net::SocketAddr,
@@ -3300,7 +3327,10 @@ impl PeerTable {
     /// The resolver is called only on the acceptor that owns the retained
     /// half-open state. A datagram forwarded to another acceptor is resolved
     /// there, so policy and credentials never need to cross worker channels.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "admit inputs plus worker senders and the policy resolver"
+    )]
     pub fn admit_and_forward_with_resolver<F>(
         &mut self,
         peer: std::net::SocketAddr,
@@ -3463,7 +3493,7 @@ impl PeerTable {
         self.poll_outbound_bounded_to(now, budget, out)
     }
 
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "only the mio and tokio runtimes drive this")]
     pub(crate) fn poll_outbound_bounded_with_visits(
         &mut self,
         now: Timestamp,
@@ -3753,7 +3783,10 @@ impl PeerTable {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "split borrows of peer entry, sink and failure list plus per-drain address, budget, meta"
+    )]
     fn drain_peer_direct_meta<S: DatagramSink + ?Sized>(
         peer_addr: std::net::SocketAddr,
         attribution: TxAttribution,
@@ -4058,7 +4091,10 @@ impl PeerTable {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "split borrows of group leg, connection, sink and failures plus per-drain budget and meta"
+    )]
     fn drain_group_leg_direct_meta<S: DatagramSink + ?Sized>(
         now: Timestamp,
         budget: OutputDrainBudget,

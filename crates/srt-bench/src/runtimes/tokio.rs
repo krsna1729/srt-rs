@@ -385,7 +385,6 @@ fn record_sender_stats(driver: &Conn, stats: &mut ConnStats) {
     }
 }
 
-#[allow(clippy::cognitive_complexity)]
 async fn sender_task(
     cfg: BenchConfig,
     index: usize,

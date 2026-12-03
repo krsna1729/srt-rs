@@ -3,8 +3,10 @@
 //! Re-exports the production adaptive packet window implementation for
 //! comparative evidence harnesses, property tests, and fuzzing.
 
-#![allow(dead_code)]
-#![allow(clippy::module_inception)]
+#![expect(
+    clippy::module_inception,
+    reason = "re-exports the production module via #[path] under its own name"
+)]
 
 // The crate's work counters exist only inside `srt-proto`; harnesses that
 // compile this file standalone count nothing.

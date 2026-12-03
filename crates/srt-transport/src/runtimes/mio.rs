@@ -1258,7 +1258,10 @@ fn drive_caller_side(
 /// into that side's [`crate::OutputDrainStatus`] -- the identical tail
 /// half of [`Owner::drive`]'s listener and caller branches, extracted so
 /// `drive` itself stays a plain two-branch dispatcher.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "split borrows of socket and drain state shared by drive's listener and caller arms"
+)]
 fn flush_owner_side(
     poll: &mio::Poll,
     socket: &mut mio::net::UdpSocket,

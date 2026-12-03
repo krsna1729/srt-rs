@@ -1914,7 +1914,7 @@ impl CallerTable {
         self.poll_outbound_bounded_to(now, budget, out)
     }
 
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "only the mio and tokio runtimes drive this")]
     pub(crate) fn poll_outbound_bounded_with_visits(
         &mut self,
         now: Timestamp,
@@ -2645,7 +2645,10 @@ fn drain_caller_legacy_output<S: DatagramSink + ?Sized>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "split borrows of timers, connection and sink plus per-drain peer, attribution, meta"
+)]
 fn drain_caller_direct_meta<S: DatagramSink + ?Sized>(
     peer: std::net::SocketAddr,
     attribution: TxAttribution,
@@ -2740,7 +2743,10 @@ fn drain_caller_direct_meta<S: DatagramSink + ?Sized>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "split borrows of timers, pending queue, connection and sink plus per-leg identity"
+)]
 fn drain_one_caller_leg_parts<S: DatagramSink + ?Sized>(
     peer: std::net::SocketAddr,
     attribution: TxAttribution,
@@ -4166,7 +4172,10 @@ mod tests {
     }
 
     #[test]
-    #[expect(clippy::cognitive_complexity)]
+    #[expect(
+        clippy::cognitive_complexity,
+        reason = "one scenario keeps the racing and churn joins on the same listener"
+    )]
     fn inbound_broadcast_member_capacity_rejects_racing_and_churn_joins() {
         let mut options = bonded_listener_options(0x2222);
         let listener = options.connection_template.as_mut().expect("template");
@@ -4399,7 +4408,10 @@ mod tests {
     }
 
     #[test]
-    #[expect(clippy::cognitive_complexity)]
+    #[expect(
+        clippy::cognitive_complexity,
+        reason = "linear test scenario script; splitting would scatter one bonded-input story"
+    )]
     fn opted_in_bonded_inputs_share_one_logical_event_stream_and_telemetry() {
         let first = "127.0.0.1:10000".parse().expect("address");
         let second = "127.0.0.1:10001".parse().expect("address");
@@ -5274,7 +5286,10 @@ mod tests {
     }
 
     #[test]
-    #[expect(clippy::cognitive_complexity)]
+    #[expect(
+        clippy::cognitive_complexity,
+        reason = "linear test scenario script exercising direct and broadcast callers end to end"
+    )]
     fn caller_table_has_one_logical_api_for_direct_and_broadcast_callers() {
         let direct_peer = "127.0.0.1:11000".parse().expect("address");
         let first_peer = "127.0.0.1:11001".parse().expect("address");
@@ -5438,7 +5453,10 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::cognitive_complexity)]
+    #[expect(
+        clippy::cognitive_complexity,
+        reason = "linear test scenario script; budget assertions follow each drain step in order"
+    )]
     fn bonded_group_drain_never_exceeds_declared_action_packet_or_byte_budget() {
         let mut callers = CallerTable::default();
         let group_id = 999 | srt_proto::handshake::SRTGROUP_MASK;
@@ -5554,7 +5572,10 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::cognitive_complexity)]
+    #[expect(
+        clippy::cognitive_complexity,
+        reason = "linear test scenario script; budget assertions follow each drain step in order"
+    )]
     fn direct_caller_drain_never_exceeds_declared_action_packet_or_byte_budget() {
         let mut callers = CallerTable::default();
         let peer: std::net::SocketAddr = "127.0.0.1:31010".parse().unwrap();

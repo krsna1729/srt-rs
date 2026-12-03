@@ -4,7 +4,10 @@
 //! It can therefore gather evidence for a direct-indexed receiver without
 //! changing the published API or the production packet store.
 
-#![allow(dead_code)] // Each source-including evidence harness exercises a subset.
+#![allow(
+    dead_code,
+    reason = "each source-including evidence harness exercises a different subset"
+)]
 
 use std::mem::size_of;
 

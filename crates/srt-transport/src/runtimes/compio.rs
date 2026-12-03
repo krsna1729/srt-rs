@@ -1099,7 +1099,10 @@ where
 // The `Datagram` variant is the steady-state one and it owns the runtime's
 // provided-buffer lease inline: boxing it would add one heap allocation per
 // received datagram, which the managed path exists to avoid.
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Datagram owns the buffer lease inline; boxing would allocate per received datagram"
+)]
 pub(crate) enum ManagedRxStep {
     /// The kernel set `MSG_TRUNC`: the slot did not hold the whole datagram.
     /// Counted and dropped, never parsed.
@@ -1581,7 +1584,10 @@ use crate::owner_layout::{
 
 /// The ONE place a listener-socket datagram enters admission, whichever
 /// receive datapath (readiness or managed multishot) delivered it.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared entry for both receive paths; takes the table, policy and routing state"
+)]
 fn admit_listener_datagram(
     table: &mut PeerTable,
     resolver: Option<&crate::ListenerAdmissionResolver>,
@@ -1850,7 +1856,6 @@ impl OwnerCallerSide {
 
     /// Attach with an explicit receive mode; see the listener side's
     /// `from_prepared_with_rx_mode`. `sock` fills its own family's slot.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_parts_with_rx_mode(
         sock: compio::net::UdpSocket,
         max_in_flight: std::num::NonZeroUsize,

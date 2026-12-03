@@ -1370,7 +1370,10 @@ fn pair_failure(cell: &str, rep: &str, slot: &RepSlot<'_>) -> Option<(bool, Stri
 mod tests {
     use super::*;
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test fixture builder; one parameter per CSV column of a caller row"
+    )]
     fn make_test_caller(
         rep: &str,
         conns: &str,
@@ -1432,7 +1435,10 @@ mod tests {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test fixture builder; one parameter per CSV column of a listener row"
+    )]
     fn make_test_listener(
         rep: &str,
         conns: &str,

@@ -288,7 +288,10 @@ impl CallerPool {
         feature = "compio",
         feature = "bench-internals"
     ))]
-    #[allow(dead_code)]
+    #[allow(
+        dead_code,
+        reason = "test builds without a runtime feature do not call it"
+    )]
     pub(crate) fn table_mut(&mut self) -> &mut CallerTable {
         &mut self.callers
     }

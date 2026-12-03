@@ -6,7 +6,10 @@
 //! traversal, constant-work range retirement with budgeted release of the
 //! retired values, and eager empty-page reclamation.
 
-#![allow(dead_code)]
+#![expect(
+    dead_code,
+    reason = "parts of the API are used only by the challenger harnesses that #[path]-include it"
+)]
 
 use std::mem::size_of;
 

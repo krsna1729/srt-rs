@@ -67,7 +67,10 @@ where
     }
 
     /// Drain every currently due entry.
-    #[allow(dead_code)]
+    #[allow(
+        dead_code,
+        reason = "tests and scheduling benches drain without a budget"
+    )]
     pub fn pop_due(&mut self, now: Timestamp, out: &mut Vec<K>) {
         let _ = self.pop_due_bounded(now, usize::MAX, out);
     }
@@ -130,13 +133,19 @@ where
     }
 
     #[must_use]
-    #[allow(dead_code)]
+    #[allow(
+        dead_code,
+        reason = "admission and index tests inspect the number of scheduled keys"
+    )]
     pub fn len(&self) -> usize {
         self.heap.len()
     }
 
     #[must_use]
-    #[allow(dead_code)]
+    #[allow(
+        dead_code,
+        reason = "index tests verify that draining removes every scheduled key"
+    )]
     pub fn is_empty(&self) -> bool {
         self.heap.is_empty()
     }

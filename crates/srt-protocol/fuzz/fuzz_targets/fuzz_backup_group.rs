@@ -89,10 +89,10 @@ fuzz_target!(|data: &[u8]| {
     let Ok(mut receiver) = SrtGroup::new(0x4000_0041, GroupMode::Backup) else {
         return;
     };
-    // clippy sees two calls to the same function and flags this as
-    // if_same_then_else, but the whole point of the branch is the *order*
-    // add_member is called in -- that's the race axis being fuzzed.
-    #[allow(clippy::if_same_then_else)]
+    #[expect(
+        clippy::if_same_then_else,
+        reason = "branches differ in add_member call order, which is the race axis being fuzzed"
+    )]
     let added = if reverse_receiver_order {
         receiver.add_member(2, weight_b, listener_b).is_ok()
             && receiver.add_member(1, weight_a, listener_a).is_ok()

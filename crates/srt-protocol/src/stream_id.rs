@@ -51,7 +51,10 @@ pub enum StreamType {
 
 impl StreamType {
     /// Convert from a string.
-    #[expect(clippy::should_implement_trait)]
+    #[expect(
+        clippy::should_implement_trait,
+        reason = "returns Option for unknown keys rather than FromStr's Result with an error type"
+    )]
     pub fn from_str(s: &str) -> Option<Self> {
         match s {
             "stream" => Some(Self::Stream),
@@ -85,7 +88,10 @@ pub enum StreamMode {
 
 impl StreamMode {
     /// Convert from a string.
-    #[expect(clippy::should_implement_trait)]
+    #[expect(
+        clippy::should_implement_trait,
+        reason = "returns Option for unknown keys rather than FromStr's Result with an error type"
+    )]
     pub fn from_str(s: &str) -> Option<Self> {
         match s {
             "request" => Some(Self::Request),

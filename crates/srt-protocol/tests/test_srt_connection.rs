@@ -1032,7 +1032,10 @@ fn receiver_loss_counters_match_receiver_stats() {
 }
 
 #[test]
-#[expect(clippy::cognitive_complexity)]
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "linear test scenario script checking each stats field after each step"
+)]
 fn connection_stats_cover_restream_quality_inputs() {
     let mut caller = SrtConnection::new_caller(test_options());
     let mut listener = SrtConnection::new_listener(test_options());
@@ -1508,7 +1511,10 @@ fn test_multiple_sends_before_transfer() {
 /// run needed to confirm the mechanism itself works before trusting its
 /// recovery-rate numbers.
 #[test]
-#[expect(clippy::cognitive_complexity)]
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "linear loss -> NAK -> retransmit scenario; steps must run in order"
+)]
 fn test_dropped_packet_triggers_nak_then_retransmit() {
     let mut caller = SrtConnection::new_caller(test_options());
     let mut listener = SrtConnection::new_listener(test_options());

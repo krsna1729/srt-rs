@@ -555,7 +555,10 @@ impl ListenerRouting {
     /// Admit one listener datagram the receive path owns as `Bytes`, as this
     /// group member. Only a multi-member group keeps a handle for a possible
     /// forward (a refcount, never a copy).
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "group member admission needs table, resolver and every per-datagram input"
+    )]
     pub(crate) fn admit_bytes(
         &mut self,
         table: &mut crate::PeerTable,
@@ -581,7 +584,10 @@ impl ListenerRouting {
 
     /// Admit one borrowed listener datagram as this group member (receive
     /// paths without owned buffers, and forwarded CONCLUSIONs).
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "borrowed twin of admit_bytes; same table, resolver and per-datagram inputs"
+    )]
     pub(crate) fn admit(
         &mut self,
         table: &mut crate::PeerTable,
@@ -607,7 +613,10 @@ impl ListenerRouting {
     /// belongs to a live peer nor carries a cookie this member issued there
     /// is dropped and counted as invalid
     /// ([`crate::PeerTable::admits_from_private_socket`]).
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards the admission context with the owned datagram"
+    )]
     pub(crate) fn admit_private_bytes(
         &mut self,
         table: &mut crate::PeerTable,
@@ -627,7 +636,10 @@ impl ListenerRouting {
 
     /// [`Self::admit`] for a datagram from a promoted session's connected
     /// socket; see [`Self::admit_private_bytes`].
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards the admission context with the borrowed datagram"
+    )]
     pub(crate) fn admit_private(
         &mut self,
         table: &mut crate::PeerTable,
@@ -646,7 +658,6 @@ impl ListenerRouting {
     }
 
     /// Apply a transfer another member sent this one.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn accept(
         &mut self,
         transfer: ListenerTransfer,
