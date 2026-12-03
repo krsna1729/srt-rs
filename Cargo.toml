@@ -26,6 +26,10 @@ unused_must_use = "deny"
 all = { level = "warn", priority = -1 }
 cognitive_complexity = "warn"
 undocumented_unsafe_blocks = "deny"
+# Every suppression states why. Prefer `#[expect(lint, reason = "...")]`, which
+# warns once the lint stops firing; keep `allow` only where the lint fires in
+# some feature/target combinations and not others.
+allow_attributes_without_reason = "deny"
 
 # Benchmark-grade release settings. srt-bench's whole purpose is
 # measuring runtime and strategy differences, so the numbers have to come

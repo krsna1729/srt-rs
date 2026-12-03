@@ -129,7 +129,10 @@ fn build_bonded_table(group_count: usize) -> (CallerTable, Vec<LogicalCallerId>)
     (table, ids)
 }
 
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "fields document the measured row; the bench constructs results but never reads them back"
+)]
 struct BenchmarkResults {
     scenario: &'static str,
     iterations: usize,

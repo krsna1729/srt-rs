@@ -846,7 +846,10 @@ fn receive_ready(
 /// carried-over continuation from a prior [`receive_ready`] call -- shared
 /// by both of that function's loops, which differ only in where `idx`
 /// comes from.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared body of receive_ready's two loops; takes all of their mutable state"
+)]
 fn service_ready_index(
     cfg: &BenchConfig,
     drivers: &mut [Driver],
@@ -1365,7 +1368,10 @@ fn shared_pool_conn_is_terminal(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "split borrows of sockets, recv batch, conn map and readiness vectors"
+)]
 fn admit_shared_pool_events(
     events: &Events,
     sockets: &[UdpSocket],
@@ -2188,7 +2194,10 @@ fn relocate_to_owner(
 /// with `poll` under a new token, and push it into `slots` -- the same
 /// shape as a handoff arrival, just executed synchronously instead of
 /// over a channel, since the destination thread is this one.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "poll, token, socket config, connection and slot tables needed to promote inline"
+)]
 fn promote_locally(
     poll: &mut Poll,
     next_token: &mut usize,
@@ -2422,7 +2431,10 @@ fn new_single_pending(cfg: &BenchConfig) -> SinglePending {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "split borrows of listener, recv batch, pending map and admission flag"
+)]
 fn admit_single_events(
     events: &Events,
     listener: &UdpSocket,

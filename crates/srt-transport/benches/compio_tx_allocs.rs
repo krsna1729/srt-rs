@@ -97,7 +97,7 @@ fn finish_layer(
     total_allocs: usize,
     total_bytes: usize,
     iterations: usize,
-    #[allow(clippy::ptr_arg)] durations: &mut Vec<u64>,
+    durations: &mut [u64],
 ) -> LayerResult {
     durations.sort_unstable();
     assert!(!durations.is_empty());

@@ -649,7 +649,10 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::cognitive_complexity)]
+    #[expect(
+        clippy::cognitive_complexity,
+        reason = "flat list of one assert per recorder; complexity is only assertion count"
+    )]
     fn each_recorder_increments_its_counter() {
         let t = IngressTelemetry::new();
         t.record_local_promotion();
@@ -725,7 +728,10 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::cognitive_complexity)]
+    #[expect(
+        clippy::cognitive_complexity,
+        reason = "one snapshot reconciled against each recorded input; linear assertions"
+    )]
     fn shard_snapshot_reconciles_service_work_and_queue_state() {
         let mut telemetry = ShardTelemetry::new();
         telemetry.record_service(

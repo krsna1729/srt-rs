@@ -107,7 +107,10 @@ pub enum KeyLength {
 
 impl KeyLength {
     /// Get the length in bytes.
-    #[expect(clippy::len_without_is_empty)]
+    #[expect(
+        clippy::len_without_is_empty,
+        reason = "key length is never zero; an is_empty method would be meaningless"
+    )]
     pub fn len(self) -> usize {
         self as usize
     }
@@ -275,7 +278,6 @@ pub enum KmRefreshState {
 }
 
 /// Expanded AES schedule for CTR (IV still per-packet).
-#[allow(clippy::large_enum_variant)] // round-key tables; boxing would defeat the cache
 enum CachedCtr {
     Aes128(Aes128),
     Aes192(Aes192),
@@ -322,7 +324,10 @@ impl CachedCtr {
 }
 
 /// Keyed GCM object (nonce still per-packet).
-#[allow(clippy::large_enum_variant)] // AES-GCM state; boxing would defeat the cache
+#[expect(
+    clippy::large_enum_variant,
+    reason = "keyed AES-GCM state kept inline; boxing would defeat the per-SEK cache"
+)]
 enum CachedGcm {
     Aes128(Aes128Gcm),
     Aes256(Aes256Gcm),

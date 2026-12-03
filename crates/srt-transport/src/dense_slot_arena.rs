@@ -23,7 +23,10 @@ pub const MAX_DENSE_SLOTS: usize = 1 << 16;
 const MIN_ROUTE_SLOTS: usize = if cfg!(kani) { 2 } else { 64 };
 /// One peer slot returned when removing an active peer from the arena.
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "dead in some runtime-feature builds, used in others"
+)]
 pub struct PeerSlot<T> {
     pub generation: u32,
     pub socket_id: u32,
@@ -61,7 +64,10 @@ pub struct SlotRef<'a, T> {
 }
 
 /// Mutable view into an occupied slot.
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "dead in some runtime-feature builds, used in others"
+)]
 pub struct SlotMut<'a, T> {
     pub socket_id: u32,
     pub address: SocketAddr,
@@ -88,7 +94,10 @@ pub struct DenseSlotArena<T> {
     /// (never re-allocated) until that member reports the session gone.
     lent: std::collections::HashSet<u32>,
 }
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "dead in some runtime-feature builds, used in others"
+)]
 impl<T> DenseSlotArena<T> {
     /// Create a new slot arena bounded by `max_slots`.
     pub fn new(max_slots: usize) -> Self {

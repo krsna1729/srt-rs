@@ -2997,7 +2997,10 @@ fn reclaim_payloads(
     }
 }
 
-#[allow(clippy::cognitive_complexity)]
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "driver select loop is the single owner of all session state; helpers already split out"
+)]
 async fn run_driver(
     mut owner: Owner,
     mut commands: tokio::sync::mpsc::Receiver<Command>,
@@ -3240,7 +3243,10 @@ impl SessionFactory<'_> {
 /// (`DataReceived`), retire it (`Disconnected`), or mint a new `Session`
 /// and hand it to `accept()` (`Connected`) -- split out of [`run_driver`]'s
 /// own loop body to keep its cognitive complexity down.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "split borrows of the driver's session maps, queues and accept channel"
+)]
 fn route_listener_event(
     owner: &mut Owner,
     event: crate::AdmissionEvent,
@@ -3299,7 +3305,10 @@ fn route_listener_event(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "split borrows of the driver's session maps, queues and accept channel"
+)]
 fn route_listener_connected(
     owner: &mut Owner,
     id: crate::LogicalPeerId,
@@ -3333,7 +3342,10 @@ fn route_listener_connected(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "payload plus split borrows of the driver's inbox, control and send-queue state"
+)]
 fn route_listener_data(
     owner: &mut Owner,
     id: crate::LogicalPeerId,
@@ -3425,7 +3437,10 @@ fn route_listener_key_refresh(
 /// inbound channel, or retire it and fail any still-pending connect once
 /// the attempt is truly over -- split out of [`run_driver`]'s own loop body
 /// to keep its cognitive complexity down.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "split borrows of the driver's caller inboxes, controls and pending connects"
+)]
 fn route_caller_event(
     owner: &mut Owner,
     event: crate::CallerEvent,
@@ -3503,7 +3518,10 @@ fn route_caller_event(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "split borrows of the driver's caller inboxes, controls and pending connects"
+)]
 fn route_caller_connected(
     owner: &mut Owner,
     id: crate::LogicalCallerId,
@@ -3543,7 +3561,10 @@ fn route_caller_connected(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "payload plus split borrows of the driver's inbox, control and send-queue state"
+)]
 fn route_caller_data(
     owner: &mut Owner,
     id: crate::LogicalCallerId,

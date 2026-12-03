@@ -94,7 +94,10 @@ where
 
     /// Drain every currently indexed due key. The heap is bounded by the
     /// caller-owned key set and stale-amplification invariant.
-    #[allow(dead_code)]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "only tests drain the whole heap")
+    )]
     pub fn pop_due(&mut self, now: MonotonicDeadline, out: &mut Vec<K>) {
         let _ = self.pop_due_bounded(now, self.heap.len(), out);
     }

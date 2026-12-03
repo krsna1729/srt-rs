@@ -412,7 +412,10 @@ impl SrtTxRig {
     /// ConnectionOutput::SendPacket(Vec<u8>) -> poll_output drain.
     ///
     /// Delivery/decrypt/ACK are done after the timer stops.
-    #[allow(clippy::cognitive_complexity)]
+    #[expect(
+        clippy::cognitive_complexity,
+        reason = "timed region must stay one inline loop so helper calls don't skew the measurement"
+    )]
     fn timed_tx_round(&mut self) -> Duration {
         let now = ts(self.now_us);
 

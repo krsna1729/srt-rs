@@ -8,7 +8,10 @@
 //! page-at-a-time, and peer NAK ranges intersect occupied bitmasks directly
 //! without per-sequence tree lookup.
 
-#![allow(dead_code)]
+#![expect(
+    dead_code,
+    reason = "parts of the API are exercised only by tests and comparison harnesses"
+)]
 
 use std::mem::size_of;
 

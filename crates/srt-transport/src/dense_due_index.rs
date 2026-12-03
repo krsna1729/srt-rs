@@ -25,7 +25,10 @@ pub struct DenseDueIndex {
     generations: Vec<u32>,
 }
 
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "bench-internals exports the full deadline index API"
+)]
 impl DenseDueIndex {
     /// Set or update the deadline of an occupied slot; an empty slot is
     /// ignored.

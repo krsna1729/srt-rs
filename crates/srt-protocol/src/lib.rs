@@ -18,7 +18,13 @@ macro_rules! count_work {
 pub(crate) mod adaptive_receiver_packet_window;
 pub(crate) mod sender_packet_window;
 
-#[allow(dead_code)]
+#[cfg_attr(
+    not(any(test, feature = "raw-codec")),
+    expect(
+        dead_code,
+        reason = "the full codec set is public only under raw-codec"
+    )
+)]
 mod buf;
 #[path = "crypto.rs"]
 mod crypto_impl;

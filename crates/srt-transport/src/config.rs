@@ -1258,14 +1258,12 @@ pub enum SocketOwnership {
 /// Both sides construct the same type; `resolve()` rejects illegal
 /// combinations once instead of scattering `if !exclusive` guards.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub struct EndpointSocketPlan {
     pub topology: ListenerTopology,
     pub ownership: SocketOwnership,
     pub promotion: PromotionPolicy,
 }
 
-#[allow(dead_code)]
 impl EndpointSocketPlan {
     #[must_use]
     pub fn new(
