@@ -1,3 +1,5 @@
+#![cfg(target_os = "linux")]
+
 //! Direct measurement of Linux's SO_REUSEPORT rerouting behavior.
 //!
 //! These tests exist to answer one question with data instead of

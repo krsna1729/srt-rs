@@ -54,6 +54,17 @@ jobs:
       - run: rustup toolchain install 1.93.0 --profile minimal
       - run: cargo +1.93.0 check -p srt-proto --all-targets --locked
 
+  portable-transport:
+    name: Portable transport (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      RUSTFLAGS: ""
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --locked -p srt-transport --no-default-features --tests
+
   secrets:
     name: Secret history scan
     runs-on: ubuntu-24.04

@@ -8,10 +8,11 @@
 //! The completion runtime (Compio) stays on its native one-buffer I/O; it
 //! does not use these helpers.
 
+use crate::config::{DEFAULT_RECV_BATCH_CAPACITY, MAX_RECV_BATCH_CAPACITY};
 use crate::socket_io::{RecvMeta, recvmsg_batch_into};
 use crate::{
-    ManualTimerStore, OutputDrainBudget, OutputDrainReport, OutputDrainStatus, collect_output_work,
-    prepend_outputs,
+    ManualTimerStore, OutputDrainBudget, OutputDrainReport, OutputDrainStatus, RecvBudget,
+    collect_output_work, prepend_outputs,
 };
 use bytes::{Bytes, BytesMut};
 use srt_proto::{ConnectionOutput, SrtConnection, Timestamp};
@@ -79,12 +80,12 @@ impl ArrivalClock {
 impl RecvBatch {
     /// Datagrams one `recvmmsg` is willing to fill. Matches the bench
     /// fast path that this type was extracted from.
-    pub const DEFAULT_CAPACITY: usize = 32;
+    pub const DEFAULT_CAPACITY: usize = DEFAULT_RECV_BATCH_CAPACITY;
     pub const DEFAULT_BUF_LEN: usize = 2048;
     /// Hard cap for receive scratch slots allocated by one batch helper.
     /// Larger values multiply fixed datagram buffers and are almost always a
     /// configuration error; callers can use multiple bounded rounds instead.
-    pub const MAX_CAPACITY: usize = 1024;
+    pub const MAX_CAPACITY: usize = MAX_RECV_BATCH_CAPACITY;
     /// Hard cap for one receive scratch buffer. UDP datagrams larger than
     /// this are reported as truncated by the kernel and never fed to SRT.
     pub const MAX_BUF_LEN: usize = srt_proto::wire::MAX_DATAGRAM_SIZE;
@@ -189,27 +190,26 @@ impl Default for RecvBatch {
 /// `SrtConnection::feed_recv_bytes`, a DATA payload reaches the receive
 /// buffer and the application without being copied.
 ///
-/// Trade-off: a delivered payload keeps its whole chunk alive until every
-/// datagram cut from it is dropped, and each datagram occupies a full slot
-/// (`slot_len`) while held. A chunk is allocated only when the current one
-/// has no room for a full batch, so allocation is per chunk, not per
-/// datagram. Completion runtimes whose kernel-provided buffers must be
-/// returned at once (Compio managed RX) keep the copying path.
+/// Ordinary receive slots share small chunks but one `recvmmsg` can span
+/// several chunks. Retaining a datagram pins at most 8 KiB, or one slot
+/// if the caller explicitly requested larger slots. Compio managed RX uses
+/// its own copying path, since it must return kernel buffers immediately.
 ///
 /// A batch built by [`Self::with_gro`] also accepts GRO-coalesced messages
 /// (the socket needs [`crate::socket_io::enable_udp_gro`]):
 /// [`drain_recv_fd_bytes`] splits each into its logical datagrams, which all
 /// share the message's arrival stamp. A coalesced message can be 64 KiB, so
-/// such a batch receives into one reused scratch buffer and copies each
-/// message, at its real size, into the chunk: one copy, but a held payload
-/// pins only its own bytes rather than a 64 KiB slot.
+/// such a batch receives into reused scratch and copies logical datagrams
+/// into bounded chunks. [`Self::take`] instead copies the original messages,
+/// giving any large coalesced message its own allocation.
 pub struct BytesRecvBatch {
-    chunk: BytesMut,
+    slots: VecDeque<BytesMut>,
+    gro_chunk: BytesMut,
     slot_len: usize,
     capacity: usize,
-    chunk_slots: usize,
     /// `capacity` slots of `slot_len` bytes for a GRO batch; empty otherwise.
     gro_scratch: Vec<u8>,
+    gro_received: usize,
     sizes: Vec<usize>,
     addrs: Vec<Option<SocketAddr>>,
     truncated: Vec<bool>,
@@ -230,8 +230,7 @@ struct Carried {
 }
 
 impl BytesRecvBatch {
-    /// Slots per chunk: several full batches before a new allocation.
-    pub const DEFAULT_CHUNK_SLOTS: usize = 128;
+    const MAX_SHARED_CHUNK_BYTES: usize = 8 * 1024;
 
     #[must_use]
     pub fn new() -> Self {
@@ -243,11 +242,12 @@ impl BytesRecvBatch {
         let capacity = datagrams.clamp(1, RecvBatch::MAX_CAPACITY);
         let slot_len = slot_len.clamp(1, RecvBatch::MAX_BUF_LEN);
         Self {
-            chunk: BytesMut::new(),
+            slots: VecDeque::new(),
+            gro_chunk: BytesMut::new(),
             slot_len,
             capacity,
-            chunk_slots: Self::DEFAULT_CHUNK_SLOTS.max(capacity),
             gro_scratch: Vec::new(),
+            gro_received: 0,
             sizes: vec![0; capacity],
             addrs: vec![None; capacity],
             truncated: vec![false; capacity],
@@ -312,61 +312,71 @@ impl BytesRecvBatch {
     /// [`Self::take`].
     pub fn recv(&mut self, fd: RawFd, limit: usize) -> io::Result<usize> {
         self.received.clear();
+        self.gro_received = 0;
         let n = limit.min(self.capacity);
         if n == 0 {
             return Ok(0);
         }
         if !self.gro_scratch.is_empty() {
-            return self.recv_compacted(fd, n);
+            let meta_len = n.min(self.meta.len());
+            self.gro_received = recvmsg_batch_into(
+                fd,
+                self.gro_scratch[..n * self.slot_len].chunks_mut(self.slot_len),
+                &mut self.sizes[..n],
+                &mut self.addrs[..n],
+                &mut self.truncated[..n],
+                &mut self.meta[..meta_len],
+            )?;
+            return Ok(self.gro_received);
         }
-        if self.chunk.len() < n * self.slot_len {
-            self.chunk = BytesMut::zeroed(self.chunk_slots * self.slot_len);
+        let slots_per_chunk = (Self::MAX_SHARED_CHUNK_BYTES / self.slot_len).max(1);
+        // Only the front chunk can be partly consumed. Keep unused slots
+        // for the next receive, including after WouldBlock.
+        let mut writable = self.slots.front().map_or(0, |front| {
+            front.len() / self.slot_len + (self.slots.len() - 1) * slots_per_chunk
+        });
+        while writable < n {
+            self.slots
+                .push_back(BytesMut::zeroed(slots_per_chunk * self.slot_len));
+            writable += slots_per_chunk;
         }
         let slot_len = self.slot_len;
         let meta_len = n.min(self.meta.len());
         let received = recvmsg_batch_into(
             fd,
-            self.chunk[..n * slot_len].chunks_mut(slot_len),
+            self.slots
+                .iter_mut()
+                .flat_map(|chunk| chunk.chunks_exact_mut(slot_len))
+                .take(n),
             &mut self.sizes[..n],
             &mut self.addrs[..n],
             &mut self.truncated[..n],
             &mut self.meta[..meta_len],
         )?;
         for &size in &self.sizes[..received] {
-            let mut slot = self.chunk.split_to(slot_len);
+            let chunk = self
+                .slots
+                .front_mut()
+                .expect("a slot for each received datagram");
+            let mut slot = chunk.split_to(slot_len);
+            if chunk.is_empty() {
+                self.slots.pop_front();
+            }
             slot.truncate(size);
             self.received.push(slot.freeze());
         }
         Ok(received)
     }
 
-    /// [`Self::recv`] for a GRO batch: receive into the scratch, then copy
-    /// each message at its real size into the chunk, a fresh chunk of
-    /// `chunk_slots` default slots once the current one is full.
-    fn recv_compacted(&mut self, fd: RawFd, n: usize) -> io::Result<usize> {
-        let slot_len = self.slot_len;
-        let meta_len = n.min(self.meta.len());
-        let received = recvmsg_batch_into(
-            fd,
-            self.gro_scratch[..n * slot_len].chunks_mut(slot_len),
-            &mut self.sizes[..n],
-            &mut self.addrs[..n],
-            &mut self.truncated[..n],
-            &mut self.meta[..meta_len],
-        )?;
-        let chunk_bytes = self.chunk_slots * RecvBatch::DEFAULT_BUF_LEN;
-        for (slot, &size) in self
-            .gro_scratch
-            .chunks(slot_len)
-            .zip(&self.sizes[..received])
-        {
-            if self.chunk.capacity() < size {
-                self.chunk = BytesMut::with_capacity(chunk_bytes.max(size));
-            }
-            self.chunk.extend_from_slice(&slot[..size]);
-            self.received.push(self.chunk.split_to(size).freeze());
+    fn pack_gro(chunk: &mut BytesMut, datagram: &[u8]) -> Bytes {
+        if datagram.len() > Self::MAX_SHARED_CHUNK_BYTES {
+            return Bytes::copy_from_slice(datagram);
         }
-        Ok(received)
+        if chunk.capacity() < datagram.len() {
+            *chunk = BytesMut::with_capacity(Self::MAX_SHARED_CHUNK_BYTES);
+        }
+        chunk.extend_from_slice(datagram);
+        chunk.split_to(datagram.len()).freeze()
     }
 
     /// The datagrams of the last [`Self::recv`], moved out: sender, the
@@ -375,6 +385,14 @@ impl BytesRecvBatch {
     pub fn take(
         &mut self,
     ) -> impl Iterator<Item = (Option<SocketAddr>, Bytes, bool, RecvMeta)> + '_ {
+        for (slot, &size) in self
+            .gro_scratch
+            .chunks(self.slot_len)
+            .zip(&self.sizes[..std::mem::take(&mut self.gro_received)])
+        {
+            self.received
+                .push(Self::pack_gro(&mut self.gro_chunk, &slot[..size]));
+        }
         self.received
             .drain(..)
             .zip(self.addrs.iter().copied())
@@ -429,14 +447,17 @@ impl BytesRecvBatch {
         let mut clock = ArrivalClock::new(now, self.floor);
         let mut received = std::mem::take(&mut self.received);
         let (mut fed, mut truncated) = (0, 0);
-        for (index, datagram) in received.drain(..).enumerate() {
+        let count = received.len().max(std::mem::take(&mut self.gro_received));
+        let mut owned = received.drain(..);
+        for index in 0..count {
+            let datagram = owned.next();
             if self.truncated[index] {
                 truncated += 1;
                 continue;
             }
             let (addr, meta) = (self.addrs[index], self.meta_of(index));
             let arrival = clock.arrival(meta);
-            for segment in segments(datagram, meta.segment_size) {
+            let mut feed = |segment| {
                 if fed + truncated < limit {
                     on_datagram(addr, segment, arrival);
                     fed += 1;
@@ -448,8 +469,18 @@ impl BytesRecvBatch {
                         arrival,
                     });
                 }
+            };
+            if let Some(datagram) = datagram {
+                feed_owned_message(datagram, meta.segment_size, feed);
+            } else {
+                let start = index * self.slot_len;
+                let message = &self.gro_scratch[start..start + self.sizes[index]];
+                for range in segment_ranges(message.len(), meta.segment_size) {
+                    feed(Self::pack_gro(&mut self.gro_chunk, &message[range]));
+                }
             }
         }
+        drop(owned);
         self.received = received;
         (fed, truncated)
     }
@@ -461,13 +492,24 @@ impl Default for BytesRecvBatch {
     }
 }
 
-/// The logical datagrams of one received message: the whole message, or
-/// for a GRO-coalesced one, each `segment_size` slice (the last may be
-/// shorter), all zero-copy.
-fn segments(datagram: Bytes, segment_size: Option<u16>) -> impl Iterator<Item = Bytes> {
-    let size = segment_size.map_or(datagram.len(), usize::from).max(1);
-    let count = datagram.len().div_ceil(size).max(1);
-    (0..count).map(move |i| datagram.slice(i * size..((i + 1) * size).min(datagram.len())))
+fn feed_owned_message(datagram: Bytes, segment_size: Option<u16>, mut feed: impl FnMut(Bytes)) {
+    if segment_size.is_none() {
+        feed(datagram);
+    } else {
+        for range in segment_ranges(datagram.len(), segment_size) {
+            feed(datagram.slice(range));
+        }
+    }
+}
+
+/// Logical datagram ranges in a received message. The final segment can be
+/// shorter; a zero-length message still represents one datagram.
+fn segment_ranges(
+    len: usize,
+    segment_size: Option<u16>,
+) -> impl Iterator<Item = std::ops::Range<usize>> {
+    let size = segment_size.map_or(len, usize::from).max(1);
+    (0..len.div_ceil(size).max(1)).map(move |i| i * size..((i + 1) * size).min(len))
 }
 
 /// [`drain_recv_fd`] over a [`BytesRecvBatch`]: each complete datagram is
@@ -530,61 +572,6 @@ pub(crate) fn drain_recv_bytes_with(
     }
     batch.floor = batch.floor.max(now);
     Ok(report)
-}
-
-/// Per-wake bound on batched receive so a busy socket cannot starve
-/// timers and sibling work. Both fields are enforced exactly (T02): a
-/// drain never performs more than `max_rounds` `recvmmsg` calls, never
-/// feeds more than `max_datagrams` datagrams to the protocol, and a
-/// `recvmmsg` call itself never asks the kernel for more than the
-/// remaining datagram budget. `0` in either field means "do no receive
-/// work this call" -- not "at least one", so a caller that genuinely
-/// wants to pause receiving gets that, truthfully, rather than a silently
-/// forced minimum.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RecvBudget {
-    /// Maximum number of `recvmmsg` syscalls. `0` performs none.
-    pub max_rounds: usize,
-    /// Maximum number of (non-truncated) datagrams fed to the protocol.
-    /// `0` feeds none.
-    pub max_datagrams: usize,
-}
-
-impl RecvBudget {
-    #[must_use]
-    pub const fn new(max_rounds: usize, max_datagrams: usize) -> Self {
-        Self {
-            max_rounds,
-            max_datagrams,
-        }
-    }
-
-    /// One readiness visit expressed as receive rounds. Each round permits up
-    /// to [`RecvBatch::DEFAULT_CAPACITY`] datagrams.
-    #[must_use]
-    pub const fn from_rounds(rounds: usize) -> Self {
-        Self::new(rounds, rounds.saturating_mul(RecvBatch::DEFAULT_CAPACITY))
-    }
-
-    /// Build a budget for a datagram quantum using the actual receive batch
-    /// capacity. The syscall count is derived, so batching and non-batching
-    /// paths expose the same maximum number of datagrams to the protocol.
-    #[must_use]
-    pub const fn for_datagrams(max_datagrams: usize, batch_capacity: usize) -> Self {
-        let capacity = if batch_capacity == 0 {
-            1
-        } else {
-            batch_capacity
-        };
-        let rounds = max_datagrams.saturating_add(capacity.saturating_sub(1)) / capacity;
-        Self::new(rounds, max_datagrams)
-    }
-}
-
-impl Default for RecvBudget {
-    fn default() -> Self {
-        Self::from_rounds(2)
-    }
 }
 
 /// Work completed by one bounded receive drain.
@@ -1583,6 +1570,53 @@ mod tests {
     }
 
     #[test]
+    fn bytes_drain_bounds_shared_storage_without_shrinking_the_syscall() {
+        use std::os::fd::AsRawFd;
+        let receiver = std::net::UdpSocket::bind("127.0.0.1:0").expect("receiver");
+        receiver.set_nonblocking(true).expect("nonblocking");
+        let sender = std::net::UdpSocket::bind("127.0.0.1:0").expect("sender");
+        sender
+            .connect(receiver.local_addr().expect("addr"))
+            .unwrap();
+        let mut batch = BytesRecvBatch::new();
+        let fd = receiver.as_raw_fd();
+
+        for byte in 0..3 {
+            sender.send(&[byte]).expect("send");
+        }
+        assert_eq!(batch.recv(fd, 32).expect("recv"), 3);
+        let (_, first, _, _) = batch.take().next().expect("first datagram");
+
+        for byte in 3..35 {
+            sender.send(&[byte]).expect("send");
+        }
+        let mut got = Vec::new();
+        let report = drain_recv_fd_bytes(
+            fd,
+            &mut batch,
+            RecvBudget::new(1, 32),
+            Timestamp::from_micros(0),
+            |_, datagram, _| got.push(datagram),
+        )
+        .expect("drain");
+        assert_eq!(report.syscalls, 1);
+        assert_eq!(
+            got.iter().map(|d| d[0]).collect::<Vec<_>>(),
+            (3..35).collect::<Vec<_>>()
+        );
+        let next_chunk = got.remove(1);
+        drop(got);
+        drop(batch);
+        assert_eq!(first.as_ref(), &[0]);
+        assert_eq!(next_chunk.as_ref(), &[4]);
+        assert!(
+            first.is_unique(),
+            "a datagram in the next chunk still pins the first"
+        );
+        assert!(next_chunk.is_unique());
+    }
+
+    #[test]
     fn bytes_drain_skips_truncated_datagrams_and_honours_the_budget() {
         use std::os::fd::AsRawFd;
         let receiver = std::net::UdpSocket::bind("127.0.0.1:0").expect("receiver");
@@ -1658,6 +1692,38 @@ mod tests {
             .zip([100, 100, 50])
             .flat_map(|(&byte, len)| std::iter::repeat_n(byte, len))
             .collect()
+    }
+
+    #[test]
+    fn gro_drain_releases_large_message_storage_between_retained_segments() {
+        use std::os::fd::AsRawFd;
+        let (receiver, sender) = gro_pair(1024);
+        let mut message = vec![0; 9 * 1024];
+        message[1024..].fill(1);
+        sender.send(&message).expect("send coalesced message");
+        let mut batch = BytesRecvBatch::with_gro(4);
+        let mut got = Vec::new();
+        for limit in [1, 8] {
+            drain_recv_fd_bytes(
+                receiver.as_raw_fd(),
+                &mut batch,
+                RecvBudget::new(1, limit),
+                Timestamp::from_micros(0),
+                |_, datagram, _| got.push(datagram),
+            )
+            .expect("drain");
+        }
+        assert_eq!(got.len(), 9);
+        let last = got.pop().expect("last segment");
+        got.truncate(1);
+        assert_eq!(got[0].as_ref(), &[0; 1024]);
+        assert_eq!(last.as_ref(), &[1; 1024]);
+        drop(batch);
+        assert!(
+            got[0].is_unique(),
+            "a carried segment in a later chunk still pins the first"
+        );
+        assert!(last.is_unique());
     }
 
     #[test]

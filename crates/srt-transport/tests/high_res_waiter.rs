@@ -1,3 +1,5 @@
+#![cfg(target_os = "linux")]
+
 //! Issue #82 A2 waiter semantics without a live bench campaign.
 //!
 //! Pins deadline selection, wake-all-due after one park, and the no-spin

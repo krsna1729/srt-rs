@@ -1,12 +1,6 @@
 use std::net;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// Target 16 MB per socket. Adapters set this explicitly on every socket
-/// they own (never via sysctl) and read back the effective value --
-/// Linux doubles the request and clamps to `net.core.rmem_max`, so the
-/// granted size can be smaller than asked.
-pub const SOCK_BUF_BYTES: usize = 16 << 20;
-
 /// Kernel-granted socket buffer sizes observed across this process's sockets.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct SocketBufferStats {

@@ -1,11 +1,16 @@
+#[cfg(target_os = "linux")]
 use crate::{
     BatchIoStats, CallerConfig, ConfigError, GroupConfig, ManualTimerStore, OutputDrainBudget,
     OutputDrainReport, RecvBatch, RecvBudget, RecvDrainReport, RuntimeFlavor,
     drain_connected_outputs, drain_recv_fd_with_capacity, sendmsg_connected_batch,
 };
+#[cfg(target_os = "linux")]
 use srt_proto::{Bytes, ConnectionOutput, SrtConnection, Timestamp};
+#[cfg(target_os = "linux")]
 use std::collections::VecDeque;
+#[cfg(target_os = "linux")]
 use std::fmt;
+#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 
 // ---------------------------------------------------------------------------
@@ -15,6 +20,7 @@ use std::os::fd::AsRawFd;
 /// One outbound leg supplied when constructing a [`GroupConn`]. The socket
 /// must be connected and nonblocking; [`GroupConn::caller`] constructs such
 /// legs from [`CallerConfig`] when an application does not need custom I/O.
+#[cfg(target_os = "linux")]
 pub struct GroupConnectionLeg {
     pub member_id: u32,
     pub weight: u16,
@@ -23,6 +29,7 @@ pub struct GroupConnectionLeg {
 }
 
 /// Configuration for one outbound leg of a bonded caller.
+#[cfg(target_os = "linux")]
 #[derive(Clone, Debug)]
 pub struct GroupCallerLeg {
     pub member_id: u32,
@@ -30,6 +37,7 @@ pub struct GroupCallerLeg {
     pub caller: CallerConfig,
 }
 
+#[cfg(target_os = "linux")]
 impl GroupCallerLeg {
     #[must_use]
     pub fn new(member_id: u32, weight: u16, caller: CallerConfig) -> Self {
@@ -42,6 +50,7 @@ impl GroupCallerLeg {
 }
 
 /// Failure while constructing a bonded caller.
+#[cfg(target_os = "linux")]
 #[derive(Debug)]
 pub enum GroupBuildError {
     Config(ConfigError),
@@ -50,6 +59,7 @@ pub enum GroupBuildError {
     InvalidGroupType,
 }
 
+#[cfg(target_os = "linux")]
 impl fmt::Display for GroupBuildError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -61,6 +71,7 @@ impl fmt::Display for GroupBuildError {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl std::error::Error for GroupBuildError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
@@ -72,24 +83,28 @@ impl std::error::Error for GroupBuildError {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl From<ConfigError> for GroupBuildError {
     fn from(value: ConfigError) -> Self {
         Self::Config(value)
     }
 }
 
+#[cfg(target_os = "linux")]
 impl From<std::io::Error> for GroupBuildError {
     fn from(value: std::io::Error) -> Self {
         Self::Io(value)
     }
 }
 
+#[cfg(target_os = "linux")]
 impl From<srt_proto::Error> for GroupBuildError {
     fn from(value: srt_proto::Error) -> Self {
         Self::Protocol(value)
     }
 }
 
+#[cfg(target_os = "linux")]
 struct GroupLegIo {
     member_id: u32,
     socket: std::net::UdpSocket,
@@ -99,6 +114,7 @@ struct GroupLegIo {
     batch_capacity: usize,
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Clone, Copy)]
 struct GroupLegPolicy {
     recv_budget: RecvBudget,
@@ -107,6 +123,7 @@ struct GroupLegPolicy {
 }
 
 /// Per-leg I/O work completed by one [`GroupConn::drive`] call.
+#[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GroupLegDriveReport {
     pub member_id: u32,
@@ -127,11 +144,13 @@ pub struct GroupLegDriveReport {
 }
 
 /// Work completed by one bounded bonded-transport maintenance call.
+#[cfg(target_os = "linux")]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GroupDriveReport {
     pub legs: Vec<GroupLegDriveReport>,
 }
 
+#[cfg(target_os = "linux")]
 impl GroupDriveReport {
     #[must_use]
     pub fn received_datagrams(&self) -> usize {
@@ -302,6 +321,7 @@ pub(crate) fn group_connection_stats(
 /// then call [`Self::drive`] when any leg is readable or a timer is due. That
 /// keeps group semantics in one implementation instead of copying subtly
 /// different versions into every runtime adapter.
+#[cfg(target_os = "linux")]
 pub struct GroupConn {
     group: srt_proto::SrtGroup,
     legs: Vec<GroupLegIo>,
@@ -313,6 +333,7 @@ pub struct GroupConn {
     io_stats: BatchIoStats,
 }
 
+#[cfg(target_os = "linux")]
 impl GroupConn {
     /// Build a group around caller configurations, binding one connected UDP
     /// socket and initiating one SRT handshake for every supplied leg. Every
@@ -672,6 +693,7 @@ impl GroupConn {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn drain_group_leg_outputs(
     conn: &mut SrtConnection,
     leg: &mut GroupLegIo,
@@ -694,6 +716,7 @@ fn drain_group_leg_outputs(
 /// so a consumer of `GroupLegDriveReport::newly_broken` watching for a
 /// once-per-failure edge (trigger failover, emit one alert) needs this
 /// distinction, not "did this call attempt to mark it".
+#[cfg(target_os = "linux")]
 fn mark_member_broken_if_new(group: &mut srt_proto::SrtGroup, member_id: u32) -> bool {
     let was_broken = group
         .member(member_id)
@@ -701,7 +724,7 @@ fn mark_member_broken_if_new(group: &mut srt_proto::SrtGroup, member_id: u32) ->
     group.mark_member_broken(member_id) && !was_broken
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod group_conn_tests {
     use super::*;
     use crate::{BatchingPolicy, ListenerTopology, SocketBufferConfig, WorkerCount};

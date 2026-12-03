@@ -18,12 +18,9 @@
 //!
 //! Three layers:
 //!
-//! 1. **Shared utilities** (always compiled, no runtime deps):
-//!    `ManualTimerStore`, `HighResWaiter`, `bind_reuseport`, `recvmsg_batch`,
-//!    `sendmsg_batch`, `RecvBatch`, `flush_destined`.
-//!    Protocol-level primitives that all runtimes need. These are available
-//!    under [`advanced::driver`], [`advanced::native_io`], and
-//!    [`advanced::platform`]; scheduling indexes remain implementation detail.
+//! 1. **Shared utilities**: [`advanced::driver`] provides portable timer and
+//!    work budgets. On Linux, `advanced::native_io` and `advanced::platform`
+//!    add socket, wait and deployment helpers without runtime dependencies.
 //!    `HighResWaiter` is the issue #82 A2 worker primitive: one
 //!    high-resolution wait per worker (`epoll_pwait2` / absolute `timerfd`),
 //!    a min-heap of absolute `CLOCK_MONOTONIC` deadlines, and service of
@@ -39,32 +36,30 @@
 //!    cross-thread move is correct by construction; `IngressTelemetry`
 //!    defines the counters and the report line once.
 //!
-//! 3. **Runtime adapters** (feature-gated). Two shapes, and the difference
-//!    matters for what an application should build against:
+//! 3. **Runtime adapters** (Linux-only, feature-gated). Choose the endpoint
+//!    shape for small session counts or the sharded Owner for high density:
 //!
 //!    | Runtime | Endpoint shape | High-density shape |
 //!    |---|---|---|
-//!    | `mio` | [`mio_transport::Conn`]: one socket, one connection | [`mio_transport::Owner`] |
-//!    | `tokio` | [`tokio_transport::Conn`], plus the managed [`tokio_transport::Facade`] | [`tokio_transport::Owner`] |
-//!    | `compio` | [`compio_transport::Conn`]: simple endpoint/interop API | [`compio_transport::Owner`] |
+//!    | `mio` | `mio_transport::Conn` | `mio_transport::Owner` |
+//!    | `tokio` | `tokio_transport::Conn`, `tokio_transport::Facade` | `tokio_transport::Owner` |
+//!    | `compio` | `compio_transport::Conn` | `compio_transport::Owner` |
 //!
-//!    `Mio` and `Tokio` are the portability/reference adapters. `Compio` is
-//!    the production high-density substrate, and its two shapes are not
-//!    interchangeable:
+//!    Mio and Tokio are the reference adapters. Compio is the production
+//!    high-density substrate. Its two shapes are not interchangeable:
 //!
-//!    * [`compio_transport::Conn`] is the *simple endpoint* API: one
+//!    * `compio_transport::Conn` is the *simple endpoint* API: one
 //!      `SrtConnection`, one socket, one task. Right for an interop test, a
 //!      reference implementation, or an application that genuinely has a
 //!      handful of sessions.
-//!    * [`compio_transport::Owner`] is the *high-density* API and the one an
+//!    * `compio_transport::Owner` is the *high-density* API and the one an
 //!      embedding application (Restream and friends) should build against:
 //!      one shared listener UDP socket plus one shared caller UDP socket per
 //!      owner, O(1) runtime engines per owner (a fixed TX lane pool and one
 //!      managed RX task per socket), bounded per-visit budgets, a finite
 //!      direct-final-buffer TX pool, and **no task or thread per SRT
 //!      destination**. A shard is one `Owner` driven by
-//!      [`compio_transport::Owner::service`] and
-//!      [`compio_transport::Owner::wait_for_activity`]; the number of
+//!      `Owner::service` and `Owner::wait_for_activity`; the number of
 //!      connections on it is protocol state, not scheduler state.
 //!
 //!    Do not integrate by spawning one `Conn` task per destination: that
@@ -111,28 +106,36 @@ mod admission;
 mod caller;
 mod caller_pool;
 mod config;
+#[cfg(target_os = "linux")]
 mod cpu;
 mod dense_slot_arena;
 pub(crate) use dense_slot_arena::{DenseSlotArena, MAX_DENSE_SLOTS, PeerSlotId};
 mod dense_due_index;
 pub(crate) use dense_due_index::DenseDueIndex;
+#[cfg(target_os = "linux")]
 mod batch;
+#[cfg(target_os = "linux")]
 mod deadline_heap;
 mod due_index;
 mod group_conn;
 mod handoff;
+#[cfg(target_os = "linux")]
 mod high_res_waiter;
 mod id_hash;
 mod indexed_heap;
 mod keyed_queue;
+#[cfg(target_os = "linux")]
 mod owner_layout;
 mod retirement;
+#[cfg(target_os = "linux")]
 mod reuseport_group;
 mod route_index;
+#[cfg(target_os = "linux")]
 pub use owner_layout::{ListenerTransfer, OwnerListenerPlan, ReusePortMember, owner_plans};
 mod sink;
-#[cfg(any(feature = "compio", feature = "tokio"))]
+#[cfg(all(target_os = "linux", any(feature = "compio", feature = "tokio")))]
 mod slot_wakeups;
+#[cfg(target_os = "linux")]
 mod socket_io;
 mod telemetry;
 mod timer;
@@ -182,9 +185,12 @@ pub mod advanced {
     /// Bonded-group socket/protocol ownership.
     pub mod group {
         pub use super::super::group_conn::{
-            GroupAggregateStats, GroupBuildError, GroupCallerLeg, GroupConn, GroupConnectionLeg,
-            GroupConnectionStats, GroupDriveReport, GroupLegDriveReport, GroupLegStats,
-            InboundGroupStats,
+            GroupAggregateStats, GroupConnectionStats, GroupLegStats, InboundGroupStats,
+        };
+        #[cfg(target_os = "linux")]
+        pub use super::super::group_conn::{
+            GroupBuildError, GroupCallerLeg, GroupConn, GroupConnectionLeg, GroupDriveReport,
+            GroupLegDriveReport,
         };
     }
 
@@ -195,8 +201,8 @@ pub mod advanced {
 
     /// Runtime-neutral bounded driver operations.
     pub mod driver {
-        pub use super::super::batch::RecvBudget;
-        #[cfg(any(feature = "mio", feature = "tokio"))]
+        pub use super::super::config::RecvBudget;
+        #[cfg(all(target_os = "linux", any(feature = "mio", feature = "tokio")))]
         pub use super::super::deadline_heap::schedule_wait_micros;
         pub use super::super::timer::ManualTimerStore;
         pub use super::super::{
@@ -205,6 +211,7 @@ pub mod advanced {
     }
 
     /// Native I/O and wait primitives for custom event-loop owners.
+    #[cfg(target_os = "linux")]
     pub mod native_io {
         pub use super::super::batch::{
             BatchIoStats, BytesRecvBatch, RecvBatch, RecvDrainReport, SendFlushReport,
@@ -221,12 +228,14 @@ pub mod advanced {
     }
 
     /// Platform and socket deployment helpers.
+    #[cfg(target_os = "linux")]
     pub mod platform {
+        pub use super::super::config::SOCK_BUF_BYTES;
         pub use super::super::cpu::{
             available_cpus, current_cpu_spec, parse_cpu_spec, restrict_to_cpu_list,
         };
         pub use super::super::socket_io::{
-            SOCK_BUF_BYTES, SocketBufferStats, bind_reuseport, set_sock_bufs, socket_buffer_stats,
+            SocketBufferStats, bind_reuseport, set_sock_bufs, socket_buffer_stats,
         };
     }
 
@@ -260,22 +269,22 @@ pub mod test_support {
 
 // --- Feature-gated runtime adapters (src/runtimes/) ---
 
-#[cfg(feature = "mio")]
+#[cfg(all(target_os = "linux", feature = "mio"))]
 #[path = "runtimes/mio.rs"]
 pub mod mio_transport;
-#[cfg(feature = "mio")]
+#[cfg(all(target_os = "linux", feature = "mio"))]
 pub use mio_transport as mio;
 
-#[cfg(feature = "tokio")]
+#[cfg(all(target_os = "linux", feature = "tokio"))]
 #[path = "runtimes/tokio.rs"]
 pub mod tokio_transport;
-#[cfg(feature = "tokio")]
+#[cfg(all(target_os = "linux", feature = "tokio"))]
 pub use tokio_transport as tokio;
 
-#[cfg(feature = "compio")]
+#[cfg(all(target_os = "linux", feature = "compio"))]
 #[path = "runtimes/compio.rs"]
 pub mod compio_transport;
-#[cfg(feature = "compio")]
+#[cfg(all(target_os = "linux", feature = "compio"))]
 pub use compio_transport as compio;
 
 // --- Public re-exports: config ---
@@ -302,15 +311,17 @@ pub(crate) use admission::{
     LogicalPeerId, LogicalPeerMut, LogicalPeerStats, NewlyConnectedPeer, PeerTable,
     PeerTableConfig, RejectionReason, RemovedLogicalPeer, RemovedPeerLeg, is_ordered_close,
 };
-#[cfg(feature = "tokio")]
+#[cfg(all(target_os = "linux", feature = "tokio"))]
 pub(crate) use batch::destined_send_limit;
+#[cfg(target_os = "linux")]
 pub(crate) use batch::drain_recv_fd_with_capacity;
-#[cfg(feature = "mio")]
+#[cfg(all(target_os = "linux", feature = "mio"))]
 pub(crate) use batch::flush_destined_bounded;
+#[cfg(target_os = "linux")]
 #[expect(unused_imports, reason = "internal facade; no build uses every name")]
 pub(crate) use batch::{
-    BatchIoStats, BytesRecvBatch, RecvBatch, RecvBudget, RecvDrainReport, SendFlushReport,
-    apply_send_result, drain_recv_fd, drain_recv_fd_bytes, flush_destined,
+    BatchIoStats, BytesRecvBatch, RecvBatch, RecvDrainReport, SendFlushReport, apply_send_result,
+    drain_recv_fd, drain_recv_fd_bytes, flush_destined,
 };
 #[expect(unused_imports, reason = "internal facade; no build uses every name")]
 pub(crate) use caller::{
@@ -323,31 +334,39 @@ pub(crate) use caller_pool::{
     CallerPool, CallerPoolStats, MAX_CALLER_POOL_IN_FLIGHT, MAX_CALLER_POOL_QUEUE, PoolEvent,
     PoolOutcome, PoolRequestId,
 };
+#[cfg(target_os = "linux")]
 #[expect(unused_imports, reason = "internal facade; no build uses every name")]
 pub(crate) use cpu::{available_cpus, current_cpu_spec, parse_cpu_spec, restrict_to_cpu_list};
 #[allow(
     unused_imports,
     reason = "test builds without mio or tokio import it but do not call it"
 )]
-#[cfg(any(test, feature = "mio", feature = "tokio"))]
+#[cfg(all(target_os = "linux", any(test, feature = "mio", feature = "tokio")))]
 pub(crate) use deadline_heap::schedule_wait_micros;
 pub(crate) use due_index::DueIndex;
 #[expect(unused_imports, reason = "internal facade; no build uses every name")]
 pub(crate) use group_conn::{
-    GroupAggregateStats, GroupBuildError, GroupCallerLeg, GroupConn, GroupConnectionLeg,
-    GroupConnectionStats, GroupDriveReport, GroupLegDriveReport, GroupLegStats, InboundGroupStats,
+    GroupAggregateStats, GroupConnectionStats, GroupLegStats, InboundGroupStats,
+};
+#[cfg(target_os = "linux")]
+#[expect(unused_imports, reason = "internal facade; no build uses every name")]
+pub(crate) use group_conn::{
+    GroupBuildError, GroupCallerLeg, GroupConn, GroupConnectionLeg, GroupDriveReport,
+    GroupLegDriveReport,
 };
 #[expect(unused_imports, reason = "internal facade; no build uses every name")]
 pub(crate) use handoff::{Handoff, WorkerMessage};
+#[cfg(target_os = "linux")]
 #[expect(unused_imports, reason = "internal facade; no build uses every name")]
 pub(crate) use high_res_waiter::{
     HighResWaiter, MAX_WAITER_KEYS, MonotonicDeadline, PlannedWait, WaitBackend, WaitOutcome,
     deadline_from_wait, plan_wait,
 };
+#[cfg(target_os = "linux")]
 #[expect(unused_imports, reason = "internal facade; no build uses every name")]
 pub(crate) use socket_io::{
-    SOCK_BUF_BYTES, SocketBufferStats, bind_reuseport, recvmsg_batch, sendmsg_batch,
-    sendmsg_connected_batch, set_sock_bufs, socket_buffer_stats,
+    SocketBufferStats, bind_reuseport, recvmsg_batch, sendmsg_batch, sendmsg_connected_batch,
+    set_sock_bufs, socket_buffer_stats,
 };
 #[expect(unused_imports, reason = "internal facade; no build uses every name")]
 pub(crate) use telemetry::{IngressTelemetry, ShardTelemetry};
@@ -360,9 +379,11 @@ pub use telemetry::{
     ShardOverloadReason, ShardTelemetrySnapshot,
 };
 // Internal helpers used by runtime and group_conn modules.
+#[cfg(target_os = "linux")]
 pub(crate) use batch::drain_connected_outputs;
-#[cfg(feature = "tokio")]
+#[cfg(all(target_os = "linux", feature = "tokio"))]
 pub(crate) use batch::drain_output_work;
+#[cfg(target_os = "linux")]
 pub(crate) use caller::{collect_output_work, prepend_outputs};
 
 // Internal types used by admission and caller modules.
@@ -406,7 +427,7 @@ impl OutputDrainBudget {
         )
     }
 
-    #[cfg(any(feature = "mio", feature = "tokio"))]
+    #[cfg(all(target_os = "linux", any(feature = "mio", feature = "tokio")))]
     pub(crate) fn consume(&mut self, actions: usize, packets: usize, bytes: usize) {
         self.max_actions = self.max_actions.saturating_sub(actions);
         self.max_packets = self.max_packets.saturating_sub(packets);
@@ -475,7 +496,7 @@ impl SrtStackConfig {
         .validate()
         .map_err(from_config)?;
         validate_output_budget(self.output_drain).map_err(from_config)?;
-        if self.socket_buffer_bytes > libc::c_int::MAX as usize {
+        if self.socket_buffer_bytes > i32::MAX as usize {
             return Err(invalid(
                 "socket_buffer_bytes exceeds the OS socket option range".to_string(),
             ));
@@ -513,6 +534,7 @@ impl SrtStackConfig {
         }
     }
 
+    #[cfg(target_os = "linux")]
     pub fn bind_reuseport(&self, port: u16) -> std::io::Result<std::net::UdpSocket> {
         self.validate()?;
         bind_reuseport(port, self.socket_buffer_bytes)
