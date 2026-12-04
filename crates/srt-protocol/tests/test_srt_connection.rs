@@ -2331,6 +2331,52 @@ fn key_rotation_exchanges_km_control_packets_and_data_keeps_flowing() {
     assert_eq!(listener.state(), ConnectionState::Connected);
 }
 
+#[test]
+fn automatic_key_refresh_rejects_nonce_reuse_before_admission() {
+    let options = || ConnectionOptions {
+        passphrase: Some("rotation-passphrase".to_owned()),
+        cipher_mode: CipherMode::Gcm,
+        key_length: KeyLength::Aes256,
+        ..test_options()
+    };
+    let connected_caller = || {
+        let mut caller = SrtConnection::new_caller(options());
+        let mut listener = SrtConnection::new_listener(options());
+        establish_connection(&mut caller, &mut listener).expect("encrypted handshake");
+        caller.enable_automatic_key_refresh();
+        caller
+    };
+
+    let mut caller = connected_caller();
+    caller
+        .seed_encrypted_packet_count_for_test((1 << 31) - 1)
+        .unwrap();
+    let now = ts(1_000_000);
+    let next = caller.next_sequence_number();
+    let fragmented = vec![0; caller.effective_max_payload_size() + 1];
+    let err = caller.send_message(&fragmented, now).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::CryptoError);
+    assert_eq!(caller.next_sequence_number(), next, "no partial admission");
+    caller.send(b"last unique sequence", now).unwrap();
+
+    // The new KMREQ has not been acknowledged, so the current generation
+    // is still active and no additional new DATA can use it.
+    let next = caller.next_sequence_number();
+    let err = caller.send(b"would reuse a nonce", now).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::CryptoError);
+    assert_eq!(caller.next_sequence_number(), next);
+
+    let mut aligned = connected_caller();
+    aligned.seed_encrypted_packet_count_for_test(1).unwrap();
+    let used = aligned.next_sequence_number().unwrap().wrapping_sub(1) & 0x7FFF_FFFF;
+    aligned.synchronize_send_sequence(used).unwrap();
+    let err = aligned
+        .send_shared_with_sequence(bytes::Bytes::from_static(b"bonded rewind"), used, now)
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::CryptoError);
+    assert_eq!(aligned.next_sequence_number(), Some(used));
+}
+
 /// V01: sequence numbers wrapping mid-stream (the 31-bit space SRT DATA
 /// packets use) across a real, connected transfer -- not just
 /// `SenderBuffer`'s own unit-level wraparound arithmetic (already covered

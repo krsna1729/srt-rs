@@ -115,6 +115,12 @@ ACK/NAK cadence, keepalive, handshake retry, inactivity timeout, shutdown retry,
 and sender retransmission timeout are all protocol decisions; the transport only
 honours them.
 
+Encrypted caller and listener connections, including bonded legs, schedule
+transmit key refresh on the DATA admission path. An application does not need
+to drain events to trigger refresh; the Owner drives the normal KMREQ/KMRSP
+output and timers. An expired or blocked rotation cannot make the transmitter
+reuse a sequence number under the same key.
+
 ### 6. Explicit continuation, never hidden queueing
 
 Work a visit does not finish stays visible: the report says whether work remains
@@ -499,6 +505,7 @@ config-level halves in `caller_pool.rs` and `config.rs`.
 | 3 reserve before materialize | `tx_pool_exhaustion_leaves_protocol_datagram_pending`, `owner_connects_transfers_data_and_tracks_resources` |
 | 4 bounded service | `future_attempts_do_not_starve_handshake_tx_under_a_tiny_fixed_budget`, `tiny_budgets_let_maintenance_and_tx_both_make_progress`, `rx_budget_is_exact_and_zero_means_zero`, `service_with_zero_completion_budget_reaps_nothing`, `service_returns_tx_buffers_and_updates_completion_stats`, `one_action_budget_bounds_whole_caller_visit` |
 | 5 protocol-owned timers | `owner_wake_includes_caller_pool_attempt_deadline`, `crates/srt-transport/tests/tail_recovery.rs` |
+| 5 managed key refresh | `owner_rotates_caller_and_listener_keys_without_polling_app_events` (`compio_listener_resolver_tests.rs`), `automatic_key_refresh_rejects_nonce_reuse_before_admission` (`crates/srt-protocol/tests/test_srt_connection.rs`) |
 | 6 explicit continuation | `tx_pool_exhaustion_leaves_protocol_datagram_pending`, `owner_tx_bounded_concurrency_and_pool_exhaustion` |
 | 7 fault poisoning | `managed_rx_stream_failure_faults_the_owner`, `rx_consumer_fault_stops_rx_maintenance_and_tx`, `owner_fault_gates_listen_and_connect_through_public_apis`, `failed_attach_does_not_freeze_the_owner`, `a_dead_tx_lane_poisons_the_owner_and_cannot_continue_at_reduced_capacity` |
 | 8 admission/backpressure | listener resolver (`compio_listener_resolver_tests.rs`): `per_streamid_crypto_and_latency_apply_through_owner_rx`, `resolver_reject_refuses_the_publisher`, `resolver_defer_is_bounded_by_the_half_open_ttl`, `resolver_is_not_invoked_for_data_ack_nak_or_timers`, `every_compio_listener_admission_site_uses_the_one_helper`, `same_receiver_group_id_across_legs_is_one_bond`, `independent_receiver_group_ids_collide_on_the_caller`, `direct_callers_never_get_a_group_response`; `owner_rejects_session_with_incompatible_wire_ceiling`, `owner_capacity_never_rewrites_a_request_deadline`, `shared_callers_may_differ_in_deadline_but_not_in_capacity`, `bonded_legs_with_different_deadlines_are_refused_transactionally`, `pending_work_includes_runnable_pool_work`, `owner_wake_includes_caller_pool_attempt_deadline`, bonded: `bonded_connect_admits_one_logical_caller_immediately`, `queued_bonded_request_keeps_its_id_and_its_deadline_starts_at_admission`, `full_pool_refuses_a_bonded_request_without_retaining_it`, `bonded_attempt_deadline_retires_the_whole_group`, `remove_caller_reclaims_every_leg_route_and_deadline`, `bonded_leg_count_is_bounded_by_the_protocol_limit`, `rejected_bonded_attach_is_transactional`, `failed_first_bonded_admission_leaves_the_owner_untouched`, `failed_first_admission_under_managed_rx_starts_no_consumer`, `caller_side_construction_starts_no_managed_task`, `first_direct_connect_commits_side_mode_and_session_together`, `bonded_and_direct_callers_share_one_socket_at_fixed_runtime_cost`, `one_owner_calls_ipv4_and_ipv6_listeners`, `a_local_bind_of_the_other_family_is_refused`, `broadcast_send_reaches_every_established_leg`, `backup_send_uses_the_established_leg_only`, `shutdown_with_a_live_bonded_caller_is_quiescent` |

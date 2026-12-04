@@ -675,7 +675,7 @@ impl Owner {
             let max_in_flight = prepared.connect.max_in_flight;
             self.caller = Some(OwnerCallerSide {
                 socket,
-                callers: crate::CallerPool::new(max_in_flight),
+                callers: crate::CallerPool::new(max_in_flight).with_automatic_key_refresh(),
                 recv_batch: crate::RecvBatch::with_capacity(
                     prepared.transport.recv_batch_capacity(),
                     crate::RecvBatch::DEFAULT_BUF_LEN,
@@ -2332,6 +2332,100 @@ mod owner_tests {
             })
             .collect();
         run.finish(&stats);
+    }
+
+    /// Apply `f` to the protocol connection behind each direction of one
+    /// encrypted caller/listener session: the caller's, then the listener's.
+    fn for_each_session_conn(
+        owner: &mut Owner,
+        caller_id: crate::LogicalCallerId,
+        peer_addr: SocketAddr,
+        mut f: impl FnMut(&mut SrtConnection),
+    ) {
+        let caller = owner.caller.as_mut().expect("caller side");
+        f(caller
+            .callers
+            .table_mut()
+            .direct_connection_mut_for_test(&caller_id)
+            .expect("caller connection"));
+        let peers = &mut owner.listener.as_mut().expect("listener side").peers;
+        let slot = peers
+            .peer_slot_index_for_test(peer_addr)
+            .expect("peer slot");
+        f(&mut peers.direct_peer_mut_for_test(slot).expect("peer").conn);
+    }
+
+    /// Crossing the refresh threshold on a send must start a key rotation in
+    /// both directions without the application handling `KeyRefreshNeeded`.
+    #[test]
+    fn owner_starts_caller_and_listener_key_refresh_without_app_events() {
+        use srt_proto::crypto::{CryptoContext, KmRefreshState};
+        const PASS: &str = "automatic-refresh-secret";
+
+        let start = std::time::Instant::now();
+        let mut owner = Owner::new().expect("owner builds");
+        let listener = crate::ListenerConfig::builder("127.0.0.1:0".parse().unwrap())
+            .topology(crate::ListenerTopology::PerPort)
+            .configure_transport(|transport| transport.promotion = crate::PromotionPolicy::Never)
+            .encryption(crate::EncryptionConfig::new(PASS))
+            .build()
+            .expect("listener config");
+        owner.listen(&listener).expect("listen");
+        let caller = crate::CallerConfig::builder(owner.listener_local_addr().expect("bound"))
+            .ownership(SocketOwnership::Shared)
+            .encryption(crate::EncryptionConfig::new(PASS))
+            .build()
+            .expect("caller config");
+        let PoolOutcome::Admitted(caller_id) =
+            owner.connect(&caller, now_ts(start)).expect("connect")
+        else {
+            panic!("the first caller fits the pool limit")
+        };
+
+        let mut peer = None;
+        let connected = drive_until(&mut owner, start, Duration::from_secs(5), |owner, _| {
+            let mut events = Vec::new();
+            owner.poll_listener_events(&mut events);
+            peer = peer.or_else(|| {
+                events
+                    .iter()
+                    .find(|event| matches!(event.event, ConnectionEvent::Connected))
+                    .map(|event| (event.logical_peer, event.representative_peer))
+            });
+            peer.is_some_and(|(id, _)| {
+                owner
+                    .listener_peer_mut(id)
+                    .is_some_and(|mut p| p.can_send())
+            }) && owner
+                .caller_mut(caller_id)
+                .is_some_and(|mut c| c.can_send())
+        });
+        assert!(connected, "encrypted caller and listener must connect");
+        let (peer_id, peer_addr) = peer.expect("listener admitted the caller");
+
+        for_each_session_conn(&mut owner, caller_id, peer_addr, |conn| {
+            conn.seed_encrypted_packet_count_for_test(CryptoContext::KM_REFRESH_PERIOD - 2)
+                .expect("seed refresh threshold");
+            assert_eq!(conn.km_refresh_state_for_test(), Some(KmRefreshState::Idle));
+        });
+        let now = now_ts(start);
+        owner
+            .caller_mut(caller_id)
+            .expect("caller")
+            .send(b"threshold", now)
+            .expect("caller sends");
+        owner
+            .listener_peer_mut(peer_id)
+            .expect("peer")
+            .send(b"threshold", now)
+            .expect("listener sends");
+        for_each_session_conn(&mut owner, caller_id, peer_addr, |conn| {
+            assert_eq!(
+                conn.km_refresh_state_for_test(),
+                Some(KmRefreshState::PreAnnounce),
+                "the Owner installs a fresh transmit key at the threshold"
+            );
+        });
     }
 }
 

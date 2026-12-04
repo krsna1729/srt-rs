@@ -394,7 +394,7 @@ pub(crate) fn listener_table(
     plan: Option<&OwnerListenerPlan>,
 ) -> crate::PeerTable {
     let Some((plan, router)) = plan.and_then(|plan| Some((plan, plan.router.clone()?))) else {
-        return prepared.peer_table();
+        return prepared.peer_table().with_automatic_key_refresh();
     };
     let (index, count) = plan
         .member
@@ -406,7 +406,7 @@ pub(crate) fn listener_table(
         router,
         exclusive: prepared.transport.exclusive,
     });
-    table
+    table.with_automatic_key_refresh()
 }
 
 /// Where and how this Owner binds a promoted session's connected socket.

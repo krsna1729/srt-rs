@@ -1090,6 +1090,7 @@ impl PeerSlotTarget {
 /// It lives here rather than in srt-lifecycle because it owns clocks and
 /// live protocol state, which that crate deliberately does not.
 pub struct PeerTable {
+    automatic_key_refresh: bool,
     slots: DenseSlotArena<PeerSlotTarget>,
     /// Stateless INDUCTION answers, oldest first (at most
     /// [`MAX_PENDING_INDUCTION_REPLIES`]).
@@ -1300,6 +1301,7 @@ impl PeerTable {
         // datagram, so a missing OS RNG fails construction, not traffic.
         std::sync::LazyLock::force(&SYN_COOKIES);
         Self {
+            automatic_key_refresh: false,
             slots: DenseSlotArena::with_partition(config.max_peers, index, count),
             induction_replies: VecDeque::new(),
             reply_scratch: Vec::new(),
@@ -1335,6 +1337,13 @@ impl PeerTable {
             released_slots: Vec::new(),
             freed_addresses: Vec::new(),
         }
+    }
+
+    // Built only by `owner_layout::listener_table`, which every Linux build compiles.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_automatic_key_refresh(mut self) -> Self {
+        self.automatic_key_refresh = true;
+        self
     }
 
     #[inline]
@@ -2057,6 +2066,7 @@ impl PeerTable {
     /// The half-open peer a verified CONCLUSION creates: a listener
     /// connection already past the INDUCTION it answered statelessly.
     fn new_admission_peer(
+        &self,
         logical_peer: LogicalPeerId,
         physical: PhysicalPeerKey,
         caller_socket_id: u32,
@@ -2069,6 +2079,9 @@ impl PeerTable {
         connection_options.tsbpd_delay = options.tsbpd_delay;
         connection_options.syn_cookie = Some(syn_cookie);
         let mut conn = SrtConnection::new_listener(connection_options);
+        if self.automatic_key_refresh {
+            conn.enable_automatic_key_refresh();
+        }
         // The peer's MSS is an IP-layer MTU: the path family (from the real
         // source address, not the handshake's advisory peer-IP field) turns
         // it into a datagram budget. The source IP fills the peer-IP field of
@@ -2129,7 +2142,7 @@ impl PeerTable {
             local_socket_id,
         };
         let logical_peer = self.allocate_logical_peer(LogicalPeerTarget::Direct(physical));
-        let entry = Self::new_admission_peer(
+        let entry = self.new_admission_peer(
             logical_peer,
             physical,
             packet.socket_id,
@@ -3123,7 +3136,9 @@ impl PeerTable {
             .options
             .connection_template
             .as_ref()
-            .filter(|template| template.passphrase.is_some())
+            .filter(|template| {
+                template.advertise_listener_key_length && template.passphrase.is_some()
+            })
             .map(|template| template.key_length);
         let Ok(response) = SrtConnection::stateless_induction_response(
             packet,
@@ -6248,7 +6263,7 @@ pub(crate) mod tests {
             local_socket_id: actual_id,
         };
         let logical_peer = table.allocate_logical_peer(LogicalPeerTarget::Direct(physical));
-        let entry = PeerTable::new_admission_peer(
+        let entry = table.new_admission_peer(
             logical_peer,
             physical,
             preferred_socket_id ^ 0x4000_0000,

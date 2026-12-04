@@ -2259,6 +2259,17 @@ impl CallerTable {
         }
     }
 
+    #[cfg(all(test, target_os = "linux", feature = "compio"))]
+    pub(crate) fn direct_connection_mut_for_test(
+        &mut self,
+        id: &LogicalCallerId,
+    ) -> Option<&mut SrtConnection> {
+        match self.sessions.get_mut(id)? {
+            CallerSession::Direct(leg) => Some(&mut leg.connection),
+            CallerSession::Group(_) => None,
+        }
+    }
+
     /// Whether an admitted logical caller is still establishing (subject to a
     /// request's `attempt_deadline`) or has resolved one way or another.
     ///

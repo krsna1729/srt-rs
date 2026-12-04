@@ -511,6 +511,9 @@ pub struct ConnectionOptions {
     pub key_length: KeyLength,
     /// Cipher mode (CTR or GCM).
     pub cipher_mode: CipherMode,
+    /// Whether a listener advertises `key_length` as a preference in INDUCTION.
+    /// When false, the caller chooses both cipher and key length in its KMREQ.
+    pub advertise_listener_key_length: bool,
     /// TSBPD delay (ms).
     pub tsbpd_delay: u16,
     /// SRT version.
@@ -602,6 +605,10 @@ impl fmt::Debug for ConnectionOptions {
             )
             .field("key_length", &self.key_length)
             .field("cipher_mode", &self.cipher_mode)
+            .field(
+                "advertise_listener_key_length",
+                &self.advertise_listener_key_length,
+            )
             .field("tsbpd_delay", &self.tsbpd_delay)
             .field("srt_version", &self.srt_version)
             .field("stream_id", &self.stream_id)
@@ -642,6 +649,7 @@ impl Default for ConnectionOptions {
             crypto_sek: None,
             key_length: KeyLength::Aes128,
             cipher_mode: CipherMode::Ctr,
+            advertise_listener_key_length: true,
             tsbpd_delay: 120,
             // Advertise the first version whose AES-GCM nonce and AAD match
             // `crypto::build_gcm_iv` and `DataPacket::gcm_aad`; 1.5.3 and
@@ -851,6 +859,7 @@ pub struct SrtConnection {
     /// Whether the application has already been asked for a new SEK in the
     /// current refresh cycle. Reset after `provide_new_sek` starts that cycle.
     key_refresh_notified: bool,
+    automatic_key_refresh: bool,
     /// DATA events waiting for application consumption. Control/state events
     /// are state-machine bounded; DATA arrival rate is unbounded but retained
     /// events are capped by the configured delivery/receive windows.
@@ -1448,6 +1457,7 @@ impl SrtConnection {
             peer_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
             event_queue: VecDeque::new(),
             key_refresh_notified: false,
+            automatic_key_refresh: false,
             pending_data_events: 0,
             pending_data_packets: 0,
             output_queue: VecDeque::new(),
@@ -1512,6 +1522,7 @@ impl SrtConnection {
             peer_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
             event_queue: VecDeque::new(),
             key_refresh_notified: false,
+            automatic_key_refresh: false,
             pending_data_events: 0,
             pending_data_packets: 0,
             output_queue: VecDeque::new(),
@@ -2747,10 +2758,10 @@ impl SrtConnection {
         if !self.can_send() {
             return Err(Error::invalid_state("send buffer full"));
         }
-        self.check_can_encrypt()?;
         let timestamp = self.relative_timestamp(now);
         let peer_socket_id = self.peer_socket_id;
         let max_payload_size = self.effective_max_payload_size();
+        self.check_can_encrypt(|| payload.len().div_ceil(max_payload_size.max(1)))?;
 
         let packets = {
             let sender = self
@@ -2843,7 +2854,7 @@ impl SrtConnection {
             return Err(Error::invalid_state("send buffer full"));
         }
         self.check_explicit_sequence(sequence_number)?;
-        self.check_can_encrypt()?;
+        self.check_can_encrypt(|| 1)?;
         if payload_len > self.effective_max_payload_size() {
             return Err(Error::invalid_state(
                 "payload exceeds the maximum single-packet size; use send_message to fragment it",
@@ -2867,7 +2878,7 @@ impl SrtConnection {
         }
 
         self.check_explicit_sequence(sequence_number)?;
-        self.check_can_encrypt()?;
+        self.check_can_encrypt(|| 1)?;
         if payload.len() > self.effective_max_payload_size() {
             return Err(Error::invalid_state(
                 "payload exceeds the maximum single-packet size; use send_message to fragment it",
@@ -2936,19 +2947,23 @@ impl SrtConnection {
     /// eligibility -- before `encrypt_to_wire` runs; a mid-rotation key
     /// gap must not become an accepted-then-silently-failed send that a
     /// plain `Err` return can't distinguish from an outright rejection).
-    fn check_can_encrypt(&self) -> Result<(), Error> {
+    fn check_can_encrypt(&self, packet_count: impl FnOnce() -> usize) -> Result<(), Error> {
         if self.initial_tx_pending() {
             return Err(Error::invalid_state(
                 "directional encryption key is not confirmed",
             ));
         }
-        if self
-            .crypto
-            .as_ref()
-            .is_some_and(|crypto| !crypto.can_encrypt_current_key())
-        {
+        let Some(crypto) = self.crypto.as_deref() else {
+            return Ok(());
+        };
+        if !crypto.can_encrypt_current_key() {
             return Err(Error::invalid_state(
                 "encryption key schedule not ready for current key",
+            ));
+        }
+        if self.automatic_key_refresh && !crypto.has_tx_sequence_space(packet_count()) {
+            return Err(Error::crypto_error(
+                "active transmit key has exhausted its safe packet sequence space",
             ));
         }
         Ok(())
@@ -3018,7 +3033,15 @@ impl SrtConnection {
         let Some(sender) = self.sender.as_mut() else {
             return Err(Error::invalid_state("sender buffer not initialized"));
         };
+        let previous = sender.next_sequence_number();
         if sender.synchronize_next_sequence_number(sequence_number) {
+            if self.automatic_key_refresh
+                && let Some(crypto) = self.crypto.as_deref_mut()
+            {
+                // Count a rewind as the long forward path around the sequence
+                // ring; a previously used position cannot be sent again.
+                crypto.skip_tx_sequences(sequence_number.wrapping_sub(previous) & 0x7FFF_FFFF);
+            }
             #[cfg(any(test, feature = "test-support"))]
             if let Some(checker) = self.wire_checker.as_deref_mut() {
                 checker.note_send_sequence_override(sequence_number);
@@ -3397,6 +3420,14 @@ impl SrtConnection {
         }
     }
 
+    /// Generate fresh transmit keys at the normal rotation boundary instead
+    /// of asking the application via `KeyRefreshNeeded`. Socket Owners enable
+    /// this for each connection; raw drivers can continue to supply their
+    /// own keys. A failure to start a rotation closes the connection.
+    pub fn enable_automatic_key_refresh(&mut self) {
+        self.automatic_key_refresh = true;
+    }
+
     /// Provide a new SEK and begin key refresh.
     ///
     /// Call this after receiving a `KeyRefreshNeeded` event.
@@ -3456,6 +3487,15 @@ impl SrtConnection {
             .ok_or_else(|| Error::crypto_error("encryption not enabled"))?;
         crypto.set_encrypted_packet_count_for_test(count);
         Ok(())
+    }
+
+    /// Transmit-key refresh progress, or `None` without encryption.
+    ///
+    /// Available only with the opt-in `test-support` feature, so a runtime
+    /// test can prove which layer starts a rotation.
+    #[cfg(feature = "test-support")]
+    pub fn km_refresh_state_for_test(&self) -> Option<crate::crypto_impl::KmRefreshState> {
+        self.crypto.as_ref().map(|crypto| crypto.km_refresh_state())
     }
 
     // ========================================================================
@@ -5059,19 +5099,39 @@ impl SrtConnection {
         }
     }
 
-    /// Check whether KM Refresh needs to happen and act accordingly.
-    fn check_km_refresh(&mut self, _now: Timestamp) {
-        // Check whether pre-announcing is needed.
+    /// Start a transmit-key refresh once the pre-announce threshold is reached:
+    /// install a fresh SEK when automatic refresh is enabled, otherwise ask the
+    /// application once. Returns `false` when there is no crypto context or a
+    /// failed automatic refresh closed the connection.
+    fn start_due_key_refresh(&mut self, now: Timestamp) -> bool {
         let Some(ref crypto) = self.crypto else {
-            return;
+            return false;
         };
-
-        if crypto.should_pre_announce() && !self.key_refresh_notified {
-            // Notify the outside world that a new SEK is needed.
-            self.queue_event(ConnectionEvent::KeyRefreshNeeded {
-                key_length: crypto.key_length().len(),
-            });
+        if !crypto.should_pre_announce() || self.key_refresh_notified {
+            return true;
+        }
+        let key_length = crypto.key_length().len();
+        if !self.automatic_key_refresh {
+            self.queue_event(ConnectionEvent::KeyRefreshNeeded { key_length });
             self.key_refresh_notified = true;
+            return true;
+        }
+        let mut sek = Zeroizing::new([0; KeyLength::Aes256 as usize]);
+        let sek = &mut sek[..key_length];
+        if let Err(error) = Self::random_bytes(sek, "replacement stream encryption key")
+            .and_then(|()| self.provide_new_sek(sek, now))
+        {
+            self.send_shutdown(now);
+            self.finish_local_close(DisconnectReason::ProtocolError(error.to_string()));
+            return false;
+        }
+        true
+    }
+
+    /// Check whether KM Refresh needs to happen and act accordingly.
+    fn check_km_refresh(&mut self, now: Timestamp) {
+        if !self.start_due_key_refresh(now) {
+            return;
         }
 
         // Check whether a key switch is needed.
@@ -5472,11 +5532,12 @@ impl SrtConnection {
     /// as libsrt answers by rewriting the received handshake in place
     /// (core.cpp:11768-11811); the listener adopts its ISN at CONCLUSION.
     fn send_induction_response(&mut self, request_isn: u32, now: Timestamp) {
-        let encryption_field = if self.options.passphrase.is_some() {
-            self.options.key_length.to_encryption_field()
-        } else {
-            0
-        };
+        let encryption_field =
+            if self.options.advertise_listener_key_length && self.options.passphrase.is_some() {
+                self.options.key_length.to_encryption_field()
+            } else {
+                0
+            };
 
         let mut hs = HandshakePacket::new_induction_response(
             self.options.socket_id,
