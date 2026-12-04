@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796294828965,
+  "lastUpdate": 1796381138448,
   "repoUrl": "https://github.com/krsna1729/srt-rs",
   "entries": {
     "Benchmark": [
@@ -554,6 +554,43 @@ window.BENCHMARK_DATA = {
           {
             "name": "tokio",
             "value": 42279.6,
+            "unit": "pkt/s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Saikrishna Edupuganti",
+            "username": "krsna1729",
+            "email": "6157640+krsna1729@users.noreply.github.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "2c1861977a5612a82a6bcaf9cf64127979003fd8",
+          "message": "Default typed SRT to AES-256-GCM and rotate keys in Owners (#202)\n\nProblem: typed EncryptionConfig sessions defaulted to AES-128-CTR (malleable, no\nintegrity), Owners left KM refresh to application event polling, and a GCM\nnonce derived from the 31-bit sequence number could repeat under one key if\nsequence gaps were never charged.\n\nChange:\n- EncryptionConfig::new defaults to AES-256 with GCM (CTR for AES-192);\n  .cipher_mode() overrides it; AES-192 + GCM is rejected. Typed callers stop\n  advertising a listener key length (raw ConnectionOptions unchanged).\n- SrtConnection::enable_automatic_key_refresh(): fresh random SEK at the\n  refresh threshold; Compio, Mio and Tokio Owners enable it for callers and\n  listeners; failure closes the connection. Raw drivers keep KeyRefreshNeeded.\n- CryptoContext charges skipped sequences at resync and refuses encryption\n  before 2^31 positions under one key for automatic sessions.\n- PeerTable builder gated on target_os = \"linux\", matching owner_layout.\n- SECURITY.md, README and owner contract document the defaults, CTR legacy\n  path and CSPRNG passphrases.\n\nEvidence (local, Linux x86_64):\n- typed_encryption tests 2, Compio Owner rotation 1, Mio/Tokio Owner rotation 2,\n  test_srt_connection key filter 3: all passed.\n- libsrt GCM interop (AES-128, AES-256) against libsrt built with\n  ENABLE_AEAD_API_PREVIEW=ON (openssl-evp): 2 passed.\n- Mutations caught: nonce bound u64::MAX; rotation removed from Compio, Mio and\n  Tokio caller pools.\n- PR CI green on 34a09ae.",
+          "timestamp": "2026-12-04T05:48:47Z",
+          "url": "https://github.com/krsna1729/srt-rs/commit/2c1861977a5612a82a6bcaf9cf64127979003fd8"
+        },
+        "date": 1796381138149,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "compio",
+            "value": 41787.3,
+            "unit": "pkt/s"
+          },
+          {
+            "name": "mio",
+            "value": 103675.5,
+            "unit": "pkt/s"
+          },
+          {
+            "name": "tokio",
+            "value": 64886,
             "unit": "pkt/s"
           }
         ]
