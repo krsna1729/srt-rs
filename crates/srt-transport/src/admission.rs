@@ -1339,10 +1339,8 @@ impl PeerTable {
         }
     }
 
-    #[cfg(all(
-        target_os = "linux",
-        any(test, feature = "compio", feature = "mio", feature = "tokio")
-    ))]
+    // Built only by `owner_layout::listener_table`, which every Linux build compiles.
+    #[cfg(target_os = "linux")]
     pub(crate) fn with_automatic_key_refresh(mut self) -> Self {
         self.automatic_key_refresh = true;
         self
