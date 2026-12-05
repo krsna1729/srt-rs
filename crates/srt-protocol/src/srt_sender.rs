@@ -432,6 +432,9 @@ pub struct SenderBuffer {
     total_srt_bytes_sent: u64,
     /// Retransmitted SRT datagram bytes, including SRT headers.
     total_retransmitted_srt_bytes: u64,
+    /// Fixed DATA framing for this session: the SRT header and any AEAD tag
+    /// (at most 32 bytes, so it shares padding with the other small fields).
+    data_overhead: u8,
     /// Moving average of the sent payload size (bytes, for pacing calculation).
     avg_payload_size: f64,
     /// Maximum bandwidth (bytes/sec, equivalent to `SRTO_MAXBW`, for pacing calculation).
@@ -611,6 +614,15 @@ impl SenderBuffer {
     /// actual send control is handled by pacing (`packet_send_period`)
     /// instead (`srtcore/congctl.cpp`).
     pub fn new(initial_seq: u32, flow_window: u32, latency_ms: u16) -> Self {
+        Self::new_with_encryption_overhead(initial_seq, flow_window, latency_ms, 0)
+    }
+
+    pub(crate) fn new_with_encryption_overhead(
+        initial_seq: u32,
+        flow_window: u32,
+        latency_ms: u16,
+        encryption_overhead: usize,
+    ) -> Self {
         let flow_window = flow_window.clamp(1, MAX_FLOW_WINDOW);
         let mut buf = Self {
             packets: SenderPacketWindow::new(flow_window),
@@ -632,6 +644,11 @@ impl SenderBuffer {
             total_bytes_sent: 0,
             total_srt_bytes_sent: 0,
             total_retransmitted_srt_bytes: 0,
+            data_overhead: {
+                let overhead = SRT_HEADER_SIZE + encryption_overhead;
+                debug_assert!(overhead <= usize::from(u8::MAX));
+                overhead as u8
+            },
             avg_payload_size: INITIAL_AVG_PAYLOAD_SIZE_BYTES,
             max_bandwidth_bytes_per_sec: DEFAULT_MAX_BANDWIDTH_BYTES_PER_SEC,
             total_retransmits: 0,
@@ -1328,9 +1345,13 @@ impl SenderBuffer {
         self.recompute_packet_send_period();
     }
 
-    /// Update the moving average of the sent payload size (equivalent to
-    /// libsrt's `LiveCC::updatePayloadSize`; called on every real send).
-    fn record_sent_payload_size(&mut self, size: usize) {
+    fn record_first_transmission(&mut self, size: usize) {
+        self.total_sent += 1;
+        self.total_bytes_sent += size as u64;
+        self.total_srt_bytes_sent = self
+            .total_srt_bytes_sent
+            .saturating_add((size + usize::from(self.data_overhead)) as u64);
+        // Smooth payload size as in libsrt's LiveCC::updatePayloadSize.
         self.avg_payload_size = (self.avg_payload_size * (AVG_PAYLOAD_SIZE_IIR_LEN - 1.0)
             + size as f64)
             / AVG_PAYLOAD_SIZE_IIR_LEN;
@@ -1343,7 +1364,7 @@ impl SenderBuffer {
     /// maximum bandwidth (equivalent to libsrt's
     /// `LiveCC::updatePktSndPeriod`, `srtcore/congctl.cpp`).
     fn recompute_packet_send_period(&mut self) {
-        let wire_packet_size = self.avg_payload_size + SRT_HEADER_SIZE as f64;
+        let wire_packet_size = self.avg_payload_size + f64::from(self.data_overhead);
         let period_us = 1_000_000.0 * wire_packet_size / self.max_bandwidth_bytes_per_sec as f64;
         self.packet_send_period = period_us.round() as u64;
     }
@@ -1447,12 +1468,7 @@ impl SenderBuffer {
             dest_socket_id,
         };
 
-        self.total_sent += 1;
-        self.total_bytes_sent += payload_len as u64;
-        self.total_srt_bytes_sent = self
-            .total_srt_bytes_sent
-            .saturating_add((payload_len + SRT_HEADER_SIZE) as u64);
-        self.record_sent_payload_size(payload_len);
+        self.record_first_transmission(payload_len);
 
         self.next_seq = self.next_seq.wrapping_add(1) & 0x7FFF_FFFF;
         self.next_msg = next_message_number(self.next_msg);
@@ -1521,12 +1537,7 @@ impl SenderBuffer {
                 dest_socket_id,
             };
 
-            self.total_sent += 1;
-            self.total_bytes_sent += chunk_len as u64;
-            self.total_srt_bytes_sent = self
-                .total_srt_bytes_sent
-                .saturating_add((chunk_len + SRT_HEADER_SIZE) as u64);
-            self.record_sent_payload_size(chunk_len);
+            self.record_first_transmission(chunk_len);
 
             self.next_seq = self.next_seq.wrapping_add(1) & 0x7FFF_FFFF;
             results.push((header, wire_payload));
@@ -1593,7 +1604,7 @@ impl SenderBuffer {
                     continue;
                 }
                 entry.note_retransmitted(now);
-                let wire_bytes = (entry.payload.len() + SRT_HEADER_SIZE) as u64;
+                let wire_bytes = (entry.payload.len() + usize::from(self.data_overhead)) as u64;
                 let retransmission = (
                     DataHeader {
                         sequence_number: seq,
@@ -2727,12 +2738,12 @@ pub struct SenderStats {
     pub total_data_packets_sent: u64,
     /// Payload bytes in unique original DATA packets.
     pub total_bytes_sent: u64,
-    /// All emitted SRT datagram bytes, including SRT headers and retransmissions.
+    /// All emitted SRT DATA bytes, including headers, AEAD tags and retransmissions.
     ///
     /// This deliberately excludes IP and UDP headers, which belong to the
     /// caller-owned transport and vary between IPv4 and IPv6.
     pub total_srt_bytes_sent: u64,
-    /// Retransmitted SRT datagram bytes, including SRT headers.
+    /// Retransmitted SRT DATA bytes, including headers and any AEAD tags.
     pub total_retransmitted_srt_bytes: u64,
     /// Packets declared lost by peer NAKs.
     pub total_lost: u64,
@@ -3566,7 +3577,9 @@ mod tests {
         // back -- 8 bytes, deliberate. An eleventh added `rtt_sampled` (a
         // `bool`, 8 bytes with alignment), so the peer's first real RTT
         // report replaces the initial estimate as libsrt's does instead of
-        // being smoothed into it -- deliberate.
+        // being smoothed into it -- deliberate. A twelfth added
+        // `data_overhead` (a `u8`, packed beside `rtt_sampled`), so pacing
+        // and SRT byte counters charge a negotiated GCM tag -- no growth.
         assert!(inline_bytes <= 480);
         assert_eq!(window.heap_bytes(), 8_320);
     }

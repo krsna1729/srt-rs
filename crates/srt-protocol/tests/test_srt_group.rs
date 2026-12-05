@@ -295,6 +295,180 @@ fn broadcast_receive_deduplicates_and_advances_other_links() {
     );
 }
 
+fn wrapping_receive_group(group_id: u32, window: u32) -> (SrtGroup, SrtConnection, SrtConnection) {
+    let options = ConnectionOptions {
+        flow_window_packets: window,
+        receive_buffer_packets: window,
+        ..removal_options(0x7fff_ffff)
+    };
+    let (source_a, listener_a) = establish_pair_with_options(options.clone());
+    let (source_b, listener_b) = establish_pair_with_options(options);
+    let mut group = SrtGroup::new(group_id, GroupMode::Broadcast).unwrap();
+    group.add_member(1, 1, listener_a).unwrap();
+    group.add_member(2, 1, listener_b).unwrap();
+    (group, source_a, source_b)
+}
+
+fn send_group_test_data(source: &mut SrtConnection, now: Timestamp) -> Vec<u8> {
+    source.send(b"data", now).unwrap();
+    packets_from(source)
+        .into_iter()
+        .find(|packet| matches!(SrtPacket::decode(packet), Ok(SrtPacket::Data(_))))
+        .expect("source sends one DATA packet")
+}
+
+fn member_ack_packets(group: &mut SrtGroup, member_id: u32) -> Vec<ControlPacket> {
+    packets_from(group.member_mut(member_id).unwrap().connection_mut())
+        .into_iter()
+        .filter_map(|packet| match SrtPacket::decode(&packet).unwrap() {
+            SrtPacket::Control(ack) if ack.control_type == ControlType::Ack => Some(ack),
+            _ => None,
+        })
+        .collect()
+}
+
+fn member_ack_tick(group: &mut SrtGroup, member_id: u32, now: Timestamp) -> Vec<ControlPacket> {
+    group
+        .member_mut(member_id)
+        .unwrap()
+        .connection_mut()
+        .handle_timer(TimerId::Ack, now)
+        .unwrap();
+    member_ack_packets(group, member_id)
+}
+
+fn ack_position(ack: &ControlPacket) -> u32 {
+    u32::from_be_bytes(ack.control_info[..4].try_into().unwrap())
+}
+
+#[test]
+fn group_retirement_does_not_ack_other_leg_until_actual_evidence_across_wrap() {
+    const LAST: u32 = 0x7fff_ffff;
+    let (mut group, mut source_a, mut source_b) =
+        wrapping_receive_group(0x4000_0020, REMOVAL_WINDOW);
+    let late = send_group_test_data(&mut source_b, ts(1_000));
+    assert_eq!(data_sequence(&late), LAST);
+    for (i, sequence) in [LAST, 0, 1].into_iter().enumerate() {
+        let now = ts((i as u64 + 1) * 1_000);
+        feed_member(
+            &mut group,
+            1,
+            &send_group_test_data(&mut source_a, now),
+            now,
+        );
+        assert_eq!(
+            next_data(&mut group, now).unwrap().sequence_number,
+            sequence
+        );
+    }
+
+    // Leg 2 has seen none of the three positions delivered by the group.
+    let acks = member_ack_tick(&mut group, 2, ts(10_000));
+    let [ack] = acks.as_slice() else {
+        panic!("expected one Full ACK");
+    };
+    assert_eq!(ack.control_info.len(), 28);
+    assert_eq!(ack_position(ack), LAST);
+
+    // A real sender ACKACKs the clamped position; neither cadence should
+    // repeat it after confirmation when its advertised window is unchanged.
+    let mut wire = Vec::new();
+    ack.encode(&mut wire).unwrap();
+    source_b.feed_recv_buf(&wire, ts(11_000)).unwrap();
+    transfer_to_group_member(&mut source_b, &mut group, 2, ts(12_000));
+    assert!(member_ack_tick(&mut group, 2, ts(20_000)).is_empty());
+
+    let next = send_group_test_data(&mut source_b, ts(20_000));
+    let SrtPacket::Data(mut outside) = SrtPacket::decode(&next).unwrap() else {
+        panic!("expected DATA");
+    };
+    assert_eq!(outside.sequence_number, 0);
+    let message_number = outside.message_number;
+    outside.sequence_number = 2 + REMOVAL_WINDOW;
+    wire.clear();
+    outside.encode(&mut wire).unwrap();
+    feed_member(&mut group, 2, &wire, ts(20_000));
+    assert!(member_ack_packets(&mut group, 2).is_empty());
+
+    // DATA that was valid on leg 2 arrives late, after its delivery position
+    // was retired. It proves receipt of LAST, not of the next two positions.
+    feed_member(&mut group, 2, &late, ts(21_000));
+    let acks = member_ack_packets(&mut group, 2);
+    assert_eq!(acks.iter().map(ack_position).collect::<Vec<_>>(), [0]);
+    assert!(next_data(&mut group, ts(21_000)).is_none());
+
+    // A legitimate sender drop is also evidence, even for an already
+    // retired position, but does not acknowledge the next position.
+    let socket_id = group.member(2).unwrap().connection().socket_id();
+    let mut drop = ControlPacket::new(ControlType::DropReq, 22_000, socket_id);
+    drop.type_specific_info = message_number;
+    drop.control_info.extend_from_slice(&[0; 8]); // Inclusive range 0..=0.
+    wire.clear();
+    drop.encode(&mut wire).unwrap();
+    feed_member(&mut group, 2, &wire, ts(22_000));
+    let acks = member_ack_tick(&mut group, 2, ts(31_000));
+    assert_eq!(acks.iter().map(ack_position).collect::<Vec<_>>(), [1]);
+}
+
+#[test]
+fn group_gap_retirement_unblocks_the_held_leg_suffix_across_wrap() {
+    const LAST: u32 = 0x7fff_ffff;
+    let (mut group, mut source_a, mut source_b) =
+        wrapping_receive_group(0x4000_0021, REMOVAL_WINDOW);
+    let _missing = send_group_test_data(&mut source_b, ts(1_000));
+    let suffix = send_group_test_data(&mut source_b, ts(2_000));
+    assert_eq!(data_sequence(&suffix), 0);
+    feed_member(&mut group, 2, &suffix, ts(2_000));
+    let acks = member_ack_tick(&mut group, 2, ts(10_000));
+    assert_eq!(acks.iter().map(ack_position).collect::<Vec<_>>(), [LAST]);
+
+    let head = send_group_test_data(&mut source_a, ts(11_000));
+    feed_member(&mut group, 1, &head, ts(11_000));
+    assert_eq!(
+        next_data(&mut group, ts(11_000)).unwrap().sequence_number,
+        LAST
+    );
+    // No additional leg-2 DATA is needed. Its retained packet is already
+    // evidence, and there is no remaining delivery gap before it.
+    let acks = member_ack_tick(&mut group, 2, ts(20_000));
+    assert_eq!(acks.iter().map(ack_position).collect::<Vec<_>>(), [1]);
+    assert_eq!(
+        next_data(&mut group, ts(20_000)).unwrap().sequence_number,
+        0
+    );
+    assert!(next_data(&mut group, ts(20_000)).is_none());
+}
+
+#[test]
+fn group_light_ack_reports_only_late_leg_data_across_wrap() {
+    let (mut group, mut source_a, mut source_b) = wrapping_receive_group(0x4000_0022, 128);
+    let mut late = Vec::new();
+    for i in 0..65 {
+        let now = ts((i + 1) * 1_000);
+        feed_member(
+            &mut group,
+            1,
+            &send_group_test_data(&mut source_a, now),
+            now,
+        );
+        assert!(next_data(&mut group, now).is_some());
+        if i < 64 {
+            late.push(send_group_test_data(&mut source_b, now));
+        }
+    }
+    member_ack_tick(&mut group, 2, ts(100_000));
+    for packet in &late {
+        feed_member(&mut group, 2, packet, ts(101_000));
+    }
+    let acks = member_ack_packets(&mut group, 2);
+    let [ack] = acks.as_slice() else {
+        panic!("expected one Light ACK");
+    };
+    assert_eq!(ack.control_info.len(), 4);
+    assert_eq!(ack_position(ack), 63); // The group's next delivery is 64.
+    assert!(next_data(&mut group, ts(101_000)).is_none());
+}
+
 #[test]
 fn fragmented_group_message_advances_by_every_reassembled_packet() {
     const SEQUENCE_MASK: u32 = 0x7fff_ffff;

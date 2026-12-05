@@ -289,8 +289,24 @@ cargo test --locked -p srt-bench --test libsrt_interop -- \
 Coverage includes bidirectional Live caller/listener transfer (including
 AES-CTR, AES-GCM, key refresh and 5% loss), negative passphrase checks,
 TSBPD sequence order, and the direct Compio Owner caller. This does not
-qualify bonding, late packets across retired key generations, or the
-release's optional profiles. See the [release-by-release applicability review](differential-audit-robotweax.md#release-review-v033v037).
+qualify late packets across retired key generations or the release's
+optional profiles. See the [release-by-release applicability review](differential-audit-robotweax.md#release-review-v033v037).
+
+The receive-key, pending-handshake, per-leg ACK and Backup replay fixes
+passed the same direct matrix 18/18 against both Robotweax v0.3.7 and
+Haivision 1.5.7. The bonding selection ran with `SRT_REQUIRE_BONDING=1`:
+
+```sh
+cargo test --locked -p srt-bench --test libsrt_interop -- --test-threads=1 \
+  broadcast_group_interoperates broadcast_bond_interoperates \
+  libsrt_group_to compio_owner_bond_to libsrt_bonded_caller_
+```
+
+Haivision passed 10/10 and Robotweax passed 8/10. Both Robotweax failures are
+one receiver reached through two endpoints. The Robotweax caller rejects its
+second leg with `SRT_REJ_GROUP`, and the Robotweax multiport listener does
+not exit after the Owner bond. `origin/main` (`2c18619`) fails both cases the
+same way, so the fixes did not cause them. They remain open.
 
 ## Deterministic receiver differential
 

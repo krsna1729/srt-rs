@@ -1030,6 +1030,9 @@ struct InboundGroup {
     logical_payload_bytes_received: u64,
     logical_payloads_sent: u64,
     logical_payload_bytes_sent: u64,
+    /// The Backup replay wake currently indexed, so per-datagram syncs touch
+    /// the index (and clone the key) only to move it earlier.
+    backup_replay_indexed: Option<Timestamp>,
 }
 
 #[derive(Clone, Debug)]
@@ -1130,6 +1133,9 @@ pub struct PeerTable {
     idle_deadlines: DueIndex<PhysicalPeerKey>,
     deadlines: DenseDueIndex,
     group_deadlines: DueIndex<GroupDeadlineKey>,
+    /// Group-level Backup replay deadlines; physical leg timers stay in
+    /// `group_deadlines`.
+    backup_replay_deadlines: DueIndex<GroupReadyKey>,
     ready: VecDeque<PeerSlotId>,
     event_ready: VecDeque<PeerSlotId>,
     group_ready: VecDeque<GroupReadyKey>,
@@ -1321,6 +1327,7 @@ impl PeerTable {
             idle_deadlines: DueIndex::default(),
             deadlines: DenseDueIndex::default(),
             group_deadlines: DueIndex::default(),
+            backup_replay_deadlines: DueIndex::default(),
             ready: VecDeque::new(),
             event_ready: VecDeque::new(),
             group_ready: VecDeque::new(),
@@ -1487,6 +1494,7 @@ impl PeerTable {
     }
 
     fn sync_group_leg_deadline(&mut self, key: &srt_lifecycle::LogicalGroupKey, member_id: u32) {
+        self.sync_backup_replay_deadline(key);
         let Some(group) = self.groups.get(key) else {
             return;
         };
@@ -1509,6 +1517,33 @@ impl PeerTable {
             Some(deadline) => self.group_deadlines.set(deadline_key, deadline),
             None => self.group_deadlines.remove(&deadline_key),
         }
+    }
+
+    /// Index a Backup group's replay deadline. Input, a leg drain, or a send
+    /// can each create or move it. The index keeps the earliest wake: a wake
+    /// that turns out early, or whose flight was acknowledged, re-syncs.
+    fn sync_backup_replay_deadline(&mut self, key: &srt_lifecycle::LogicalGroupKey) {
+        let Some(group) = self.groups.get_mut(key) else {
+            return;
+        };
+        if group.group.mode() != srt_proto::GroupMode::Backup {
+            return;
+        }
+        let Some(deadline) = group.group.next_backup_replay_deadline() else {
+            return;
+        };
+        if group
+            .backup_replay_indexed
+            .is_some_and(|indexed| indexed <= deadline)
+        {
+            return;
+        }
+        group.backup_replay_indexed = Some(deadline);
+        let token = GroupReadyKey {
+            key: key.clone(),
+            generation: group.generation,
+        };
+        self.backup_replay_deadlines.set_no_later(token, deadline);
     }
 
     fn index_idle_peer(&mut self, peer: PhysicalPeerKey) {
@@ -2546,6 +2581,7 @@ impl PeerTable {
                     logical_payload_bytes_received: 0,
                     logical_payloads_sent: 0,
                     logical_payload_bytes_sent: 0,
+                    backup_replay_indexed: None,
                 },
             );
             self.logical_peers
@@ -3913,11 +3949,39 @@ impl PeerTable {
     /// the group-leg counterpart to [`Self::mark_due_peers_bounded`].
     fn mark_due_group_legs_bounded(&mut self, now: Timestamp, max_work: usize) -> (usize, bool) {
         let mut due = Vec::new();
-        let result = self
+        let (leg_work, leg_remaining) = self
             .group_deadlines
             .pop_due_bounded(now, max_work, &mut due);
         for deadline_key in due {
             self.mark_group_leg_ready(&deadline_key.group.key, deadline_key.member_id);
+        }
+        let (replay_work, replay_remaining) =
+            self.service_due_backup_replays(now, max_work.saturating_sub(leg_work));
+        (
+            leg_work.saturating_add(replay_work),
+            leg_remaining || replay_remaining,
+        )
+    }
+
+    /// Replay a retained Backup flight whose response deadline passed,
+    /// without waiting for another application write.
+    fn service_due_backup_replays(&mut self, now: Timestamp, max_work: usize) -> (usize, bool) {
+        let mut due = Vec::new();
+        let result = self
+            .backup_replay_deadlines
+            .pop_due_bounded(now, max_work, &mut due);
+        for token in due {
+            let Some(group) = self.groups.get_mut(&token.key) else {
+                continue;
+            };
+            if group.generation != token.generation {
+                continue;
+            }
+            // The popped wake is no longer indexed; re-sync from scratch.
+            group.backup_replay_indexed = None;
+            group.group.service_backup_replay(now);
+            self.mark_group_all_ready(&token.key);
+            self.sync_backup_replay_deadline(&token.key);
         }
         result
     }
@@ -4022,14 +4086,16 @@ impl PeerTable {
                 PeerDrainStep::Blocked => blocked = true,
                 PeerDrainStep::ProtocolFailed { .. } => {
                     // Quarantine exactly this leg: its siblings in the same
-                    // bonded group keep carrying traffic. The retirement token
-                    // is stored on THIS leg and indexed immediately.
+                    // bonded group keep carrying traffic, and a Backup replay
+                    // never targets it. The retirement token is stored on
+                    // THIS leg and indexed immediately.
                     leg.output_faulted = true;
                     leg.output_failure = failures.pop();
                     debug_assert!(
                         leg.output_failure.is_some(),
                         "quarantine always has its attributed record"
                     );
+                    group.group.mark_member_broken(member_id);
                     self.protocol_failure_index
                         .push_back(PeerFailureKey::Group {
                             key: token.clone(),
@@ -4216,6 +4282,7 @@ impl PeerTable {
             || !self.group_ready.is_empty()
             || self.deadlines.has_due(now)
             || self.group_deadlines.has_due(now)
+            || self.backup_replay_deadlines.has_due(now)
     }
 
     /// Whether any event-ready direct peer or bonded-group leg remains.
@@ -4278,16 +4345,17 @@ impl PeerTable {
     pub fn time_until_next_deadline(&mut self, now: Timestamp, default_us: u64) -> u64 {
         self.last_now = now;
         let peer_deadline = self.deadlines.earliest();
-        // Both indexes are exact indexed heaps kept in sync with every
+        // These indexes are exact indexed heaps kept in sync with every
         // peer's and leg's own timers, so these are O(1) root reads: no
         // stale-head cleanup and no O(groups × legs) scan, whatever the
         // population (Opus review finding 6; F05).
         let group_deadline = self.group_deadlines.earliest();
-        match (peer_deadline, group_deadline) {
-            (Some(a), Some(b)) => a.min(b).saturating_sub(now),
-            (Some(deadline), None) | (None, Some(deadline)) => deadline.saturating_sub(now),
-            (None, None) => default_us,
-        }
+        let replay_deadline = self.backup_replay_deadlines.earliest();
+        [peer_deadline, group_deadline, replay_deadline]
+            .into_iter()
+            .flatten()
+            .min()
+            .map_or(default_us, |deadline| deadline.saturating_sub(now))
     }
 
     /// Drain logical ingress events for production consumers.
@@ -4725,6 +4793,7 @@ impl PeerTable {
             key,
             generation: group.generation,
         };
+        self.backup_replay_deadlines.remove(&token);
         for (member_id, leg) in &group.legs {
             // Purge each leg's failure record with the group itself, by its
             // exact key; see `detach_direct`.
@@ -6526,6 +6595,7 @@ pub(crate) mod tests {
                 logical_payload_bytes_received: 0,
                 logical_payloads_sent: 0,
                 logical_payload_bytes_sent: 0,
+                backup_replay_indexed: None,
             },
         );
         table.sync_group_leg_deadline(&key, 1);
@@ -8212,6 +8282,7 @@ pub(crate) mod tests {
                 logical_payload_bytes_received: 0,
                 logical_payloads_sent: 0,
                 logical_payload_bytes_sent: 0,
+                backup_replay_indexed: None,
             },
         );
         table

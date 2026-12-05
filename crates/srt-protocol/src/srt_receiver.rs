@@ -919,6 +919,12 @@ pub struct ReceiverBuffer {
     /// The next expected sequence number.
     expected_seq: u32,
 
+    /// Exclusive frontier of DATA or drop evidence on this connection,
+    /// relative to `expected_seq`. Negative when group delivery retires
+    /// beyond it. Keeping the distance (not just two 31-bit positions)
+    /// lets a quiet leg stay capped even if the group laps its sequence.
+    ack_evidence_offset: i64,
+
     /// Highest sequence position whose receive/loss/drop state has already
     /// been classified. Positions through this frontier form one contiguous
     /// interval in 31-bit circular sequence order. A packet beyond it can
@@ -1041,6 +1047,10 @@ pub struct ReceiverBuffer {
     /// SRT datagram bytes for all decrypted DATA packets, including duplicates.
     total_srt_bytes_received: u64,
 
+    /// Bytes each DATA datagram carries beyond its delivered payload: the
+    /// SRT header and any AEAD tag removed before `receive`.
+    data_overhead: u8,
+
     /// Jitter (microseconds), calculated per RFC 3550.
     jitter: u32,
 
@@ -1093,6 +1103,7 @@ impl ReceiverBuffer {
             packets: AdaptiveReceiverPacketWindow::new(max_buffer_size, 4),
             oldest_retained_seq: None,
             expected_seq: initial_seq,
+            ack_evidence_offset: 0,
             loss_detection_frontier: initial_seq.wrapping_sub(1) & 0x7FFF_FFFF,
             last_advertised_buffer: 0,
             window_reopen_armed: false,
@@ -1129,6 +1140,7 @@ impl ReceiverBuffer {
             total_naks_sent: 0,
             total_bytes_received: 0,
             total_srt_bytes_received: 0,
+            data_overhead: SRT_HEADER_SIZE as u8,
             jitter: 0,
             last_transit: None,
             ack_timestamps: AckTimestampTracker::new(),
@@ -1165,6 +1177,13 @@ impl ReceiverBuffer {
     /// Enable/disable TSBPD.
     pub fn set_tsbpd_enabled(&mut self, enabled: bool) {
         self.tsbpd_enabled = enabled;
+    }
+
+    /// Count a negotiated AEAD tag in SRT datagram bytes, as the sender does.
+    pub(crate) fn set_encryption_overhead(&mut self, bytes: usize) {
+        let overhead = SRT_HEADER_SIZE + bytes;
+        debug_assert!(overhead <= usize::from(u8::MAX));
+        self.data_overhead = overhead as u8;
     }
 
     /// Set per-connection ACK coalesce knobs. Values are clamped to
@@ -1208,6 +1227,9 @@ impl ReceiverBuffer {
     /// after the configured period has elapsed; intermediate ticks still run
     /// TSBPD/TLPKTDROP.
     ///
+    /// A group-clamped ACK additionally waits for a new position or window
+    /// once the peer has confirmed the current advertisement.
+    ///
     /// Together with the DATA path (which needs a whole interval since the
     /// last ACK of any kind) this keeps non-forced Full ACKs one interval
     /// apart, and each may arm at most one forced reopen Full ACK
@@ -1215,6 +1237,9 @@ impl ReceiverBuffer {
     /// interval, which is what the ACKACK history (256 Full ACKs) is sized for.
     #[must_use]
     pub fn should_emit_timer_ack(&self, now: Timestamp) -> bool {
+        if self.ack_evidence_offset < 0 && !self.full_ack_needed() {
+            return false;
+        }
         if u64::from(self.ack_interval_micros) <= ACK_INTERVAL_MICROS {
             self.ack_timestamps
                 .get_send_time(self.ack_number())
@@ -1256,6 +1281,7 @@ impl ReceiverBuffer {
     /// `sequence_number`, discarding buffered packets and loss-list entries
     /// that fall below it. A no-op if `sequence_number` is not ahead of the
     /// current expected sequence.
+    /// This retires delivery positions only; it is not per-leg ACK evidence.
     pub fn advance_expected_sequence(&mut self, sequence_number: u32) {
         if !sequence_greater_than(sequence_number, self.expected_seq) {
             return;
@@ -1287,8 +1313,7 @@ impl ReceiverBuffer {
         // `sequence_number` either way.
         let skipped = sequence_number.wrapping_sub(self.expected_seq) & SEQUENCE_MASK;
         self.loss_list.remove_range(self.expected_seq, skipped);
-        self.expected_seq = self.first_unresolved_seq();
-        self.loss_list.set_base(self.expected_seq);
+        self.set_expected_seq(self.first_unresolved_seq());
         self.release_retired_packets();
     }
 
@@ -1298,7 +1323,7 @@ impl ReceiverBuffer {
     pub fn receive(&mut self, packet: DataPacket, now: Timestamp) -> Option<LossRange> {
         let seq = packet.sequence_number;
         let was_expected = seq == self.expected_seq;
-        let packet_size = packet.payload.len() + SRT_HEADER_SIZE;
+        let packet_size = packet.payload.len() + usize::from(self.data_overhead);
         self.total_data_packets_received = self.total_data_packets_received.saturating_add(1);
         self.total_srt_bytes_received = self
             .total_srt_bytes_received
@@ -1313,6 +1338,12 @@ impl ReceiverBuffer {
         }
 
         if sequence_less_than(seq, self.expected_seq) {
+            // The group can retire a delivery position before validated DATA
+            // arrives on this leg. It is too late to retain the payload but
+            // still proves receipt, without advancing beyond that packet.
+            if self.ack_evidence_offset < 0 && self.record_ack_evidence(seq) {
+                self.packets_since_ack = self.packets_since_ack.saturating_add(1);
+            }
             self.total_duplicates = self.total_duplicates.saturating_add(1);
             return None;
         }
@@ -1325,6 +1356,7 @@ impl ReceiverBuffer {
             return None;
         }
 
+        self.record_ack_evidence(seq);
         self.total_received += 1;
         self.packets_since_ack += 1;
 
@@ -1509,12 +1541,39 @@ impl ReceiverBuffer {
     }
 
     fn advance_expected_seq(&mut self, was_expected: bool, recovered_loss: bool) {
-        if was_expected && !recovered_loss {
-            self.expected_seq = self.expected_seq.wrapping_add(1) & 0x7FFF_FFFF;
-        } else if was_expected {
-            self.expected_seq = self.first_unresolved_seq();
+        if was_expected {
+            let next = if recovered_loss {
+                self.first_unresolved_seq()
+            } else {
+                self.expected_seq.wrapping_add(1) & SEQUENCE_MASK
+            };
+            self.set_expected_seq(next);
         }
-        self.loss_list.set_base(self.expected_seq);
+    }
+
+    fn set_expected_seq(&mut self, next: u32) {
+        let advance = next.wrapping_sub(self.expected_seq) & SEQUENCE_MASK;
+        self.ack_evidence_offset -= i64::from(advance);
+        self.expected_seq = next;
+        self.loss_list.set_base(next);
+    }
+
+    fn record_ack_evidence(&mut self, sequence: u32) -> bool {
+        // Sign-extend the 31-bit circular delta relative to the current
+        // expected position; add one to turn a packet into an ACK ceiling.
+        let offset = (sequence.wrapping_sub(self.expected_seq) << 1) as i32 >> 1;
+        let exclusive = i64::from(offset) + 1;
+        if exclusive <= self.ack_evidence_offset {
+            return false;
+        }
+        self.ack_evidence_offset = exclusive;
+        true
+    }
+
+    fn ack_sequence(&self) -> u32 {
+        self.expected_seq
+            .wrapping_add(self.ack_evidence_offset.min(0) as u32)
+            & SEQUENCE_MASK
     }
 
     /// The oldest position still unresolved: the oldest loss, or the
@@ -1723,21 +1782,31 @@ impl ReceiverBuffer {
     /// (`sendCtrl(UMSG_ACK)`, `core.cpp:8364`).
     fn position_already_ackacked(&self) -> bool {
         self.last_ackacked_number == Some(self.ack_number())
-            && self.last_ackacked_seq == Some(self.expected_seq)
+            && self.last_ackacked_seq == Some(self.ack_sequence())
+    }
+
+    fn light_ack_due(&self) -> bool {
+        self.packets_since_ack >= self.effective_light_ack_interval_packets()
+            && (self.ack_evidence_offset >= 0 || self.ack_sequence() != self.last_ack_seq)
+    }
+
+    fn full_ack_needed(&self) -> bool {
+        !(self.position_already_ackacked()
+            && self.available_buffer_packets() == self.last_advertised_buffer)
     }
 
     /// Check whether an ACK should be generated.
     pub fn should_send_ack(&self, now: Timestamp) -> bool {
         // Light ACK: every N packets received (default 64 = SELF_CLOCK).
-        // At high packet rates the acknowledged position advances between
-        // ACKACKs, so a light ACK is never stale.
+        // When the group has outrun this leg, this cannot re-ACK the same
+        // clamped position just because the packet cadence came due.
         //
         // Divergence from Haivision `checkACKTimer`: libsrt escalates
         // `64 × LightACKCount` (64, 128, 192, …) until a full ACK. We
         // reset `packets_since_ack` on every ACK (including Light ACK),
         // so the next Light ACK is again N packets. Documented; not
         // changed here.
-        if self.packets_since_ack >= self.effective_light_ack_interval_packets() {
+        if self.light_ack_due() {
             return true;
         }
 
@@ -1752,8 +1821,7 @@ impl ReceiverBuffer {
         // packets were delivered or dropped since, which is exactly the
         // buffer-freed full-ACK exception libsrt keeps (`bNeedFullAck`,
         // `core.cpp:8357`) so the sender's flow window reopens.
-        !(self.position_already_ackacked()
-            && self.available_buffer_packets() == self.last_advertised_buffer)
+        self.full_ack_needed()
     }
 
     /// Generate an ACK.
@@ -1842,20 +1910,18 @@ impl ReceiverBuffer {
     }
 
     fn generate_ack_inner(&mut self, now: Timestamp, force_full: bool) -> AckPacket {
-        let is_light = !force_full
-            && self.packets_since_ack >= self.effective_light_ack_interval_packets()
-            && !self.ack_interval_elapsed(now);
+        let ack_seq = self.ack_sequence();
+        let is_light = !force_full && self.light_ack_due() && !self.ack_interval_elapsed(now);
 
         self.last_ack_time = now;
-        self.last_ack_seq = self.expected_seq;
+        self.last_ack_seq = ack_seq;
         // Reset every ACK. Haivision instead increments LightACKCount and
         // stretches the next Light ACK to 64× that count until a full ACK.
         self.packets_since_ack = 0;
 
         if !is_light {
             self.full_acks_sent += 1;
-            self.ack_timestamps
-                .record(self.ack_number(), now, self.expected_seq);
+            self.ack_timestamps.record(self.ack_number(), now, ack_seq);
             self.window_reopen_armed = !force_full && self.available_buffer_packets() == 0;
         }
         self.last_advertised_buffer = self.available_buffer_packets();
@@ -1865,7 +1931,7 @@ impl ReceiverBuffer {
         let link_capacity = self.link_capacity_estimator.calculate_capacity();
 
         AckPacket {
-            ack_seq: self.expected_seq,
+            ack_seq,
             rtt: self.rtt,
             rtt_var: self.rtt_var,
             available_buffer: self.available_buffer_packets(),
@@ -2037,8 +2103,8 @@ impl ReceiverBuffer {
             .loss_list
             .remove_range(gap.first_seq, gap.sequence_count());
         self.total_dropped = self.total_dropped.saturating_add(u64::from(removed));
-        self.expected_seq = self.first_unresolved_seq();
-        self.loss_list.set_base(self.expected_seq);
+        self.record_ack_evidence(gap.last_seq);
+        self.set_expected_seq(self.first_unresolved_seq());
         Some(gap)
     }
 
@@ -2168,6 +2234,7 @@ impl ReceiverBuffer {
     /// [`Self::release_retired_packets`].
     pub fn drop_range(&mut self, first_seq: u32, last_seq: u32) -> Result<DropRangeSummary, Error> {
         let distance = self.validate_drop_range(first_seq, last_seq)?;
+        self.record_ack_evidence(last_seq);
         let sequence_count = distance + 1;
         // A DROPREQ can be the first evidence of sequence progress beyond the
         // classification frontier. Any intervening positions are genuine
@@ -2182,7 +2249,7 @@ impl ReceiverBuffer {
         let losses_removed = self.remove_drop_losses(first_seq, sequence_count);
 
         self.total_dropped = self.total_dropped.saturating_add(u64::from(sequence_count));
-        self.advance_expected_after_drop();
+        self.set_expected_seq(self.first_unresolved_seq());
         Ok(DropRangeSummary {
             sequence_count,
             packets_removed,
@@ -2241,11 +2308,6 @@ impl ReceiverBuffer {
 
     fn remove_drop_losses(&mut self, first_seq: u32, sequence_count: u32) -> u32 {
         self.loss_list.remove_range(first_seq, sequence_count)
-    }
-
-    fn advance_expected_after_drop(&mut self) {
-        self.expected_seq = self.first_unresolved_seq();
-        self.loss_list.set_base(self.expected_seq);
     }
 
     /// Release packets a DROPREQ or a forced advance removed, at most one

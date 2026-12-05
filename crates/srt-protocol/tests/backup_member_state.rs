@@ -8,7 +8,7 @@
 use srt_proto::wire::SrtPacket;
 use srt_proto::{
     ConnectionOptions, ConnectionOutput, ConnectionState, GroupMemberState, GroupMode,
-    SrtConnection, SrtGroup, TimerId, Timestamp,
+    MIN_FLOW_WINDOW_PACKETS, SrtConnection, SrtGroup, TimerId, Timestamp,
 };
 
 /// The group's 31-bit sequence space.
@@ -378,6 +378,187 @@ fn guarded_backup_readiness_takes_over_a_full_window_before_inactivity() {
             ConnectionState::Connected,
             "takeover must not require ordinary disconnect"
         );
+    }
+}
+
+/// Only a carrier that handed its flight to another member waits for that
+/// flight to drain. A lone carrier whose window filled carries on as soon as
+/// an ACK reopens the window.
+#[test]
+fn a_lone_backup_carrier_requalifies_when_its_window_reopens() {
+    let (caller, mut listener) = establish_pair(ConnectionOptions {
+        flow_window_packets: MIN_FLOW_WINDOW_PACKETS,
+        ..Default::default()
+    });
+    let mut group = SrtGroup::new(0x4000_0019, GroupMode::Backup).unwrap();
+    group.add_member(1, 1, caller).unwrap();
+    let mut flight = Vec::new();
+    while group.member(1).unwrap().connection().can_send() {
+        group.send(b"fill", ts(100_000)).unwrap();
+        flight.extend(packets_from(group.member_mut(1).unwrap().connection_mut()));
+    }
+    assert!(group.send(b"full", ts(101_000)).is_err());
+    assert_eq!(group.member(1).unwrap().state(), GroupMemberState::Unstable);
+
+    // ACK only the first packet: the window reopens, the flight remains.
+    listener.feed_recv_buf(&flight[0], ts(102_000)).unwrap();
+    while listener.poll_event().is_some() {}
+    listener.handle_timer(TimerId::Ack, ts(112_000)).unwrap();
+    feed_into_group(&mut group, 1, packets_from(&mut listener), ts(112_000));
+    let sender = group
+        .member(1)
+        .unwrap()
+        .connection()
+        .sender_stats()
+        .unwrap();
+    assert!(
+        sender.packets_in_buffer > 0,
+        "the rest of the flight is unacknowledged"
+    );
+    assert!(group.can_send());
+    assert_eq!(group.member(1).unwrap().state(), GroupMemberState::Active);
+}
+
+#[test]
+fn backup_idle_replay_uses_exact_window_and_preserves_the_flight() {
+    let (mut group, _) = idle_backup_fixture(true);
+    let original = submit_backup_flight(&mut group, u64::from(MIN_FLOW_WINDOW_PACKETS));
+    let mut wire = original
+        .iter()
+        .map(|p| p.as_slice())
+        .filter_map(decode_data);
+    let before = ts(100_000 + group.backup_stability_timeout_micros(1).unwrap());
+    let due = before.add_micros(1);
+    assert_eq!(group.next_backup_replay_deadline(), Some(due));
+    group.service_backup_replay(before);
+    assert!(data_sequences(group.member_mut(2).unwrap().connection_mut()).is_empty());
+    group.service_backup_replay(due);
+    assert_eq!(group.member(1).unwrap().state(), GroupMemberState::Unstable);
+    assert_eq!(group.member(2).unwrap().state(), GroupMemberState::Active);
+    group.refresh_member_states();
+    assert_eq!(
+        group.member(1).unwrap().state(),
+        GroupMemberState::Unstable,
+        "matching the group cursor is not recovery while the old flight is parked",
+    );
+    assert!(
+        group.next_backup_replay_deadline().is_none(),
+        "no other eligible standby"
+    );
+
+    let replay = packets_from(group.member_mut(2).unwrap().connection_mut());
+    let replay: Vec<_> = replay.iter().filter_map(|p| decode_data(p)).collect();
+    assert_eq!(
+        replay.len(),
+        MIN_FLOW_WINDOW_PACKETS as usize,
+        "the standby has room for exactly the retained flight"
+    );
+    for packet in replay {
+        assert_eq!(
+            Some(packet),
+            wire.next(),
+            "same sequence and source timestamp"
+        );
+    }
+    assert!(wire.next().is_none());
+}
+
+#[test]
+fn backup_idle_replay_obeys_the_standbys_first_pacing_slot() {
+    let (mut group, _) = idle_backup_fixture(false);
+    let (mut standby, mut peer) = establish_pair(ConnectionOptions::default());
+    let warmup = ts(90_000);
+    standby.set_packet_send_period(600_000);
+    standby.send(b"previous flight", warmup).unwrap();
+    for packet in packets_from(&mut standby) {
+        peer.feed_recv_buf(&packet, warmup).unwrap();
+    }
+    while peer.poll_event().is_some() {}
+    peer.handle_timer(TimerId::Ack, ts(100_000)).unwrap();
+    for packet in packets_from(&mut peer) {
+        standby.feed_recv_buf(&packet, ts(100_000)).unwrap();
+    }
+    assert_eq!(standby.sender_stats().unwrap().packets_in_buffer, 0);
+    group.add_member(2, 1, standby).unwrap();
+
+    let _lost = submit_backup_flight(&mut group, 1);
+    let slot = ts(690_000);
+    assert_eq!(group.next_backup_replay_deadline(), Some(slot));
+    group.service_backup_replay(ts(689_999));
+    assert_eq!(group.member(1).unwrap().state(), GroupMemberState::Active);
+    group.service_backup_replay(slot);
+    assert_eq!(group.member(2).unwrap().state(), GroupMemberState::Active);
+    assert_eq!(
+        data_sequences(group.member_mut(2).unwrap().connection_mut()).len(),
+        1
+    );
+}
+
+#[test]
+fn backup_idle_replay_has_no_wake_for_a_full_or_unavailable_standby() {
+    for standby in [false, true] {
+        let (mut group, _) = idle_backup_fixture(standby);
+        let _lost = submit_backup_flight(&mut group, u64::from(MIN_FLOW_WINDOW_PACKETS) + 1);
+        let due = ts(100_001 + group.backup_stability_timeout_micros(1).unwrap());
+        group.service_backup_replay(due);
+        assert_eq!(group.next_backup_replay_deadline(), None);
+        assert_eq!(group.member(1).unwrap().state(), GroupMemberState::Active);
+        if standby {
+            assert!(data_sequences(group.member_mut(2).unwrap().connection_mut()).is_empty());
+        }
+    }
+}
+
+#[test]
+fn backup_idle_replay_observes_the_ack_before_the_due_turn() {
+    let (mut group, mut peer) = idle_backup_fixture(true);
+    let original = submit_backup_flight(&mut group, 1);
+    let due = group.next_backup_replay_deadline().unwrap();
+    for packet in original {
+        peer.feed_recv_buf(&packet, due).unwrap();
+    }
+    while peer.poll_event().is_some() {}
+    peer.handle_timer(TimerId::Ack, due).unwrap();
+    feed_into_group(&mut group, 1, packets_from(&mut peer), due);
+    group.refresh_member_states();
+    assert_eq!(group.next_backup_replay_deadline(), None);
+    group.service_backup_replay(due);
+    assert_eq!(group.member(1).unwrap().state(), GroupMemberState::Active);
+    assert!(data_sequences(group.member_mut(2).unwrap().connection_mut()).is_empty());
+}
+
+fn idle_backup_fixture(standby: bool) -> (SrtGroup, SrtConnection) {
+    let (primary, peer) = establish_pair(ConnectionOptions::default());
+    let mut group = SrtGroup::new(0x4000_0063, GroupMode::Backup).unwrap();
+    group.add_member(1, 2, primary).unwrap();
+    if standby {
+        let (standby, _) = establish_pair(ConnectionOptions {
+            flow_window_packets: MIN_FLOW_WINDOW_PACKETS,
+            ..Default::default()
+        });
+        group.add_member(2, 1, standby).unwrap();
+    }
+    (group, peer)
+}
+
+fn submit_backup_flight(group: &mut SrtGroup, packets: u64) -> Vec<Vec<u8>> {
+    for offset in 0..packets {
+        group
+            .send(b"retained flight", ts(100_000 + offset * 10))
+            .unwrap();
+    }
+    assert_eq!(
+        group.next_backup_replay_deadline(),
+        None,
+        "admission alone must not arm a replay before DATA is submitted"
+    );
+    packets_from(group.member_mut(1).unwrap().connection_mut())
+}
+
+fn decode_data(packet: &[u8]) -> Option<(u32, u32)> {
+    match SrtPacket::decode(packet).unwrap() {
+        SrtPacket::Data(data) => Some((data.sequence_number, data.timestamp)),
+        _ => None,
     }
 }
 

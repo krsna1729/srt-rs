@@ -18,10 +18,10 @@ use crate::error::Error;
 use crate::message_assembler::MessageAssembler;
 use crate::sender_rto::RtoArm;
 use crate::srt_handshake::{
-    DEFAULT_FLOW_WINDOW, DEFAULT_MTU, GroupExtensionData, HS_VERSION_5, HandshakePacket,
-    HandshakeState, HandshakeType, IpFamily, KmError, KmMessage, MAX_CONGESTION_NAME_BYTES,
-    MAX_FLOW_WINDOW, SRT_MAGIC_CODE, SRT_REJ_CONGESTION, SRT_REJ_CRYPTO, SRT_REJ_FILTER,
-    SRT_REJ_GROUP, SRT_REJ_MESSAGEAPI, SRT_REJ_ROGUE, SRT_REJ_VERSION, srt_flags,
+    DEFAULT_FLOW_WINDOW, DEFAULT_MTU, ExtensionType, GroupExtensionData, HS_VERSION_5,
+    HandshakePacket, HandshakeState, HandshakeType, HsExtensionData, IpFamily, KmError, KmMessage,
+    MAX_CONGESTION_NAME_BYTES, MAX_FLOW_WINDOW, SRT_MAGIC_CODE, SRT_REJ_CONGESTION, SRT_REJ_CRYPTO,
+    SRT_REJ_FILTER, SRT_REJ_GROUP, SRT_REJ_MESSAGEAPI, SRT_REJ_ROGUE, SRT_REJ_VERSION, srt_flags,
 };
 use crate::srt_packet::{
     ControlPacket, ControlType, DataHeader, DataPacket, DatagramClass, PendingData,
@@ -1948,8 +1948,12 @@ impl SrtConnection {
     fn init_buffers(&mut self, now: Timestamp, peer_initial_seq: u32, tsbpd_time_base: i64) {
         self.peer_initial_seq = Some(peer_initial_seq & 0x7FFF_FFFF);
         let negotiated_window = self.negotiated_flow_window();
-        let mut sender =
-            SenderBuffer::new(self.initial_seq, negotiated_window, self.peer_tsbpd_delay);
+        let mut sender = SenderBuffer::new_with_encryption_overhead(
+            self.initial_seq,
+            negotiated_window,
+            self.peer_tsbpd_delay,
+            self.data_tag_overhead(),
+        );
         if let Some(max_bw) = self.options.max_bandwidth_bytes_per_sec {
             sender.set_max_bandwidth(max_bw);
         } else if let Some(input_bw) = self.options.input_bandwidth_bytes_per_sec {
@@ -1967,6 +1971,7 @@ impl SrtConnection {
                 .min(self.options.flow_window_packets),
         );
         receiver.set_tsbpd_enabled(self.tsbpd_enabled());
+        receiver.set_encryption_overhead(self.data_tag_overhead());
         receiver.set_ack_coalesce(
             self.options.ack_interval_micros,
             self.options.light_ack_interval_packets,
@@ -1975,6 +1980,9 @@ impl SrtConnection {
             receiver.inherit_group_time(time);
         }
         self.receiver = Some(receiver);
+        if let Some(crypto) = self.crypto.as_deref_mut() {
+            crypto.start_rx_sequence(peer_initial_seq);
+        }
         self.last_ack_time = Some(now);
         self.last_nak_time = Some(now);
         self.periodic_nak_resume = None;
@@ -2483,6 +2491,9 @@ impl SrtConnection {
     fn discard_assembly_behind_frontier(&mut self) {
         if let Some(receiver) = self.receiver.as_ref() {
             self.assembler.discard_before(receiver.expected_sequence());
+            if let Some(crypto) = self.crypto.as_deref_mut() {
+                crypto.advance_rx_sequence(receiver.expected_sequence());
+            }
         }
     }
 
@@ -2969,6 +2980,55 @@ impl SrtConnection {
         Ok(())
     }
 
+    /// Check the whole Backup flight before changing the standby sequence
+    /// or admitting its first DATA packet.
+    pub(crate) fn can_admit_group_replay(
+        &self,
+        first_sequence: u32,
+        packets: usize,
+        payload_bytes: usize,
+    ) -> bool {
+        let Some(sender) = self.sender.as_ref() else {
+            return false;
+        };
+        let current = sender.next_sequence_number();
+        let room = sender.remaining_window_packets().min(
+            sender
+                .negotiated_window()
+                .saturating_sub(sender.retained_span()),
+        );
+        if self.state != ConnectionState::Connected
+            || packets > room as usize
+            || (first_sequence != current && !sender.is_empty())
+            || self.check_can_encrypt(|| packets).is_err()
+        {
+            return false;
+        }
+        let skipped = first_sequence.wrapping_sub(current) & 0x7fff_ffff;
+        if self.automatic_key_refresh
+            && let Some(crypto) = self.crypto.as_deref()
+            && !crypto.has_tx_sequence_space_after_skip(packets, skipped)
+        {
+            return false;
+        }
+        self.replay_output_fits(packets, payload_bytes)
+    }
+
+    fn replay_output_fits(&self, packets: usize, payload_bytes: usize) -> bool {
+        // A replay can cross one KM pre-announce threshold. Allow room
+        // for its control datagram (Owners) or one event (raw drivers).
+        let km_action = usize::from(self.crypto.is_some() && self.automatic_key_refresh);
+        let wire_bytes = payload_bytes
+            .saturating_add(packets.saturating_mul(SRT_HEADER_SIZE + self.data_tag_overhead()))
+            .saturating_add(km_action * DEFAULT_MTU as usize);
+        self.check_output_queue().is_ok()
+            && self.output_queue.len() + packets + km_action <= MAX_OUTPUT_QUEUE_ACTIONS
+            && self.output_queue_bytes.saturating_add(wire_bytes) <= MAX_OUTPUT_QUEUE_BYTES
+            && (self.crypto.is_none()
+                || self.automatic_key_refresh
+                || self.event_queue.len() < MAX_EVENT_QUEUE_ACTIONS)
+    }
+
     /// Largest single DATA packet's application payload this connection can
     /// put on the wire without exceeding its configured datagram budget
     /// (`max_payload_size`, SRT header already excluded), accounting for
@@ -2980,11 +3040,15 @@ impl SrtConnection {
     /// explicit-sequence variants) reject a payload that exceeds it outright
     /// rather than silently emitting an oversized packet (P03).
     pub fn effective_max_payload_size(&self) -> usize {
-        let tag_overhead = match self.crypto.as_deref() {
+        self.max_payload_size
+            .saturating_sub(self.data_tag_overhead())
+    }
+
+    fn data_tag_overhead(&self) -> usize {
+        match self.crypto.as_deref() {
             Some(crypto) if crypto.cipher_mode() == CipherMode::Gcm => GCM_TAG_LEN,
             _ => 0,
-        };
-        self.max_payload_size.saturating_sub(tag_overhead)
+        }
     }
 
     /// Return the next sequence number assigned by the connection.
@@ -3012,13 +3076,17 @@ impl SrtConnection {
     ///
     /// Used to align a bonded group member's receive sequence with the
     /// group's logical sequence when it joins or catches up; see
-    /// [`crate::SrtGroup::poll_event`].
+    /// [`crate::SrtGroup::poll_event`]. It retires delivery positions only:
+    /// this connection's ACK still stops at its own DATA or drop evidence.
     pub fn advance_receive_sequence(&mut self, sequence_number: u32, now: Timestamp) {
         let Some(receiver) = self.receiver.as_mut() else {
             return;
         };
         self.assembler.discard_before(sequence_number);
         receiver.advance_expected_sequence(sequence_number);
+        if let Some(crypto) = self.crypto.as_deref_mut() {
+            crypto.advance_rx_sequence(receiver.expected_sequence());
+        }
         self.sync_application_backlog();
         self.enqueue_ready_data(now);
     }
@@ -3697,6 +3765,9 @@ impl SrtConnection {
             };
 
             let losses = receiver.receive(pkt, now);
+            if let Some(crypto) = self.crypto.as_deref_mut() {
+                crypto.advance_rx_sequence(receiver.expected_sequence());
+            }
             let should_ack = receiver.should_send_ack(now);
 
             (losses, should_ack)
@@ -3740,8 +3811,8 @@ impl SrtConnection {
         Ok(())
     }
 
-    fn decrypt_encrypted_payload(&self, pkt: &mut DataPacket) -> Result<(), Error> {
-        let Some(crypto) = self.crypto.as_ref() else {
+    fn decrypt_encrypted_payload(&mut self, pkt: &mut DataPacket) -> Result<(), Error> {
+        let Some(crypto) = self.crypto.as_deref_mut() else {
             return Err(Error::crypto_error(
                 "encrypted packet but no crypto context",
             ));
@@ -3753,11 +3824,11 @@ impl SrtConnection {
             .unwrap_or_else(BytesMut::from);
         match crypto.cipher_mode() {
             CipherMode::Ctr => {
-                crypto.decrypt(pkt.sequence_number, key_flag, &mut payload)?;
+                crypto.open_received_ctr(pkt.sequence_number, key_flag, &mut payload)?;
             }
             CipherMode::Gcm => {
                 let aad = pkt.gcm_aad();
-                crypto.decrypt_gcm_detached(pkt.sequence_number, key_flag, &aad, &mut payload)?;
+                crypto.open_received_gcm(pkt.sequence_number, key_flag, &aad, &mut payload)?;
             }
         }
         pkt.payload = payload.freeze();
@@ -3780,6 +3851,9 @@ impl SrtConnection {
         if self.state == ConnectionState::Closing && pkt.control_type != ControlType::Shutdown {
             self.finish_local_close(DisconnectReason::PeerActivityAfterShutdown);
             return Ok(true);
+        }
+        if self.handshake_started_at.is_some() && pkt.control_type != ControlType::Handshake {
+            return Ok(false);
         }
         validate_control_information(&pkt)?;
         match pkt.control_type {
@@ -3846,12 +3920,26 @@ impl SrtConnection {
         match hs.handshake_type {
             HandshakeType::Induction => self.handle_caller_induction(hs, now),
             HandshakeType::Conclusion => self.handle_caller_conclusion(hs, hsreq_timestamp, now),
-            HandshakeType::Rejected => Err(self.fail_caller_handshake(&format!(
-                "connection rejected by peer, reason={}",
-                hs.reject_reason.unwrap_or(-1)
-            ))),
+            HandshakeType::Rejected => self.handle_caller_rejection(&hs),
             _ => Ok(()),
         }
+    }
+
+    fn handle_caller_rejection(&mut self, hs: &HandshakePacket) -> Result<(), Error> {
+        let expected_cookie = match self.handshake_state {
+            HandshakeState::InductionSent => 0,
+            HandshakeState::ConclusionSent => self.syn_cookie,
+            _ => return Ok(()),
+        };
+        if hs.syn_cookie != expected_cookie {
+            return Err(Error::invalid_data(
+                "rejection does not match the pending SYN cookie",
+            ));
+        }
+        Err(self.fail_caller_handshake(&format!(
+            "connection rejected by peer, reason={}",
+            hs.reject_reason.unwrap_or(-1)
+        )))
     }
 
     fn handle_caller_induction(
@@ -3859,10 +3947,20 @@ impl SrtConnection {
         hs: HandshakePacket,
         now: Timestamp,
     ) -> Result<(), Error> {
-        if !matches!(
-            self.handshake_state,
-            HandshakeState::InductionSent | HandshakeState::ConclusionSent
-        ) {
+        if self.handshake_state == HandshakeState::ConclusionSent {
+            if hs.syn_cookie != self.syn_cookie
+                || hs.socket_id != self.peer_socket_id
+                || hs.version != HS_VERSION_5
+                || hs.extension_field != SRT_MAGIC_CODE
+            {
+                return Err(Error::invalid_data(
+                    "induction does not match the pending challenge",
+                ));
+            }
+            self.retransmit_handshake();
+            return Ok(());
+        }
+        if self.handshake_state != HandshakeState::InductionSent {
             return Ok(());
         }
 
@@ -3873,6 +3971,9 @@ impl SrtConnection {
             return Err(self.fail_caller_handshake("unsupported SRT version in induction response"));
         }
         self.reject_unusable_peer_flow_window(&hs, now)?;
+        if let Some(passphrase) = &self.options.passphrase {
+            self.init_caller_crypto(&hs, passphrase.clone())?;
+        }
 
         self.syn_cookie = hs.syn_cookie;
         self.peer_socket_id = hs.socket_id;
@@ -3881,12 +3982,6 @@ impl SrtConnection {
             self.peer_socket_id,
             self.syn_cookie
         );
-
-        if self.handshake_state == HandshakeState::InductionSent
-            && let Some(ref passphrase) = self.options.passphrase
-        {
-            self.init_caller_crypto(&hs, passphrase.clone())?;
-        }
 
         self.send_conclusion_request(now)?;
         self.handshake_state = HandshakeState::ConclusionSent;
@@ -3927,12 +4022,12 @@ impl SrtConnection {
         Ok(())
     }
 
-    /// Either role must stop using the shared handshake key for TX:
-    /// a legacy peer may still use that key for its own DATA.
-    fn prepare_initial_directional_tx(&mut self, now: Timestamp) -> Result<(), Error> {
-        let Some(crypto) = self.crypto.as_deref_mut() else {
-            return Ok(());
-        };
+    /// Replace the shared handshake TX key before permitting DATA; a legacy
+    /// peer may still use that key for its own DATA.
+    fn initial_directional_request(
+        crypto: &mut CryptoContext,
+        now: Timestamp,
+    ) -> Result<PendingKmRequest, Error> {
         let mut sek = Zeroizing::new(vec![0; crypto.key_length().len()]);
         Self::random_bytes(&mut sek, "directional stream encryption key")?;
         crypto.prepare_directional_tx(&sek)?;
@@ -3943,14 +4038,11 @@ impl SrtConnection {
             crypto.wrap_sek(crypto.current_key())?,
             crypto.cipher_mode(),
         );
-        let state = self.km_control.get_or_insert_with(Box::default);
-        state.initial_tx_pending = true;
-        state.pending = Some(PendingKmRequest {
+        Ok(PendingKmRequest {
             request,
             next_retry: now.add_micros(KM_REQUEST_RETRY_INTERVAL_MICROS),
             retries_left: Some(KM_REQUEST_MAX_RETRIES),
-        });
-        Ok(())
+        })
     }
 
     fn announce_initial_tx(&mut self, now: Timestamp) {
@@ -4292,18 +4384,24 @@ impl SrtConnection {
         ))
     }
 
-    /// Refuse a CONCLUSION response that does not carry this caller's ISN.
-    /// A libsrt caller fails its connect with `MN_SECURITY` on that
-    /// mismatch (core.cpp:4085-4086), sending nothing to the listener. The
-    /// INDUCTION response is not checked: libsrt takes only its cookie,
-    /// version and type (`processConnectResponse`).
-    fn reject_foreign_response_isn(&mut self, hs: &HandshakePacket) -> Result<(), Error> {
-        if hs.initial_packet_seq == self.initial_seq {
-            return Ok(());
+    /// A conclusion must belong to this attempt before any negotiation can
+    /// fail it. The responding socket may be a newly accepted child (and
+    /// Haivision may even echo our own socket ID in INDUCTION).
+    fn check_caller_conclusion_identity(&self, hs: &HandshakePacket) -> Result<(), Error> {
+        if hs.syn_cookie != self.syn_cookie || hs.initial_packet_seq != self.initial_seq {
+            return Err(Error::invalid_data(
+                "conclusion does not match the pending cookie and ISN",
+            ));
         }
-        Err(self.fail_caller_handshake(
-            "CONCLUSION response ISN is not the caller's (libsrt MN_SECURITY)",
-        ))
+        let mut kinds = hs.extensions.iter().map(|ext| ext.ext_type);
+        if kinds.clone().any(|kind| kind == ExtensionType::HsReq)
+            && !kinds.any(|kind| kind == ExtensionType::HsRsp)
+        {
+            return Err(Error::invalid_data(
+                "handshake request is not a conclusion response",
+            ));
+        }
+        Ok(())
     }
 
     fn handle_caller_conclusion(
@@ -4320,6 +4418,8 @@ impl SrtConnection {
             return Ok(());
         }
 
+        self.check_caller_conclusion_identity(&hs)?;
+        let acknowledged = self.validate_caller_kmrsp(&hs)?;
         self.reject_peer_hsv5_version(&hs, now)?;
         self.reject_unusable_peer_flow_window(&hs, now)?;
         self.reject_peer_mss(&hs, now)?;
@@ -4328,7 +4428,20 @@ impl SrtConnection {
         self.reject_peer_without_rexmit_flag(&hs, now)?;
         self.reject_legacy_gcm_peer(&hs, now)?;
         self.reject_missing_group_response(&hs)?;
-        self.reject_foreign_response_isn(&hs)?;
+        if let Some(response) = acknowledged {
+            let crypto = self
+                .crypto
+                .as_deref_mut()
+                .expect("validated encrypted response");
+            let request = Self::initial_directional_request(crypto, now)?;
+            let state = self
+                .km_control
+                .as_deref_mut()
+                .expect("validated pending request");
+            state.acknowledged.remember(response);
+            state.initial_tx_pending = true;
+            state.pending = Some(request);
+        }
         self.apply_peer_mss(&hs);
 
         self.peer_socket_id = hs.socket_id;
@@ -4342,9 +4455,6 @@ impl SrtConnection {
             hs.initial_packet_seq,
             hs.socket_id
         );
-
-        self.validate_caller_kmrsp(&hs)?;
-        self.prepare_initial_directional_tx(now)?;
 
         self.handshake_state = HandshakeState::Completed;
         self.handshake_started_at = None;
@@ -4366,27 +4476,26 @@ impl SrtConnection {
         Ok(())
     }
 
-    fn validate_caller_kmrsp(&mut self, hs: &HandshakePacket) -> Result<(), Error> {
+    fn validate_caller_kmrsp(&mut self, hs: &HandshakePacket) -> Result<Option<KmMessage>, Error> {
         match (self.crypto.is_some(), hs.get_km_response()) {
             (true, Ok(Some(response))) => {
-                let Some(state) = self.km_control.as_deref_mut().filter(|state| {
+                if !self.km_control.as_deref().is_some_and(|state| {
                     state
                         .pending
                         .as_ref()
                         .is_some_and(|p| p.request == response)
-                }) else {
-                    return Err(self
-                        .fail_caller_handshake("KMRSP does not match the caller's pending KMREQ"));
-                };
-                state.pending = None;
-                state.acknowledged.remember(response);
-                Ok(())
+                }) {
+                    return Err(Error::invalid_data(
+                        "KMRSP does not match the caller's pending KMREQ",
+                    ));
+                }
+                Ok(Some(response))
             }
-            (false, Ok(None)) => Ok(()),
-            (true, Ok(None)) => Err(self.fail_caller_handshake("encryption enabled but no KMRSP")),
-            (false, Ok(Some(_))) => {
-                Err(self.fail_caller_handshake("peer requires encryption but caller is unsecured"))
-            }
+            (false, Ok(None)) => Ok(None),
+            (true, Ok(None)) => Err(Error::invalid_data("encryption enabled but no valid KMRSP")),
+            (false, Ok(Some(_))) => Err(Error::invalid_data(
+                "unsolicited KMRSP for an unsecured caller",
+            )),
             (_, Err(km_error)) => {
                 let reason = match km_error {
                     KmError::Unsecured => "peer is unsecured",
@@ -4427,6 +4536,13 @@ impl SrtConnection {
             self.retransmit_handshake();
             return Ok(());
         }
+        if self.handshake_state == HandshakeState::InductionReceived
+            && hs.socket_id != self.peer_socket_id
+        {
+            return Err(Error::invalid_data(
+                "induction does not match the pending caller",
+            ));
+        }
         if !Self::peer_flow_window_is_usable(hs.flow_window) {
             return Err(Error::invalid_data(
                 "peer flow window must be between 2 and i32::MAX packets",
@@ -4434,7 +4550,6 @@ impl SrtConnection {
         }
         self.peer_socket_id = hs.socket_id;
         self.syn_cookie = self.options.syn_cookie.unwrap_or(0);
-        self.note_peer_flow_window(hs.flow_window);
         if self.handshake_started_at.is_none() {
             self.handshake_started_at = Some(now);
             self.handshake_retry_sequence = 0;
@@ -4495,6 +4610,11 @@ impl SrtConnection {
         if hs.syn_cookie != self.syn_cookie {
             return Err(Error::handshake_rejected("invalid SYN cookie"));
         }
+        if hs.socket_id != self.peer_socket_id {
+            return Err(Error::invalid_data(
+                "conclusion does not match the pending caller",
+            ));
+        }
         self.reject_peer_hsv5_version(&hs, now)?;
         self.reject_unusable_peer_flow_window(&hs, now)?;
 
@@ -4505,6 +4625,7 @@ impl SrtConnection {
         self.reject_legacy_gcm_peer(&hs, now)?;
         self.reject_unemittable_congestion(now)?;
         self.reject_invalid_own_group(&hs, now)?;
+        self.configure_listener_crypto(&hs, now)?;
         self.apply_peer_mss(&hs);
         self.note_peer_flow_window(hs.flow_window);
 
@@ -4515,7 +4636,6 @@ impl SrtConnection {
         self.peer_group_extension = hs.get_group_extension();
         self.peer_congestion_control = hs.get_congestion_extension();
         self.apply_peer_handshake_extension(&hs);
-        self.configure_listener_crypto(&hs, now)?;
         self.complete_listener_handshake(&hs, hsreq_timestamp, now);
         Ok(())
     }
@@ -4528,6 +4648,7 @@ impl SrtConnection {
         if let Some(passphrase) = self.options.passphrase.clone() {
             let Some(km_result) = hs.get_km_request() else {
                 return Err(self.fail_listener_km(
+                    hs,
                     now,
                     KmError::NoSecret,
                     "encryption required but no KMREQ",
@@ -4539,12 +4660,13 @@ impl SrtConnection {
             let (Some(cipher_mode), Some(key_flag)) = (CipherMode::from_km(&km), km.keys.single())
             else {
                 return Err(self.fail_listener_km(
+                    hs,
                     now,
                     KmError::BadSecret,
                     "inconsistent cipher/auth fields or key selection in KMREQ",
                 ));
             };
-            let crypto = match CryptoContext::new_receiver(
+            let mut crypto = match CryptoContext::new_receiver(
                 &passphrase,
                 km.salt,
                 &km.wrapped_key,
@@ -4555,18 +4677,24 @@ impl SrtConnection {
                 Ok(crypto) => crypto,
                 Err(_) => {
                     return Err(self.fail_listener_km(
+                        hs,
                         now,
                         KmError::BadSecret,
                         "incorrect passphrase or invalid key material",
                     ));
                 }
             };
+            let pending = Self::initial_directional_request(&mut crypto, now)?;
             self.crypto = Some(Box::new(crypto));
-            self.km_control = Some(Box::new(KmControlState::default()));
-            self.prepare_initial_directional_tx(now)?;
+            self.km_control = Some(Box::new(KmControlState {
+                pending: Some(pending),
+                initial_tx_pending: true,
+                ..KmControlState::default()
+            }));
             self.received_km = Some(Box::new(km));
         } else if hs.get_km_request().is_some() {
             return Err(self.fail_listener_km(
+                hs,
                 now,
                 KmError::Unsecured,
                 "caller requested encryption but listener is unsecured",
@@ -4914,6 +5042,9 @@ impl SrtConnection {
         }
         if let Some(receiver) = self.receiver.as_mut() {
             receiver.drop_range(first_seq, last_seq)?;
+            if let Some(crypto) = self.crypto.as_deref_mut() {
+                crypto.advance_rx_sequence(receiver.expected_sequence());
+            }
         }
         self.assembler.drop_message(message_number);
         self.enqueue_ready_data(now);
@@ -5450,11 +5581,19 @@ impl SrtConnection {
     /// halves are proposals the larger of which wins; an HSRSP's halves are
     /// the responder's already-negotiated results.
     fn apply_peer_handshake_extension(&mut self, hs: &HandshakePacket) {
+        let extension = hs.get_hs_extension();
+        (self.rcv_tsbpd_delay, self.peer_tsbpd_delay) =
+            self.peer_handshake_delays(extension.as_ref());
+        if let Some(extension) = extension {
+            self.peer_srt_flags = Some(extension.srt_flags);
+            self.peer_srt_version = Some(extension.srt_version);
+        }
+    }
+
+    fn peer_handshake_delays(&self, extension: Option<&HsExtensionData>) -> (u16, u16) {
         let configured = self.options.tsbpd_delay;
-        self.rcv_tsbpd_delay = configured;
-        self.peer_tsbpd_delay = configured;
-        let Some(extension) = hs.get_hs_extension() else {
-            return;
+        let Some(extension) = extension else {
+            return (configured, configured);
         };
         let peer_sends = extension.srt_flags & srt_flags::TSBPDSND != 0;
         let peer_receives = extension.srt_flags & srt_flags::TSBPDRCV != 0;
@@ -5465,14 +5604,10 @@ impl SrtConnection {
             ),
             ConnectionRole::Caller => (extension.send_tsbpd_delay, extension.recv_tsbpd_delay),
         };
-        if peer_sends {
-            self.rcv_tsbpd_delay = rcv;
-        }
-        if peer_receives {
-            self.peer_tsbpd_delay = peer;
-        }
-        self.peer_srt_flags = Some(extension.srt_flags);
-        self.peer_srt_version = Some(extension.srt_version);
+        (
+            if peer_sends { rcv } else { configured },
+            if peer_receives { peer } else { configured },
+        )
     }
 
     /// Flags and (RCV, SND) latency halves of this listener's HSRSP.
@@ -5480,20 +5615,22 @@ impl SrtConnection {
     /// TSBPDSND, and the SND half carrying the peer's negotiated receive
     /// delay, are only answered when the peer declared TSBPDRCV (libsrt
     /// `fillSrtHandshake_HSRSP`).
-    fn hs_response_fields(&self) -> (u32, u16, u16) {
+    fn hs_response_fields(
+        &self,
+        peer_flags: Option<u32>,
+        rcv_delay: u16,
+        peer_delay: u16,
+    ) -> (u32, u16, u16) {
         let mut flags = self.negotiated_srt_flags();
-        if self
-            .peer_srt_flags
-            .is_none_or(|peer| peer & srt_flags::TSBPDRCV == 0)
-        {
+        if peer_flags.is_none_or(|peer| peer & srt_flags::TSBPDRCV == 0) {
             flags &= !srt_flags::TSBPDSND;
         }
         let snd = if flags & srt_flags::TSBPDSND != 0 {
-            self.peer_tsbpd_delay
+            peer_delay
         } else {
             0
         };
-        (flags, self.rcv_tsbpd_delay, snd)
+        (flags, rcv_delay, snd)
     }
 
     fn negotiated_feature(&self, local_flag: u32, peer_flag: u32) -> bool {
@@ -5700,7 +5837,11 @@ impl SrtConnection {
         );
         hs.flow_window = self.flight_capacity_packets();
 
-        let (flags, rcv_delay, snd_delay) = self.hs_response_fields();
+        let (flags, rcv_delay, snd_delay) = self.hs_response_fields(
+            self.peer_srt_flags,
+            self.rcv_tsbpd_delay,
+            self.peer_tsbpd_delay,
+        );
         hs.add_hs_response(self.options.srt_version, flags, rcv_delay, snd_delay);
 
         // Declare our congestion control mode (see send_conclusion_request).
@@ -5729,16 +5870,25 @@ impl SrtConnection {
     /// Queue a protocol-level KM failure and make the listener attempt
     /// terminal. The caller receives the precise encryption mismatch instead
     /// of timing out or observing an unencrypted downgrade.
-    fn fail_listener_km(&mut self, now: Timestamp, error: KmError, reason: &str) -> Error {
+    fn fail_listener_km(
+        &mut self,
+        request: &HandshakePacket,
+        now: Timestamp,
+        error: KmError,
+        reason: &str,
+    ) -> Error {
         let mut hs = HandshakePacket::new_conclusion_response(
             self.options.socket_id,
             self.syn_cookie,
-            self.initial_seq,
+            request.initial_packet_seq,
             0,
             true,
         );
         hs.flow_window = self.flight_capacity_packets();
-        let (flags, rcv_delay, snd_delay) = self.hs_response_fields();
+        let extension = request.get_hs_extension();
+        let (rcv, peer) = self.peer_handshake_delays(extension.as_ref());
+        let (flags, rcv_delay, snd_delay) =
+            self.hs_response_fields(extension.map(|ext| ext.srt_flags), rcv, peer);
         hs.add_hs_response(self.options.srt_version, flags, rcv_delay, snd_delay);
         hs.add_km_error(error);
         // A GROUP extension in the RESPONSE names the RECEIVING group and is
@@ -5746,7 +5896,7 @@ impl SrtConnection {
         // asked for group membership. A direct caller never gets one, however
         // the listener's policy is configured.
         if let Some(group) = self.options.group_extension
-            && self.peer_group_extension.is_some()
+            && request.get_group_extension().is_some()
         {
             hs.add_group_extension(group);
         }
@@ -6952,8 +7102,7 @@ mod tests {
         assert_eq!(answers, 1, "datagrams the listener sent for one INDUCTION");
     }
 
-    /// A caller refuses a CONCLUSION response carrying another ISN, as a
-    /// libsrt caller's connect fails with `MN_SECURITY` (core.cpp:4085).
+    /// An unrelated ISN must not replace or terminate the pending attempt.
     #[test]
     fn caller_refuses_a_conclusion_response_with_another_isn() {
         for (response_isn, connects) in [(17, true), (18, false), (0, false)] {
@@ -6980,10 +7129,133 @@ mod tests {
             let expected = if connects {
                 ConnectionState::Connected
             } else {
-                ConnectionState::Disconnected
+                ConnectionState::Induction
             };
             assert_eq!(caller.state(), expected, "response ISN {response_isn}");
         }
+    }
+
+    #[test]
+    fn unrelated_pending_handshakes_leave_the_caller_attempt_intact() {
+        let (mut caller, mut listener) = isn_pair(17);
+        let now = Timestamp::default();
+        caller.connect(now).unwrap();
+        listener
+            .feed_recv_buf(&next_wire(&mut caller), now)
+            .unwrap();
+        let induction = next_wire(&mut listener);
+        caller.feed_recv_buf(&induction, now).unwrap();
+        let conclusion = next_wire(&mut caller);
+        let (induction, _) = decode_handshake(&induction);
+
+        let mut unrelated = induction.clone();
+        unrelated.syn_cookie += 1;
+        assert!(caller.handle_handshake_caller(unrelated, 0, now).is_err());
+        assert_eq!(caller.syn_cookie, induction.syn_cookie);
+        assert!(drain_outputs(&mut caller).is_empty());
+        caller.handle_handshake_caller(induction, 0, now).unwrap();
+        assert_eq!(next_wire(&mut caller), conclusion);
+
+        let rejection = HandshakePacket::new_rejection(2, 8, SRT_REJ_ROGUE);
+        assert!(caller.handle_handshake_caller(rejection, 0, now).is_err());
+        assert_eq!(caller.handshake_state, HandshakeState::ConclusionSent);
+        let shutdown = control_datagram(1, ControlType::Shutdown, 0, 0, vec![]);
+        caller.feed_recv_buf(&shutdown, now).unwrap();
+        assert_eq!(caller.handshake_state, HandshakeState::ConclusionSent);
+        assert!(caller.peer_shutdown_at.is_none());
+
+        listener.feed_recv_buf(&conclusion, now).unwrap();
+        let (mut response, _) = decode_handshake(&next_wire(&mut listener));
+        // Haivision answers with the accepted child's socket ID, not
+        // the listener socket ID that sent INDUCTION.
+        response.socket_id = 3;
+        let mut stale = response.clone();
+        stale.syn_cookie += 1;
+        assert!(caller.handle_handshake_caller(stale, 0, now).is_err());
+        assert_eq!(caller.peer_socket_id(), 2);
+        caller.handle_handshake_caller(response, 0, now).unwrap();
+        assert_eq!(caller.peer_socket_id(), 3);
+        assert_eq!(caller.state(), ConnectionState::Connected);
+    }
+
+    #[test]
+    #[cfg_attr(
+        all(miri, not(feature = "miri-extended")),
+        ignore = "real KM handshake"
+    )]
+    fn mismatching_conclusion_kmrsp_does_not_commit_peer_settings_or_keys() {
+        let (mut caller, mut listener) = isn_pair(17);
+        for conn in [&mut caller, &mut listener] {
+            conn.options.passphrase = Some(KM_FIXTURE_PASSPHRASE.to_owned());
+        }
+        let now = Timestamp::default();
+        caller.connect(now).unwrap();
+        listener
+            .feed_recv_buf(&next_wire(&mut caller), now)
+            .unwrap();
+        caller
+            .feed_recv_buf(&next_wire(&mut listener), now)
+            .unwrap();
+        listener
+            .feed_recv_buf(&next_wire(&mut caller), now)
+            .unwrap();
+        let (response, timestamp) = decode_handshake(&next_wire(&mut listener));
+        let before = km_security_snapshot(&caller);
+
+        let mut stale = response.clone();
+        stale.socket_id = 3;
+        stale.flow_window = 2;
+        let km = stale
+            .extensions
+            .iter_mut()
+            .find(|ext| ext.ext_type == ExtensionType::KmRsp)
+            .unwrap();
+        *km.data.last_mut().unwrap() ^= 1;
+        assert!(
+            caller
+                .handle_handshake_caller(stale, timestamp, now)
+                .is_err()
+        );
+        assert_eq!(caller.peer_socket_id(), 2);
+        assert_eq!(caller.peer_flow_window, 0);
+        assert_eq!(caller.peer_srt_version, None);
+        assert_eq!(km_security_snapshot(&caller), before);
+        assert!(drain_outputs(&mut caller).is_empty());
+        caller
+            .handle_handshake_caller(response, timestamp, now)
+            .unwrap();
+        assert_eq!(caller.state(), ConnectionState::Connected);
+    }
+
+    #[test]
+    fn listener_km_failure_does_not_commit_conclusion_metadata() {
+        let (mut caller, mut listener) = isn_pair(17);
+        caller.options.stream_id = Some("unvalidated claim".to_owned());
+        listener.options.passphrase = Some(KM_FIXTURE_PASSPHRASE.to_owned());
+        let now = Timestamp::default();
+        caller.connect(now).unwrap();
+        listener
+            .feed_recv_buf(&next_wire(&mut caller), now)
+            .unwrap();
+        caller
+            .feed_recv_buf(&next_wire(&mut listener), now)
+            .unwrap();
+
+        let error = listener
+            .feed_recv_buf(&next_wire(&mut caller), now)
+            .unwrap_err();
+        assert_eq!(error.kind, crate::ErrorKind::CryptoError);
+        assert_eq!(listener.initial_seq, 0);
+        assert_eq!(listener.peer_flow_window, 0);
+        assert!(listener.peer_stream_id.is_none());
+        assert!(listener.peer_srt_version.is_none());
+        assert!(listener.crypto.is_none());
+        let wire = next_wire(&mut listener);
+        let (response, _) = decode_handshake(&wire);
+        assert_eq!(response.initial_packet_seq, 17);
+        assert!(matches!(response.get_km_response(), Err(KmError::NoSecret)));
+        assert!(caller.feed_recv_buf(&wire, now).is_err());
+        assert_eq!(caller.state(), ConnectionState::Disconnected);
     }
 
     /// Only the low 31 bits of a configured ISN are used, so the
@@ -12499,15 +12771,29 @@ mod tests {
         if rewrite.packet_filter_flag
             && let Some(extension) = handshake.get_hs_extension()
         {
+            let response = handshake
+                .extensions
+                .iter()
+                .any(|ext| ext.ext_type == ExtensionType::HsRsp);
             handshake
                 .extensions
                 .retain(|ext| !matches!(ext.ext_type, ExtensionType::HsReq | ExtensionType::HsRsp));
-            handshake.add_hs_extension(
-                extension.srt_version,
-                extension.srt_flags | srt_flags::PACKET_FILTER,
-                extension.recv_tsbpd_delay,
-                extension.send_tsbpd_delay,
-            );
+            let flags = extension.srt_flags | srt_flags::PACKET_FILTER;
+            if response {
+                handshake.add_hs_response(
+                    extension.srt_version,
+                    flags,
+                    extension.recv_tsbpd_delay,
+                    extension.send_tsbpd_delay,
+                );
+            } else {
+                handshake.add_hs_extension(
+                    extension.srt_version,
+                    flags,
+                    extension.recv_tsbpd_delay,
+                    extension.send_tsbpd_delay,
+                );
+            }
         }
         if rewrite.filter_extension {
             handshake.extensions.push(HandshakeExtension {
@@ -13034,7 +13320,7 @@ mod tests {
             .feed_recv_buf(&invalid_conclusion, Timestamp::from_micros(3_000))
             .expect_err("listener rejects an out-of-range conclusion");
         assert_eq!(error.kind, crate::ErrorKind::HandshakeRejected);
-        assert_eq!(listener.peer_flow_window, DEFAULT_FLOW_WINDOW);
+        assert_eq!(listener.peer_flow_window, 0);
         assert_eq!(rejection_reason(&mut listener), Some(SRT_REJ_ROGUE));
         assert_eq!(listener.state(), ConnectionState::Disconnected);
     }
@@ -14240,6 +14526,54 @@ mod tests {
         let reverse = capture_data_datagram(target, b"reverse", now.add_micros(1));
         peer.feed_recv_buf(&reverse, now.add_micros(2))
             .expect("the peer still decrypts the target's independent TX key");
+    }
+
+    #[test]
+    #[cfg_attr(
+        all(miri, not(feature = "miri-extended")),
+        ignore = "real KM handshake"
+    )]
+    fn late_gcm_data_opens_under_the_prior_generation() {
+        assert_late_data_after_same_selector_km(CipherMode::Gcm);
+    }
+
+    #[test]
+    #[cfg_attr(
+        all(miri, not(feature = "miri-extended")),
+        ignore = "real KM handshake"
+    )]
+    fn ambiguous_ctr_data_does_not_reach_the_application() {
+        assert_late_data_after_same_selector_km(CipherMode::Ctr);
+    }
+
+    fn assert_late_data_after_same_selector_km(mode: CipherMode) {
+        let (mut caller, mut listener) = quiet_encrypted_pair(mode, KeyLength::Aes128);
+        let now = Timestamp::from_micros(10_000_000);
+        let warmup = capture_data_datagram(&mut caller, b"old generation used", now);
+        listener.feed_recv_buf(&warmup, now).unwrap();
+        listener
+            .handle_timer(TimerId::DeliveryContinue, now.add_micros(200_000))
+            .unwrap();
+        while listener.poll_event().is_some() {}
+
+        let when = now.add_micros(300_000);
+        let message = b"late DATA must be exact, never tentative CTR plaintext";
+        let wire = capture_data_datagram(&mut caller, message, when);
+        let km = libsrt_km_body(0b01, test_km_salt(), &[&fixture_key(0x71)], mode);
+        feed_kmreq_expect_echo(&mut listener, &km, when);
+        let result = listener.feed_recv_buf(&wire, when.add_micros(1));
+        assert_eq!(result.is_ok(), mode == CipherMode::Gcm, "{result:?}");
+        listener
+            .handle_timer(TimerId::DeliveryContinue, when.add_micros(200_000))
+            .unwrap();
+        let expected: &[u8] = match mode {
+            CipherMode::Ctr => &[],
+            CipherMode::Gcm => message,
+        };
+        assert_eq!(
+            crypto_event_bytes(std::iter::from_fn(|| listener.poll_event())),
+            expected
+        );
     }
 
     /// A salt the handshake did not use.

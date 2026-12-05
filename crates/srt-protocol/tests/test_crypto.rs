@@ -188,3 +188,36 @@ fn aes256_kat_packet_index_nonzero() {
     ];
     assert_kat(KeyLength::Aes256, salt, &sek, 0x1234_5678, &plaintext);
 }
+
+#[test]
+fn failed_detached_gcm_open_preserves_ciphertext_and_tag() {
+    for key_length in [KeyLength::Aes128, KeyLength::Aes256] {
+        let mut crypto = CryptoContext::new_sender(
+            "passphrase",
+            key_length,
+            [0x12; 16],
+            &[0x34; 32][..key_length.len()],
+            CipherMode::Gcm,
+        )
+        .unwrap();
+        let aad = [0x56; 16];
+        let message = b"detached GCM payload";
+        let (flag, sealed) = crypto.encrypt_gcm(17, &aad, message.to_vec()).unwrap();
+        let mut payload = bytes::BytesMut::from(sealed.as_slice());
+        let allocation = payload.as_ptr();
+        let mut wrong_aad = aad;
+        wrong_aad[0] ^= 1;
+
+        assert!(
+            crypto
+                .decrypt_gcm_detached(17, flag, &wrong_aad, &mut payload)
+                .is_err()
+        );
+        assert_eq!(payload.as_ref(), sealed.as_slice());
+        crypto
+            .decrypt_gcm_detached(17, flag, &aad, &mut payload)
+            .unwrap();
+        assert_eq!(payload.as_ref(), message);
+        assert_eq!(payload.as_ptr(), allocation);
+    }
+}
