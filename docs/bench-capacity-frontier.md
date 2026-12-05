@@ -49,10 +49,10 @@ bonding multiplies physical traffic by physical_connections /
 logical_streams, while the source workload is still counted once per
 independent source stream.
 
-The protocol DATA packet size is the implementation SRT header constant plus
-payload bytes, with the encryption tag added for encrypted DATA. The pacing
-packet size is the SRT header plus payload, because pacing is expressed in
-the configured SRT bandwidth layer.
+The protocol DATA packet size is the SRT header plus payload and any GCM tag.
+The capacity model's pacing estimate uses the header plus payload; for GCM
+it slightly overstates pacing capacity because the live sender also counts
+the tag.
 
 ### Pacing
 

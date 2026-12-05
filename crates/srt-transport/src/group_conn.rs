@@ -480,13 +480,18 @@ impl GroupConn {
         self.legs.iter().map(|leg| (leg.member_id, &leg.socket))
     }
 
-    /// Microseconds until the earliest leg timer, falling back to
+    /// Microseconds until the earliest group or leg timer, falling back to
     /// `default_micros` when no timer is armed.
     #[must_use]
     pub fn time_until_next_deadline(&self, now: Timestamp, default_micros: u64) -> u64 {
         self.legs
             .iter()
             .map(|leg| leg.timers.time_until_earliest(now, default_micros))
+            .chain(
+                self.group
+                    .next_backup_replay_deadline()
+                    .map(|due| due.saturating_sub(now)),
+            )
             .min()
             .unwrap_or(default_micros)
     }
@@ -575,7 +580,7 @@ impl GroupConn {
         self.io_stats
     }
 
-    /// Drive timers, nonblocking UDP input, and a bounded output pump for
+    /// Drive nonblocking UDP input, timers, and a bounded output pump for
     /// every leg once. Each leg's resolved receive budget bounds its own
     /// work, so a busy member cannot consume another member's budget.
     ///
@@ -596,12 +601,11 @@ impl GroupConn {
                 &mut self.recv_batch,
                 &mut self.io_stats,
             );
-            for leg in legs {
+            for leg in &mut *legs {
                 let conn = group
                     .member_mut(leg.member_id)
                     .expect("group and I/O legs are built together")
                     .connection_mut();
-                leg.timers.fire_expired(now, conn);
 
                 // T04: a malformed or misdirected datagram is a per-packet
                 // decode/routing failure -- `feed_recv_buf` leaves the
@@ -624,6 +628,7 @@ impl GroupConn {
                     },
                 );
                 let mut newly_broken = false;
+                leg.timers.fire_expired(now, conn);
                 let received = match recv_result {
                     Ok(received) => {
                         io_stats.record_recv(received);
@@ -635,32 +640,32 @@ impl GroupConn {
                     }
                 };
 
-                // Re-borrow: `mark_member_broken` above needed `group` free
-                // of the earlier connection borrow. A leg just marked
-                // broken can still legitimately flush queued output (e.g.
-                // a final Shutdown control packet), so this is not
-                // skipped.
-                let conn = group
-                    .member_mut(leg.member_id)
-                    .expect("group and I/O legs are built together")
-                    .connection_mut();
-                let output = match drain_group_leg_outputs(conn, leg, now, output_budget) {
-                    Ok(output) => {
-                        io_stats.record_send(&output);
-                        output
-                    }
-                    Err(_) => {
-                        newly_broken |= mark_member_broken_if_new(group, leg.member_id);
-                        OutputDrainReport::default()
-                    }
-                };
                 report.legs.push(GroupLegDriveReport {
                     member_id: leg.member_id,
                     malformed_datagrams,
                     newly_broken,
                     received_datagrams: received.datagrams,
-                    output,
+                    output: OutputDrainReport::default(),
                 });
+            }
+            // RX and the physical timers have settled on every leg. Replay
+            // now enters the same bounded output pump as ordinary DATA.
+            group.service_backup_replay(now);
+            for (leg, report) in legs.iter_mut().zip(&mut report.legs) {
+                let conn = group
+                    .member_mut(leg.member_id)
+                    .expect("group and I/O legs are built together")
+                    .connection_mut();
+                report.output = match drain_group_leg_outputs(conn, leg, now, output_budget) {
+                    Ok(output) => {
+                        io_stats.record_send(&output);
+                        output
+                    }
+                    Err(_) => {
+                        report.newly_broken |= mark_member_broken_if_new(group, leg.member_id);
+                        OutputDrainReport::default()
+                    }
+                };
             }
         }
         self.group.refresh_member_states();
@@ -995,10 +1000,13 @@ mod group_conn_tests {
         assert_eq!(conn.legs[1].batch_capacity, 7);
     }
 
-    fn connect_two_leg_group(runtime: RuntimeFlavor) -> (GroupConn, Peer, Peer) {
+    fn connect_two_leg_group(
+        runtime: RuntimeFlavor,
+        group_type: srt_proto::handshake::GroupType,
+    ) -> (GroupConn, Peer, Peer) {
         let mut first_peer = Peer::new();
         let mut second_peer = Peer::new();
-        let group = GroupConfig::new(43, srt_proto::handshake::GroupType::Broadcast);
+        let group = GroupConfig::new(43, group_type);
         let mut conn = GroupConn::caller(
             group,
             [
@@ -1051,13 +1059,74 @@ mod group_conn_tests {
         (conn, first_peer, second_peer)
     }
 
+    #[test]
+    fn standalone_backup_only_replays_if_the_due_visit_does_not_receive_an_ack() {
+        use srt_proto::handshake::GroupType;
+        for ack_before_service in [false, true] {
+            let (mut conn, first_peer, second_peer) =
+                connect_two_leg_group(RuntimeFlavor::Mio, GroupType::Backup);
+            let mut peers = [first_peer, second_peer];
+            let primary = conn
+                .group()
+                .members()
+                .iter()
+                .find(|member| member.state() == srt_proto::GroupMemberState::Active)
+                .unwrap()
+                .id();
+            let standby = 3 - primary;
+            let sent = Timestamp::from_micros(300_001);
+            conn.send(b"last write", sent).unwrap();
+            let mut report = GroupDriveReport::default();
+            let budget = OutputDrainBudget::default();
+            conn.drive(sent, budget, &mut report).unwrap();
+            let threshold = conn
+                .group()
+                .backup_stability_timeout_micros(primary)
+                .unwrap();
+            let before = sent.add_micros(threshold);
+            let due = before.add_micros(1);
+            conn.drive(before, budget, &mut report).unwrap();
+            assert_eq!(conn.time_until_next_deadline(before, 1_000_000), 1);
+            if ack_before_service {
+                let carrier = &mut peers[(primary - 1) as usize];
+                carrier.drive(due);
+                while carrier.connection.poll_event().is_some() {}
+                carrier
+                    .connection
+                    .handle_timer(srt_proto::TimerId::Ack, due)
+                    .unwrap();
+                carrier.drive(due);
+            }
+            conn.drive(due, budget, &mut report).unwrap();
+            assert!(conn.time_until_next_deadline(due, 1_000_000) > 0);
+            assert_eq!(
+                conn.stats().aggregate.wire_unique_packets_sent,
+                if ack_before_service { 1 } else { 2 }
+            );
+            if !ack_before_service {
+                let receiver = &mut peers[(standby - 1) as usize];
+                receiver.drive(due);
+                receiver
+                    .connection
+                    .handle_timer(srt_proto::TimerId::Ack, due)
+                    .unwrap();
+                assert!(std::iter::from_fn(|| receiver.connection.poll_event()).any(|event| {
+                    matches!(event, srt_proto::ConnectionEvent::DataReceived { payload, .. } if payload.eq(&b"last write"[..]))
+                }));
+            }
+        }
+    }
+
     /// T04 checkpoint 1/3: sustained malformed input on one leg must never
     /// stop `drive` from servicing the rest of the group, and must never
     /// mark the malformed leg broken -- `feed_recv_buf` rejecting a
     /// datagram leaves the connection's own state untouched.
     #[test]
     fn sustained_malformed_input_on_one_leg_does_not_stop_the_group() {
-        let (mut conn, mut first_peer, mut second_peer) = connect_two_leg_group(RuntimeFlavor::Mio);
+        let (mut conn, mut first_peer, mut second_peer) = connect_two_leg_group(
+            RuntimeFlavor::Mio,
+            srt_proto::handshake::GroupType::Broadcast,
+        );
         let first_addr = *conn
             .leg_sockets()
             .find(|(id, _)| *id == 1)
@@ -1121,7 +1190,10 @@ mod group_conn_tests {
     /// than silently doing nothing.
     #[test]
     fn one_leg_socket_failure_is_isolated_and_all_legs_failed_is_reported_honestly() {
-        let (mut conn, first_peer, mut second_peer) = connect_two_leg_group(RuntimeFlavor::Mio);
+        let (mut conn, first_peer, mut second_peer) = connect_two_leg_group(
+            RuntimeFlavor::Mio,
+            srt_proto::handshake::GroupType::Broadcast,
+        );
 
         // Dropping the peer (rather than closing our own leg's fd with
         // `libc::close`) is both a realistic genuine failure and hermetic:

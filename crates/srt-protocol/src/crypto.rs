@@ -29,6 +29,7 @@
 
 use bytes::BytesMut;
 use std::fmt;
+use std::ops::Range;
 
 use aes::{Aes128, Aes192, Aes256};
 use aes_gcm::aead::AeadInOut;
@@ -56,6 +57,7 @@ const _: fn() = || {
 };
 
 use crate::error::Error;
+use crate::srt_handshake::MAX_FLOW_WINDOW;
 
 type GcmNonce = Nonce<U12>;
 
@@ -385,36 +387,18 @@ impl CachedGcm {
         Ok(out)
     }
 
-    fn decrypt_in_place(
-        &self,
-        nonce: &GcmNonce,
-        aad: &[u8],
-        buffer: &mut Vec<u8>,
-    ) -> Result<(), Error> {
-        match self {
-            Self::Aes128(c) => c
-                .decrypt_in_place(nonce, aad, buffer)
-                .map_err(|_| Error::crypto_error("AES-GCM authentication failed")),
-            Self::Aes256(c) => c
-                .decrypt_in_place(nonce, aad, buffer)
-                .map_err(|_| Error::crypto_error("AES-GCM authentication failed")),
-        }
-    }
-
+    // RustCrypto aes-gcm 0.11 compares the detached tag before XORing
+    // the ciphertext, so failure leaves both slices untouched.
     fn decrypt_inout_detached(
         &self,
         nonce: &GcmNonce,
         aad: &[u8],
         payload: &mut [u8],
         tag: &[u8; GCM_TAG_LEN],
-    ) -> Result<(), Error> {
+    ) -> Result<(), aes_gcm::Error> {
         match self {
-            Self::Aes128(c) => c
-                .decrypt_inout_detached(nonce, aad, payload.into(), tag.into())
-                .map_err(|_| Error::crypto_error("AES-GCM authentication failed")),
-            Self::Aes256(c) => c
-                .decrypt_inout_detached(nonce, aad, payload.into(), tag.into())
-                .map_err(|_| Error::crypto_error("AES-GCM authentication failed")),
+            Self::Aes128(c) => c.decrypt_inout_detached(nonce, aad, payload.into(), tag.into()),
+            Self::Aes256(c) => c.decrypt_inout_detached(nonce, aad, payload.into(), tag.into()),
         }
     }
 }
@@ -438,6 +422,18 @@ fn cache_gcm(sek: &[u8], key_length: KeyLength) -> Result<Option<CachedGcm>, Err
 const RX_RETIRED_CAPACITY: usize = 4;
 /// Reflection history has its own bound and holds no expanded schedules.
 const TX_RETIRED_CAPACITY: usize = 4;
+const RX_SEQUENCE_MASK: u32 = 0x7fff_ffff;
+const RX_SEQUENCE_SPACE: u64 = 1 << 31;
+// One maximum flight of reordered DATA plus the usual KM preannouncement
+// lead. This is a fallback budget, not a claim that the sender has switched.
+const RX_PRIOR_SPAN: u64 = MAX_FLOW_WINDOW as u64 + CryptoContext::KM_PRE_ANNOUNCE_PERIOD;
+
+fn rx_slot_index(flag: KeyFlag) -> usize {
+    match flag {
+        KeyFlag::Even => 0,
+        KeyFlag::Odd => 1,
+    }
+}
 
 /// One receive-direction stream key: the SEK, the salt it was announced
 /// under (the IV/nonce input for DATA under this selector), and its cached
@@ -447,6 +443,7 @@ struct RxKey {
     salt: [u8; 16],
     ctr: Option<Box<CachedCtr>>,
     gcm: Option<Box<CachedGcm>>,
+    first_position: u64,
 }
 
 impl RxKey {
@@ -471,6 +468,7 @@ impl RxKey {
             salt,
             ctr,
             gcm,
+            first_position: 0,
         })
     }
 
@@ -480,14 +478,107 @@ impl RxKey {
             .ok_or_else(|| Error::crypto_error("CTR key schedule missing for key flag"))
     }
 
-    fn gcm(&self) -> Result<&CachedGcm, Error> {
-        self.gcm
-            .as_deref()
-            .ok_or_else(|| Error::crypto_error("GCM key schedule missing for key flag"))
+    fn open_ctr(&self, packet_index: u32, payload: &mut [u8]) -> Result<(), Error> {
+        self.ctr()?
+            .apply_keystream(&build_ctr_iv(&self.salt, packet_index), payload);
+        Ok(())
+    }
+
+    fn eligible(&self, position: u64) -> bool {
+        (self.first_position..self.first_position + RX_SEQUENCE_SPACE).contains(&position)
+    }
+
+    fn open_gcm(
+        &self,
+        packet_index: u32,
+        aad: &[u8; 16],
+        ciphertext: &mut [u8],
+        tag: &[u8; GCM_TAG_LEN],
+    ) -> bool {
+        self.gcm.as_deref().is_some_and(|gcm| {
+            let nonce = GcmNonce::from(build_gcm_iv(&self.salt, packet_index));
+            gcm.decrypt_inout_detached(&nonce, aad, ciphertext, tag)
+                .is_ok()
+        })
     }
 
     fn is(&self, sek: &[u8], salt: &[u8; 16]) -> bool {
         self.sek.as_slice() == sek && self.salt == *salt
+    }
+}
+
+struct PriorRxKey {
+    key: RxKey,
+    eligible: Range<u64>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum CtrOverlap {
+    #[default]
+    None,
+    /// Positions before this one may belong to the replaced generation.
+    Before(u64),
+}
+
+/// Extended positions prevent a retained generation or a CTR overlap from
+/// becoming eligible again when the 31-bit sequence number repeats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RxSequence {
+    expected: u32,
+    position: u64,
+    newest_ctr: Option<(KeyFlag, u64)>,
+    ctr_overlap: [CtrOverlap; 2],
+}
+
+impl RxSequence {
+    fn position_of(&self, sequence: u32) -> Option<u64> {
+        let ahead = sequence.wrapping_sub(self.expected) & RX_SEQUENCE_MASK;
+        if ahead < MAX_FLOW_WINDOW {
+            return Some(self.position + u64::from(ahead));
+        }
+        let behind = self.expected.wrapping_sub(sequence) & RX_SEQUENCE_MASK;
+        if behind < MAX_FLOW_WINDOW {
+            return self.position.checked_sub(u64::from(behind));
+        }
+        None
+    }
+
+    fn replace_ctr(&mut self, flag: KeyFlag) {
+        self.ctr_overlap[rx_slot_index(flag)] = match self.newest_ctr {
+            // In the ordinary alternating schedule, seeing the other
+            // selector at a later position bounds the old selector's span.
+            Some((other, latest)) if other != flag => CtrOverlap::Before(latest),
+            // No CTR DATA has been seen under any key (directional startup,
+            // Robotweax replacing the handshake key): nothing to confuse.
+            None => CtrOverlap::None,
+            // The selector's own DATA was seen, e.g. a libsrt sender that
+            // switched before its late KMREQ arrived. The sender cannot have
+            // sent the replaced generation beyond one flow window past the
+            // receive cursor, so the ambiguous span ends there, or earlier
+            // once DATA under the other selector bounds it.
+            _ => CtrOverlap::Before(self.position + u64::from(MAX_FLOW_WINDOW)),
+        };
+    }
+
+    fn allows_ctr(&self, flag: KeyFlag, position: u64) -> bool {
+        match self.ctr_overlap[rx_slot_index(flag)] {
+            CtrOverlap::None => true,
+            CtrOverlap::Before(end) => position >= end,
+        }
+    }
+
+    fn observe_ctr(&mut self, flag: KeyFlag, position: u64) {
+        if position < self.position {
+            return;
+        }
+        if self.newest_ctr.is_none_or(|(_, latest)| position > latest) {
+            self.newest_ctr = Some((flag, position));
+            if let CtrOverlap::Before(end) = &mut self.ctr_overlap[rx_slot_index(flag.other())]
+                && position < *end
+            {
+                *end = position;
+            }
+        }
     }
 }
 
@@ -506,6 +597,8 @@ struct RxKek {
 struct RxKeys {
     even: Option<RxKey>,
     odd: Option<RxKey>,
+    prior_gcm: [Option<PriorRxKey>; 2],
+    sequence: Option<RxSequence>,
     /// The KEK derived for the latest announced salt other than the
     /// transmit salt, so a retransmission or a later refresh under the
     /// same salt costs no further PBKDF2 derivation.
@@ -552,16 +645,44 @@ impl RxKeys {
             .iter()
             .flatten()
             .any(|retired| retired.as_slice() == sek)
+            || self
+                .prior_gcm
+                .iter()
+                .flatten()
+                .any(|prior| prior.key.sek.as_slice() == sek)
     }
 
     /// Replace `flag`'s slot, remembering the key it held.
-    fn replace(&mut self, flag: KeyFlag, key: RxKey) {
-        if let Some(old) = self.slot_mut(flag).replace(key) {
-            self.retired[self.retired_next] = Some(old.sek.clone());
-            self.retired_next = (self.retired_next + 1) % RX_RETIRED_CAPACITY;
+    fn replace(&mut self, flag: KeyFlag, mut key: RxKey) {
+        key.first_position = self.sequence.as_ref().map_or(0, |seq| seq.position);
+        let Some(old) = self.slot_mut(flag).replace(key) else {
+            return;
+        };
+        self.retired[self.retired_next] = Some(old.sek.clone());
+        self.retired_next = (self.retired_next + 1) % RX_RETIRED_CAPACITY;
+        let Some(sequence) = &mut self.sequence else {
+            return;
+        };
+        if old.gcm.is_some() {
+            let start = sequence.position;
+            let end = (start + RX_PRIOR_SPAN).min(old.first_position + RX_SEQUENCE_SPACE);
+            self.prior_gcm[rx_slot_index(flag)] = (start < end).then_some(PriorRxKey {
+                key: old,
+                eligible: start..end,
+            });
+        } else {
+            sequence.replace_ctr(flag);
         }
     }
+
+    fn prior_candidate(&self, flag: KeyFlag, position: u64) -> Option<&RxKey> {
+        let prior = self.prior_gcm[rx_slot_index(flag)].as_ref()?;
+        prior.eligible.contains(&position).then_some(&prior.key)
+    }
 }
+
+#[cfg(test)]
+type PriorKeyForTest = (Vec<u8>, [u8; 16], Range<u64>);
 
 /// A comparable copy of every key-state field (test builds only).
 #[cfg(test)]
@@ -576,6 +697,9 @@ pub(crate) struct KeyStateForTest {
     pub tx_count: u64,
     pub rx_even: Option<(Vec<u8>, [u8; 16])>,
     pub rx_odd: Option<(Vec<u8>, [u8; 16])>,
+    rx_prior_gcm: [Option<PriorKeyForTest>; 2],
+    rx_first_positions: [Option<u64>; 2],
+    rx_sequence: Option<RxSequence>,
     pub rx_kek_salt: Option<[u8; 16]>,
     pub rx_retired: Vec<Option<Vec<u8>>>,
     pub tx_retired: Vec<Option<Vec<u8>>>,
@@ -1037,9 +1161,61 @@ impl CryptoContext {
         key_flag: KeyFlag,
         payload: &mut [u8],
     ) -> Result<(), Error> {
+        self.rx_key(key_flag)?.open_ctr(packet_index, payload)
+    }
+
+    pub(crate) fn start_rx_sequence(&mut self, expected: u32) {
+        self.rx.sequence = Some(RxSequence {
+            expected: expected & RX_SEQUENCE_MASK,
+            position: 0,
+            newest_ctr: None,
+            ctr_overlap: [CtrOverlap::None; 2],
+        });
+    }
+
+    /// Follow the receive frontier including skips, not just DATA arrivals.
+    pub(crate) fn advance_rx_sequence(&mut self, expected: u32) {
+        let Some(sequence) = &mut self.rx.sequence else {
+            return;
+        };
+        let delta = expected.wrapping_sub(sequence.expected) & RX_SEQUENCE_MASK;
+        if delta == 0 {
+            return;
+        }
+        sequence.expected = expected;
+        sequence.position += u64::from(delta);
+        for slot in &mut self.rx.prior_gcm {
+            if slot
+                .as_ref()
+                .is_some_and(|prior| sequence.position >= prior.eligible.end)
+            {
+                *slot = None;
+            }
+        }
+    }
+
+    pub(crate) fn open_received_ctr(
+        &mut self,
+        packet_index: u32,
+        key_flag: KeyFlag,
+        payload: &mut [u8],
+    ) -> Result<(), Error> {
+        let Some(sequence) = &self.rx.sequence else {
+            return self.decrypt(packet_index, key_flag, payload);
+        };
+        let position = sequence
+            .position_of(packet_index)
+            .ok_or_else(|| Error::crypto_error("CTR DATA outside the receive sequence span"))?;
         let key = self.rx_key(key_flag)?;
-        let iv = build_ctr_iv(&key.salt, packet_index);
-        key.ctr()?.apply_keystream(&iv, payload);
+        if !key.eligible(position) || !sequence.allows_ctr(key_flag, position) {
+            return Err(Error::crypto_error(
+                "ambiguous or expired CTR receive key generation",
+            ));
+        }
+        key.open_ctr(packet_index, payload)?;
+        if let Some(sequence) = &mut self.rx.sequence {
+            sequence.observe_ctr(key_flag, position);
+        }
         Ok(())
     }
 
@@ -1054,14 +1230,8 @@ impl CryptoContext {
         header: &[u8; 16],
         mut payload: Vec<u8>,
     ) -> Result<Vec<u8>, Error> {
-        if payload.len() < GCM_TAG_LEN {
-            return Err(Error::crypto_error("GCM payload too short for auth tag"));
-        }
-        let key = self.rx_key(key_flag)?;
-        let iv = build_gcm_iv(&key.salt, packet_index);
-        let nonce = Nonce::try_from(iv.as_slice())
-            .map_err(|e| Error::crypto_error(format!("invalid GCM nonce: {e}")))?;
-        key.gcm()?.decrypt_in_place(&nonce, header, &mut payload)?;
+        let len = self.open_gcm_payload(packet_index, key_flag, header, &mut payload, None)?;
+        payload.truncate(len);
         Ok(payload)
     }
 
@@ -1076,21 +1246,60 @@ impl CryptoContext {
         header: &[u8; 16],
         payload: &mut BytesMut,
     ) -> Result<(), Error> {
+        let len = self.open_gcm_payload(packet_index, key_flag, header, payload.as_mut(), None)?;
+        payload.truncate(len);
+        Ok(())
+    }
+
+    pub(crate) fn open_received_gcm(
+        &self,
+        packet_index: u32,
+        key_flag: KeyFlag,
+        header: &[u8; 16],
+        payload: &mut BytesMut,
+    ) -> Result<(), Error> {
+        let len = self.open_gcm_payload(
+            packet_index,
+            key_flag,
+            header,
+            payload.as_mut(),
+            self.rx.sequence.as_ref(),
+        )?;
+        payload.truncate(len);
+        Ok(())
+    }
+
+    fn open_gcm_payload(
+        &self,
+        packet_index: u32,
+        key_flag: KeyFlag,
+        header: &[u8; 16],
+        payload: &mut [u8],
+        sequence: Option<&RxSequence>,
+    ) -> Result<usize, Error> {
         if payload.len() < GCM_TAG_LEN {
             return Err(Error::crypto_error("GCM payload too short for auth tag"));
         }
-        let key = self.rx_key(key_flag)?;
-        let gcm = key.gcm()?;
-        let tag_bytes = payload.split_off(payload.len() - GCM_TAG_LEN);
-        let tag: [u8; GCM_TAG_LEN] = tag_bytes
-            .as_ref()
-            .try_into()
-            .expect("GCM tag length was checked");
-        let iv = build_gcm_iv(&key.salt, packet_index);
-        let nonce = Nonce::try_from(iv.as_slice())
-            .map_err(|error| Error::crypto_error(format!("invalid GCM nonce: {error}")))?;
-        gcm.decrypt_inout_detached(&nonce, header, payload.as_mut(), &tag)?;
-        Ok(())
+        let current = self.rx_key(key_flag)?;
+        let position = sequence
+            .map(|seq| {
+                seq.position_of(packet_index).ok_or_else(|| {
+                    Error::crypto_error("GCM DATA outside the receive sequence span")
+                })
+            })
+            .transpose()?;
+        let ciphertext_len = payload.len() - GCM_TAG_LEN;
+        let (ciphertext, tag) = payload.split_at_mut(ciphertext_len);
+        let tag: &[u8; GCM_TAG_LEN] = (&*tag).try_into().expect("GCM tag length was checked");
+        if (position.is_none_or(|position| current.eligible(position))
+            && current.open_gcm(packet_index, header, ciphertext, tag))
+            || position
+                .and_then(|position| self.rx.prior_candidate(key_flag, position))
+                .is_some_and(|key| key.open_gcm(packet_index, header, ciphertext, tag))
+        {
+            return Ok(ciphertext_len);
+        }
+        Err(Error::crypto_error("AES-GCM authentication failed"))
     }
 
     /// Get the KM refresh state.
@@ -1108,17 +1317,29 @@ impl CryptoContext {
     /// every position since the first use of the active transmit generation,
     /// including gaps, so cycling back to a previously used nonce is impossible.
     pub(crate) fn has_tx_sequence_space(&self, packets: usize) -> bool {
+        self.has_tx_sequence_space_after_skip(packets, 0)
+    }
+
+    pub(crate) fn has_tx_sequence_space_after_skip(&self, packets: usize, skipped: u32) -> bool {
         const SEQUENCE_SPACE: u64 = 1 << 31;
         self.encrypted_packet_count
             .saturating_add(self.skipped_tx_sequences)
+            .saturating_add(self.tx_skip_charge(skipped))
             .saturating_add(packets as u64)
             <= SEQUENCE_SPACE
     }
 
     pub(crate) fn skip_tx_sequences(&mut self, skipped: u32) {
-        if self.encrypted_packet_count != 0 {
-            self.skipped_tx_sequences =
-                self.skipped_tx_sequences.saturating_add(u64::from(skipped));
+        self.skipped_tx_sequences = self
+            .skipped_tx_sequences
+            .saturating_add(self.tx_skip_charge(skipped));
+    }
+
+    fn tx_skip_charge(&self, skipped: u32) -> u64 {
+        if self.encrypted_packet_count == 0 {
+            0
+        } else {
+            u64::from(skipped)
         }
     }
 
@@ -1161,6 +1382,18 @@ impl CryptoContext {
             tx_count: self.encrypted_packet_count,
             rx_even: rx(&self.rx.even),
             rx_odd: rx(&self.rx.odd),
+            rx_prior_gcm: self.rx.prior_gcm.each_ref().map(|slot| {
+                slot.as_ref().map(|prior| {
+                    (
+                        prior.key.sek.to_vec(),
+                        prior.key.salt,
+                        prior.eligible.clone(),
+                    )
+                })
+            }),
+            rx_first_positions: [&self.rx.even, &self.rx.odd]
+                .map(|key| key.as_ref().map(|key| key.first_position)),
+            rx_sequence: self.rx.sequence,
             rx_kek_salt: self.rx.kek.as_ref().map(|rx_kek| rx_kek.salt),
             rx_retired: self
                 .rx
@@ -2066,6 +2299,111 @@ mod tests {
             .expect("a retransmission is accepted");
         assert_eq!(repeat, RxKeyUpdate::Unchanged);
         assert_eq!(crypto.key_state_for_test(), after);
+    }
+
+    #[test]
+    fn gcm_prior_eligibility_crosses_wrap_but_expires_before_sequence_reuse() {
+        let start = RX_SEQUENCE_MASK - 1;
+        let mut crypto = rotating_gcm_receiver(start);
+        crypto.advance_rx_sequence(RX_SEQUENCE_MASK);
+        replace_gcm_receiver_key(&mut crypto);
+
+        let header = [0x66; 16];
+        let packet = |crypto: &mut CryptoContext, seq| {
+            let (_, sealed) = crypto.encrypt_gcm(seq, &header, b"late".to_vec()).unwrap();
+            BytesMut::from(sealed.as_slice())
+        };
+        let mut before_range = packet(&mut crypto, start);
+        let mut after_wrap = packet(&mut crypto, 0);
+        assert!(
+            crypto
+                .open_received_gcm(start, KeyFlag::Even, &header, &mut before_range)
+                .is_err()
+        );
+        crypto
+            .open_received_gcm(0, KeyFlag::Even, &header, &mut after_wrap)
+            .unwrap();
+        assert_eq!(after_wrap.as_ref(), b"late");
+
+        let expired = (RX_SEQUENCE_MASK + u32::try_from(RX_PRIOR_SPAN).unwrap()) & RX_SEQUENCE_MASK;
+        crypto.advance_rx_sequence(expired);
+        assert!(crypto.rx.prior_gcm[0].is_none());
+        let mut stale = packet(&mut crypto, 0);
+        assert!(
+            crypto
+                .open_received_gcm(0, KeyFlag::Even, &header, &mut stale)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn gcm_key_replaced_near_sequence_reuse_cannot_open_an_earlier_epoch() {
+        let mut crypto = rotating_gcm_receiver(0);
+        let header = [0x66; 16];
+        let (_, sealed) = crypto
+            .encrypt_gcm(0, &header, b"first epoch".to_vec())
+            .unwrap();
+        let mut replay = BytesMut::from(sealed.as_slice());
+        crypto.advance_rx_sequence(0x3fff_ffff);
+        crypto.advance_rx_sequence(RX_SEQUENCE_MASK - 1);
+        assert!(
+            crypto
+                .open_received_gcm(0, KeyFlag::Even, &header, &mut replay)
+                .is_err()
+        );
+        replace_gcm_receiver_key(&mut crypto);
+        assert!(
+            crypto
+                .open_received_gcm(0, KeyFlag::Even, &header, &mut replay)
+                .is_err()
+        );
+        assert_eq!(replay.as_ref(), sealed.as_slice());
+        crypto.advance_rx_sequence(0);
+        assert!(crypto.rx.prior_gcm[0].is_none());
+    }
+
+    /// A libsrt sender switches selectors on schedule even if its KMREQ is
+    /// late. A replacement after the selector's own DATA was seen drops only
+    /// what the replaced generation could still cover, not a whole period.
+    #[test]
+    fn late_ctr_replacement_resumes_within_one_flow_window() {
+        let mut sequence = RxSequence {
+            expected: 10,
+            position: 10,
+            newest_ctr: None,
+            ctr_overlap: [CtrOverlap::None; 2],
+        };
+        sequence.observe_ctr(KeyFlag::Odd, 12);
+        sequence.replace_ctr(KeyFlag::Odd);
+        let end = 10 + u64::from(MAX_FLOW_WINDOW);
+        assert!(!sequence.allows_ctr(KeyFlag::Odd, 13));
+        assert!(!sequence.allows_ctr(KeyFlag::Odd, end - 1));
+        assert!(sequence.allows_ctr(KeyFlag::Odd, end));
+
+        // DATA under the other selector bounds the old generation earlier.
+        sequence.observe_ctr(KeyFlag::Even, 20);
+        assert!(!sequence.allows_ctr(KeyFlag::Odd, 19));
+        assert!(sequence.allows_ctr(KeyFlag::Odd, 20));
+    }
+
+    fn rotating_gcm_receiver(start: u32) -> CryptoContext {
+        let mut crypto = CryptoContext::new_sender(
+            "passphrase",
+            KeyLength::Aes128,
+            [0x42; 16],
+            &[0x64; 16],
+            CipherMode::Gcm,
+        )
+        .unwrap();
+        crypto.start_rx_sequence(start);
+        crypto
+    }
+
+    fn replace_gcm_receiver_key(crypto: &mut CryptoContext) {
+        let wrapped = wrap_sek(&crypto.kek, &[0x71; 16], KeyLength::Aes128).unwrap();
+        crypto
+            .install_rx_keys(KmKeySelection::Even, crypto.salt, &wrapped)
+            .unwrap();
     }
 
     /// S02: `start_pre_announce` must not commit the rotation as

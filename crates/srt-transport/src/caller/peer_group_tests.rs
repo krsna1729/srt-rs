@@ -424,3 +424,122 @@ fn the_aggregate_separates_logical_payloads_from_wire_packets() {
     assert_eq!(stats.wire_packets_sent, 4, "the wire side advances per leg");
     assert_eq!(stats.wire_payload_bytes_sent, 4 * payload.len() as u64);
 }
+
+fn data_destinations(table: &mut PeerTable, now: u64, payload: &[u8]) -> Vec<SocketAddr> {
+    let mut out = Vec::new();
+    table.poll_outbound(Timestamp::from_micros(now), &mut out);
+    out.into_iter()
+        .filter(|(_, packet)| packet[0] & 0x80 == 0 && packet.ends_with(payload))
+        .map(|(peer, _)| peer)
+        .collect()
+}
+
+/// A receiver that has accepted a two-leg Backup group from one caller, and
+/// the group's logical peer.
+fn backup_listener(a: SocketAddr, b: SocketAddr, mirror: u32) -> (PeerTable, LogicalPeerId) {
+    let (mut callers, _) = two_leg_caller_in(a, b, GroupMode::Backup);
+    let mut receiver = Receiver::new(mirror);
+    pump(
+        &mut callers,
+        std::slice::from_mut(&mut receiver),
+        &[(a, 0), (b, 0)],
+        0..12,
+    );
+    let mut events = Vec::new();
+    receiver.table.poll_events(&mut events);
+    let peer = events
+        .iter()
+        .find(|event| matches!(event.event, srt_proto::ConnectionEvent::Connected))
+        .expect("the bonded peer connected")
+        .logical_peer;
+    (receiver.table, peer)
+}
+
+/// A listener-side Backup group replays its unacknowledged flight onto the
+/// standby leg at the group's response deadline, with no further write.
+#[test]
+fn listener_backup_replays_at_the_group_deadline_without_another_write() {
+    let (a, b) = (addr(12101), addr(12102));
+    let (mut table, peer) = backup_listener(a, b, 0x7101);
+    let table = &mut table;
+    let payload = b"the listener's last write";
+    let sent = 700_000;
+    table
+        .logical_peer_mut(&peer)
+        .expect("logical peer")
+        .send(payload, Timestamp::from_micros(sent))
+        .expect("Backup admits the payload");
+    let carrier = data_destinations(table, sent, payload);
+    assert_eq!(carrier.len(), 1, "Backup sends on one leg");
+    let standby = if carrier[0] == a { b } else { a };
+
+    // The caller never answers, so the carrier stays silent. Only the
+    // table's own deadlines can move the flight to the standby.
+    let replayed = (1..=60)
+        .any(|step| data_destinations(table, sent + step * 50_000, payload).contains(&standby));
+    assert!(
+        replayed,
+        "the standby replays the retained flight without another write"
+    );
+}
+
+/// Shortens every buffer for the first peer it serves, so materializing that
+/// leg's datagrams fails.
+#[derive(Default)]
+struct FailingPeerSink {
+    failing_peer: Option<SocketAddr>,
+}
+
+struct DiscardSlot(Vec<u8>);
+
+impl DatagramSlot for DiscardSlot {
+    fn bytes_mut(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+
+    fn commit(self, _len: usize, _class: srt_proto::DatagramClass, _due: Option<u64>) {}
+}
+
+impl DatagramSink for FailingPeerSink {
+    type Slot<'a> = DiscardSlot;
+
+    fn acquire(
+        &mut self,
+        peer: SocketAddr,
+        wire_len: usize,
+    ) -> Result<Option<Self::Slot<'_>>, srt_proto::Error> {
+        let failing = *self.failing_peer.get_or_insert(peer);
+        let len = if peer == failing { 1 } else { wire_len };
+        Ok(Some(DiscardSlot(vec![0; len])))
+    }
+}
+
+/// A listener leg quarantined for an output failure is Broken in the group,
+/// so a Backup replay can never pick a leg that will not send.
+#[test]
+fn a_quarantined_listener_leg_is_broken_in_its_group() {
+    let (a, b) = (addr(12201), addr(12202));
+    let (mut table, peer) = backup_listener(a, b, 0x7201);
+    let now = Timestamp::from_micros(700_000);
+    table
+        .logical_peer_mut(&peer)
+        .expect("logical peer")
+        .send(b"to the failing leg", now)
+        .expect("Backup admits the payload");
+    let mut sink = FailingPeerSink::default();
+    table.poll_outbound_bounded_to(now, OutputDrainBudget::default(), &mut sink);
+    let mut failures = Vec::new();
+    table.poll_output_failures(8, &mut failures);
+    assert_eq!(failures.len(), 1, "one leg is quarantined");
+    let stats = table.bonded_stats();
+    let states: Vec<_> = stats[0]
+        .connection
+        .legs
+        .iter()
+        .map(|leg| leg.state)
+        .collect();
+    assert!(
+        states.contains(&srt_proto::GroupMemberState::Broken),
+        "leg states {states:?}"
+    );
+}

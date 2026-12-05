@@ -267,6 +267,47 @@ The automated suite is the reproducible form of the manual results. On a
 developer machine without the optional tools and development library, the
 corresponding scenarios skip; the CI image explicitly requires bonding.
 
+## Robotweax v0.3.7 live rerun
+
+The same selected matrix passed **18/18**, with no skips, on Linux x86-64.
+The Rust revision was `34a09ae9e1d30e43fce97bb419648cfb6f382850`.
+The peer was [Robotweax v0.3.7](https://github.com/Robotweax/srt/releases/tag/v0.3.7),
+commit `9b5d629dd3da6e08508aa8f2cbe460c5e1fc1e69`, built with OpenSSL 3.5.5
+and `ENABLE_AEAD_API_PREVIEW=ON`.
+
+Build the CLI using the [tagged Robotweax recipe](https://github.com/Robotweax/srt/blob/v0.3.7/docs/srt-live-transmit.md)
+against that SDK and its pinned Haivision 1.5.7 CLI source. Put the resulting
+binary first on `PATH` as `srt-live-transmit` and its SDK library directory
+first on `LD_LIBRARY_PATH`. This run checked that `ldd` resolved `libsrt.so.0.3`
+from the tagged build and that the executable exposed `cryptomode`.
+
+```sh
+cargo test --locked -p srt-bench --test libsrt_interop -- \
+  --test-threads=1 --nocapture live_ _gcm_ _5pct_loss compio_owner_direct
+```
+
+Coverage includes bidirectional Live caller/listener transfer (including
+AES-CTR, AES-GCM, key refresh and 5% loss), negative passphrase checks,
+TSBPD sequence order, and the direct Compio Owner caller. This does not
+qualify late packets across retired key generations or the release's
+optional profiles. See the [release-by-release applicability review](differential-audit-robotweax.md#release-review-v033v037).
+
+The receive-key, pending-handshake, per-leg ACK and Backup replay fixes
+passed the same direct matrix 18/18 against both Robotweax v0.3.7 and
+Haivision 1.5.7. The bonding selection ran with `SRT_REQUIRE_BONDING=1`:
+
+```sh
+cargo test --locked -p srt-bench --test libsrt_interop -- --test-threads=1 \
+  broadcast_group_interoperates broadcast_bond_interoperates \
+  libsrt_group_to compio_owner_bond_to libsrt_bonded_caller_
+```
+
+Haivision passed 10/10 and Robotweax passed 8/10. Both Robotweax failures are
+one receiver reached through two endpoints. The Robotweax caller rejects its
+second leg with `SRT_REJ_GROUP`, and the Robotweax multiport listener does
+not exit after the Owner bond. `origin/main` (`2c18619`) fails both cases the
+same way, so the fixes did not cause them. They remain open.
+
 ## Deterministic receiver differential
 
 `crates/srt-libsrt-diff` drives `ReceiverBuffer` and libsrt 1.5.7's real

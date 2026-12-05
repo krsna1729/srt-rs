@@ -588,6 +588,11 @@ impl GroupConn {
         self.legs
             .iter()
             .map(|leg| leg.timers.time_until_earliest(now, default_micros))
+            .chain(
+                self.group
+                    .next_backup_replay_deadline()
+                    .map(|due| due.saturating_sub(now)),
+            )
             .min()
             .unwrap_or(default_micros)
     }
@@ -681,12 +686,11 @@ impl GroupConn {
                 &mut self.recv_batch,
                 &mut self.io_stats,
             );
-            for leg in legs {
+            for leg in &mut *legs {
                 let conn = group
                     .member_mut(leg.member_id)
                     .expect("group and I/O legs are built together")
                     .connection_mut();
-                leg.timers.fire_expired(now, conn);
 
                 let mut malformed_datagrams = 0usize;
                 let recv_result = feed_ready(
@@ -699,6 +703,7 @@ impl GroupConn {
                     &mut malformed_datagrams,
                 );
                 let mut newly_broken = false;
+                leg.timers.fire_expired(now, conn);
                 let received = match recv_result {
                     Ok(received) => {
                         io_stats.record_recv(received);
@@ -710,32 +715,32 @@ impl GroupConn {
                     }
                 };
 
-                // Re-borrow: `mark_member_broken` above needed `group` free
-                // of the earlier connection borrow. A leg just marked
-                // broken can still legitimately flush queued output (e.g.
-                // a final Shutdown control packet), so this is not
-                // skipped.
-                let conn = group
-                    .member_mut(leg.member_id)
-                    .expect("group and I/O legs are built together")
-                    .connection_mut();
-                let output = match drain_group_leg_outputs(conn, leg, now, output_budget) {
-                    Ok(output) => {
-                        io_stats.record_send(&output);
-                        output
-                    }
-                    Err(_) => {
-                        newly_broken |= mark_member_broken_if_new(group, leg.member_id);
-                        OutputDrainReport::default()
-                    }
-                };
                 report.legs.push(GroupLegDriveReport {
                     member_id: leg.member_id,
                     malformed_datagrams,
                     newly_broken,
                     received_datagrams: received.datagrams,
-                    output,
+                    output: OutputDrainReport::default(),
                 });
+            }
+            // RX can cancel or move a group wake; apply all leg timers before
+            // replay, then drain the resulting normal output.
+            group.service_backup_replay(now);
+            for (leg, report) in legs.iter_mut().zip(&mut report.legs) {
+                let conn = group
+                    .member_mut(leg.member_id)
+                    .expect("group and I/O legs are built together")
+                    .connection_mut();
+                report.output = match drain_group_leg_outputs(conn, leg, now, output_budget) {
+                    Ok(output) => {
+                        io_stats.record_send(&output);
+                        output
+                    }
+                    Err(_) => {
+                        report.newly_broken |= mark_member_broken_if_new(group, leg.member_id);
+                        OutputDrainReport::default()
+                    }
+                };
             }
         }
         self.group.refresh_member_states();

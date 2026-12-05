@@ -268,6 +268,10 @@ are implementation details and are available only through the
      standby leg while an unstable leg requalifies. This matches libsrt's
      nonblocking group behavior: report backpressure only when no active
      member accepts the payload.
+     On receive, group delivery can move ahead of a slow leg without ACKing
+     beyond that leg's DATA or validated drop evidence. With outstanding
+     DATA, Backup can replay onto a standby at the response deadline even
+     if the application has stopped writing.
    - `GroupConnectionStats` exposes both **per-leg** connection snapshots and
      a group aggregate. `logical_*` counts media once at the group API;
      `wire_*` sums physical legs, so Broadcast's duplicate egress and each
@@ -383,6 +387,8 @@ let admission = runtime_listener.prepared.admission_options();
 
 Input-relative overhead must be 5 through 100 percent. `ProtocolDefault` and
 the `BytesPerSecond`/`BitsPerSecond` variants retain fixed `MAXBW` behavior.
+Live pacing charges the SRT DATA header and any GCM tag, including on bonded
+legs and during Backup replay. IP and UDP headers are not part of this rate.
 
 Encryption is opt-in. A typed `EncryptionConfig::new` caller proposes
 AES-256-GCM; a typed listener uses the caller's KM request to select its cipher

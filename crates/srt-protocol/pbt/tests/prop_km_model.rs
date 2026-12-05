@@ -100,6 +100,12 @@ mod srt_rs {
     // ACK_GATED_SWITCH: the sender switches to its announced key only after
     // the matching KMRSP (libsrt switches on its packet schedule); see
     // `Model::after_local_send`.
+    /// FAIL_CLOSED_CTR: CTR cannot tell key generations apart. Replacing a
+    /// selector after its own DATA was accepted refuses that selector's
+    /// DATA up to this many positions past the receive cursor, or until
+    /// DATA under the other selector bounds the old generation. (libsrt
+    /// decrypts with whichever key the slot holds.) See `Model::replace_ctr`.
+    pub const CTR_OVERLAP_POSITIONS: u32 = 65_536;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -240,6 +246,10 @@ struct Model {
     pending: Option<Pending>,
     at_threshold: bool,
     closed: bool,
+    /// FAIL_CLOSED_CTR: the newest accepted CTR DATA (selector, sequence).
+    ctr_newest: Option<(KeyFlag, u32)>,
+    /// FAIL_CLOSED_CTR: per selector, DATA before this sequence is refused.
+    ctr_before: [Option<u32>; 2],
 }
 
 impl Model {
@@ -262,6 +272,8 @@ impl Model {
             pending: None,
             at_threshold: false,
             closed: false,
+            ctr_newest: None,
+            ctr_before: [None; 2],
         }
     }
 
@@ -318,7 +330,7 @@ impl Model {
     }
 
     /// Apply a peer KMREQ; whether the listener must echo it.
-    fn announce(&mut self, a: &Announcement) -> bool {
+    fn announce(&mut self, a: &Announcement, cursor: u32) -> bool {
         let derived = self.needs_derivation(&a.salt);
         if !self.admits(a) {
             return false;
@@ -335,9 +347,43 @@ impl Model {
                 if self.retired.len() > srt_rs::RETIRED_RECEIVE_KEYS {
                     self.retired.pop_front();
                 }
+                if self.suite.mode == CipherMode::Ctr {
+                    self.replace_ctr(flag, cursor);
+                }
             }
         }
         true
+    }
+
+    /// FAIL_CLOSED_CTR: which DATA under a replaced CTR selector could
+    /// still belong to the old generation.
+    fn replace_ctr(&mut self, flag: KeyFlag, cursor: u32) {
+        self.ctr_before[slot(flag)] = match self.ctr_newest {
+            Some((other, latest)) if other != flag => Some(latest),
+            None => None,
+            Some(_) => Some(cursor + srt_rs::CTR_OVERLAP_POSITIONS),
+        };
+    }
+
+    fn ctr_accepts(&self, flag: KeyFlag, sequence: u32) -> bool {
+        self.suite.mode != CipherMode::Ctr
+            || self.ctr_before[slot(flag)].is_none_or(|end| sequence >= end)
+    }
+
+    fn observe_ctr(&mut self, flag: KeyFlag, sequence: u32) {
+        if self.suite.mode != CipherMode::Ctr
+            || self
+                .ctr_newest
+                .is_some_and(|(_, latest)| sequence <= latest)
+        {
+            return;
+        }
+        self.ctr_newest = Some((flag, sequence));
+        if let Some(end) = &mut self.ctr_before[slot(flag.other())]
+            && sequence < *end
+        {
+            *end = sequence;
+        }
     }
 
     fn rotate(&mut self, flag: KeyFlag, sek: Vec<u8>, body: Vec<u8>) {
@@ -836,7 +882,7 @@ impl Harness {
         };
         let kek = self.kek(a.salt, a.suite.key_length.len());
         let body = km_body(&a, &kek);
-        let echo = self.model.announce(&a);
+        let echo = self.model.announce(&a, self.peer_seq);
         let datagram = control_datagram(self.sut.socket_id(), SRT_CMD_KMREQ, &body, self.now);
         let result = self.sut.feed_recv_buf(&datagram, ts(self.now));
         let outputs = take_outputs(&mut self.sut);
@@ -896,8 +942,10 @@ impl Harness {
 
     /// Properties 3, 4, 11, 12: DATA under a selector decrypts exactly with
     /// the model's key and salt for it, and only in the 1.5.4 GCM layout.
+    /// FAIL_CLOSED_CTR: CTR DATA the old generation could cover is refused.
     fn peer_data(&mut self, flag: KeyFlag) -> TestCaseResult {
         let installed = self.model.rx[slot(flag)].is_some();
+        let accepted = installed && self.model.ctr_accepts(flag, self.peer_seq);
         let plaintext = format!("peer data {}", self.step).into_bytes();
         if installed && self.model.suite.mode == CipherMode::Gcm {
             let legacy = self.peer_datagram(flag, &plaintext, true);
@@ -909,13 +957,18 @@ impl Harness {
         let result = self.sut.feed_recv_buf(&datagram, ts(self.now));
         let delivered = take_delivered(&mut self.sut);
         let _ = take_outputs(&mut self.sut);
-        if installed {
+        if accepted {
             prop_assert!(result.is_ok(), "{flag:?} DATA refused: {result:?}");
             prop_assert_eq!(delivered, plaintext, "{:?} DATA decrypts", flag);
+            self.model.observe_ctr(flag, self.peer_seq);
             self.peer_seq += 1;
             self.peer_msg += 1;
         } else {
-            prop_assert!(result.is_err(), "{flag:?} DATA without a key accepted");
+            prop_assert!(
+                result.is_err(),
+                "{flag:?} DATA accepted; installed {installed}, model {:?}",
+                self.model
+            );
             prop_assert!(delivered.is_empty());
         }
         Ok(())

@@ -22,9 +22,19 @@ fn establish_pair(
     key_length: KeyLength,
     cipher_mode: CipherMode,
 ) -> (SrtConnection, SrtConnection) {
+    establish_pair_with_bandwidth(passphrase, key_length, cipher_mode, None)
+}
+
+fn establish_pair_with_bandwidth(
+    passphrase: Option<&str>,
+    key_length: KeyLength,
+    cipher_mode: CipherMode,
+    max_bandwidth: Option<u64>,
+) -> (SrtConnection, SrtConnection) {
     let mut caller_opts = ConnectionOptions {
         socket_id: 0x1000,
         tsbpd_delay: 0,
+        max_bandwidth_bytes_per_sec: max_bandwidth,
         ..Default::default()
     };
     let mut listener_opts = ConnectionOptions {
@@ -116,6 +126,40 @@ fn assert_received_payload(
         if payload.eq(expected)),
         "receiver must decrypt the complete payload"
     );
+}
+
+#[test]
+fn pacing_and_srt_bytes_include_the_negotiated_gcm_tag() {
+    let now = ts(10_000);
+    let mut waits = [0; 2];
+    for (index, (cipher, tag_len)) in [(CipherMode::Ctr, 0), (CipherMode::Gcm, 16)]
+        .into_iter()
+        .enumerate()
+    {
+        let (mut caller, mut listener) = establish_pair_with_bandwidth(
+            Some("pacing_passphrase"),
+            KeyLength::Aes256,
+            cipher,
+            Some(1_000_000), // One byte per microsecond.
+        );
+        caller.send(b"tiny", now).unwrap();
+        let ConnectionOutput::SendPacket(packet) = caller.poll_output().unwrap().unwrap() else {
+            panic!("expected DATA");
+        };
+        assert_eq!(packet.len(), 4 + 16 + tag_len);
+        waits[index] = caller.time_until_send(now);
+        assert_eq!(
+            caller.sender_stats().unwrap().total_srt_bytes_sent,
+            packet.len() as u64
+        );
+        assert_received_payload(&mut listener, &packet, now, b"tiny");
+        assert_eq!(
+            listener.receiver_stats().unwrap().total_srt_bytes_received,
+            packet.len() as u64,
+            "both ends count the same datagram bytes"
+        );
+    }
+    assert_eq!(waits[1], waits[0] + 16);
 }
 
 #[test]

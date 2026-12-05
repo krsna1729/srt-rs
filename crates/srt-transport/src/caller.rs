@@ -943,14 +943,16 @@ impl CallerSession {
                         .connection_mut();
                     leg.timers.fire_expired(now, connection);
                 }
+                // Owner RX is processed before the TX due heap. Let all
+                // physical timers settle before checking the retained flight.
+                core.service_backup_replay(now);
             }
         }
     }
 
-    /// Drain one output item. Returns whether table-side timer state was
-    /// touched (`SetTimer`/`ClearTimer` applied); callers must reindex the
-    /// deadline exactly when touched (or after `fire_timers`, which always
-    /// reindexes in `fire_due_ids`).
+    /// Drain one output item and report whether to reindex the due heap.
+    /// A group can gain a replay deadline when its first DATA is submitted,
+    /// even before a following SetTimer output is drained.
     fn drain_one<S: DatagramSink + ?Sized>(
         &mut self,
         id: LogicalCallerId,
@@ -979,69 +981,81 @@ impl CallerSession {
                 }
                 result
             }
-            Self::Group(group) => {
-                let mut timers_touched = false;
-                let mut failed_member: Option<u32> = None;
-                for _ in 0..group.leg_order.len() {
-                    let member_id = group.leg_order[group.next_leg];
-                    group.next_leg = (group.next_leg + 1) % group.leg_order.len();
-                    let leg = group
-                        .legs
-                        .get_mut(&member_id)
-                        .expect("group and caller legs are built together");
-                    if leg.output_faulted {
-                        failed_member = Some(member_id);
-                        continue;
-                    }
-                    let connection = group
-                        .group
-                        .member_mut(member_id)
-                        .expect("group and caller legs are built together")
-                        .connection_mut();
-                    match drain_one_caller_leg_parts(
-                        leg.peer,
-                        TxAttribution::caller(id, member_id),
-                        Some(member_id),
-                        now,
-                        &mut leg.timers,
-                        &mut leg.pending,
-                        connection,
-                        sink,
-                    ) {
-                        (DrainOne::Empty, touched) => {
-                            timers_touched |= touched;
-                        }
-                        // A materialization failure is quarantined to the leg
-                        // that reported it: its siblings in the same bonded
-                        // session keep carrying traffic.
-                        (DrainOne::ProtocolFailed { .. }, touched) => {
-                            leg.output_faulted = true;
-                            leg.output_failure = sink.failures.pop();
-                            debug_assert!(
-                                leg.output_failure.is_some(),
-                                "quarantine always has its attributed record"
-                            );
-                            failure_index.push_back((id, member_id));
-                            timers_touched |= touched;
-                            failed_member = Some(member_id);
-                        }
-                        // A refusal on one leg must not be retried against the
-                        // next leg of the same group either.
-                        result => return result,
-                    }
-                }
-                match failed_member {
-                    // Every leg is quarantined: the logical session has no
-                    // live output path left, so say so once, at session level.
-                    Some(member) if group.legs.values().all(|leg| leg.output_faulted) => (
-                        DrainOne::ProtocolFailed { leg: Some(member) },
-                        timers_touched,
-                    ),
-                    // Some legs failed and were reported; the rest still work.
-                    _ => (DrainOne::Empty, timers_touched),
-                }
-            }
+            Self::Group(group) => drain_one_group(group, id, now, sink, failure_index),
         }
+    }
+}
+
+/// One output item from the next non-quarantined leg of a bonded caller.
+/// A materialization failure is quarantined to the leg that reported it and
+/// marks that member broken, so a Backup replay never targets it.
+fn drain_one_group<S: DatagramSink + ?Sized>(
+    group: &mut CallerGroupState,
+    id: LogicalCallerId,
+    now: Timestamp,
+    sink: &mut DrainSink<'_, S>,
+    failure_index: &mut KeyedQueue<(LogicalCallerId, u32)>,
+) -> (DrainOne, bool) {
+    let mut timers_touched = false;
+    let mut failed_member: Option<u32> = None;
+    let replay_wake = group.group.mode() == srt_proto::GroupMode::Backup;
+    for _ in 0..group.leg_order.len() {
+        let member_id = group.leg_order[group.next_leg];
+        group.next_leg = (group.next_leg + 1) % group.leg_order.len();
+        let leg = group
+            .legs
+            .get_mut(&member_id)
+            .expect("group and caller legs are built together");
+        if leg.output_faulted {
+            failed_member = Some(member_id);
+            continue;
+        }
+        let connection = group
+            .group
+            .member_mut(member_id)
+            .expect("group and caller legs are built together")
+            .connection_mut();
+        match drain_one_caller_leg_parts(
+            leg.peer,
+            TxAttribution::caller(id, member_id),
+            Some(member_id),
+            replay_wake,
+            now,
+            &mut leg.timers,
+            &mut leg.pending,
+            connection,
+            sink,
+        ) {
+            (DrainOne::Empty, touched) => {
+                timers_touched |= touched;
+            }
+            // Its siblings in the same bonded session keep carrying traffic.
+            (DrainOne::ProtocolFailed { .. }, _) => {
+                leg.output_faulted = true;
+                leg.output_failure = sink.failures.pop();
+                debug_assert!(
+                    leg.output_failure.is_some(),
+                    "quarantine always has its attributed record"
+                );
+                failure_index.push_back((id, member_id));
+                group.group.mark_member_broken(member_id);
+                timers_touched = true;
+                failed_member = Some(member_id);
+            }
+            // A refusal on one leg must not be retried against the
+            // next leg of the same group either.
+            (result, touched) => return (result, timers_touched || touched),
+        }
+    }
+    match failed_member {
+        // Every leg is quarantined: the logical session has no
+        // live output path left, so say so once, at session level.
+        Some(member) if group.legs.values().all(|leg| leg.output_faulted) => (
+            DrainOne::ProtocolFailed { leg: Some(member) },
+            timers_touched,
+        ),
+        // Some legs failed and were reported; the rest still work.
+        _ => (DrainOne::Empty, timers_touched),
     }
 }
 
@@ -1144,6 +1158,7 @@ impl CallerTable {
                 .legs
                 .values()
                 .filter_map(|leg| leg.timers.next_deadline())
+                .chain(group.group.next_backup_replay_deadline())
                 .min(),
         }
     }
@@ -2590,6 +2605,7 @@ fn drain_one_caller_leg<S: DatagramSink + ?Sized>(
         leg.peer,
         TxAttribution::caller(id, 0),
         None,
+        false,
         now,
         &mut leg.timers,
         &mut leg.pending,
@@ -2664,6 +2680,7 @@ fn drain_caller_direct_meta<S: DatagramSink + ?Sized>(
     peer: std::net::SocketAddr,
     attribution: TxAttribution,
     leg: Option<u32>,
+    replay_wake: bool,
     now: Timestamp,
     timers: &mut ManualTimerStore,
     connection: &mut SrtConnection,
@@ -2718,7 +2735,12 @@ fn drain_caller_direct_meta<S: DatagramSink + ?Sized>(
                     // Infallible: the protocol output is consumed exactly once.
                     slot.commit(len, class, source_due_micros);
                     record_pushed(report, len);
-                    (DrainOne::Drained, false)
+                    // A Backup group's replay deadline can appear with its
+                    // first submitted DATA, before any timer output.
+                    (
+                        DrainOne::Drained,
+                        replay_wake && class == DatagramClass::DataFirst,
+                    )
                 }
                 Err(error) => {
                     record_protocol_failure(report, chain.failures, attribution, &error);
@@ -2762,6 +2784,7 @@ fn drain_one_caller_leg_parts<S: DatagramSink + ?Sized>(
     peer: std::net::SocketAddr,
     attribution: TxAttribution,
     leg: Option<u32>,
+    replay_wake: bool,
     now: Timestamp,
     timers: &mut ManualTimerStore,
     pending: &mut VecDeque<ConnectionOutput>,
@@ -2777,7 +2800,17 @@ fn drain_one_caller_leg_parts<S: DatagramSink + ?Sized>(
     let Some(meta) = connection.peek_output() else {
         return (DrainOne::Empty, false);
     };
-    drain_caller_direct_meta(peer, attribution, leg, now, timers, connection, meta, sink)
+    drain_caller_direct_meta(
+        peer,
+        attribution,
+        leg,
+        replay_wake,
+        now,
+        timers,
+        connection,
+        meta,
+        sink,
+    )
 }
 
 pub(crate) fn prepend_outputs(

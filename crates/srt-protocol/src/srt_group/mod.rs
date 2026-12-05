@@ -245,8 +245,13 @@ pub struct SrtGroup {
     /// oldest first, so a standby that takes over replays it before new
     /// payload. Bounded by [`MAX_BACKUP_HISTORY`].
     backup_history: VecDeque<(u32, Bytes, Timestamp)>,
-    /// The member that carried the last Backup send.
+    /// The member that last transmitted the logical Backup flight.
     backup_carrier: Option<u32>,
+    /// Start of this carrier's tenure; replay does not change source times.
+    backup_carrier_started_at: Timestamp,
+    /// A due, window-ready replay can still be refused by higher-level
+    /// admission (e.g. a full output queue). Do not re-offer it on every wake.
+    backup_replay_retry_at: Timestamp,
     /// The carrier has unacknowledged packets older than the history holds
     /// (the bound evicted them): a takeover would leave a hole, so it is
     /// refused.
@@ -300,6 +305,8 @@ impl SrtGroup {
             owned_packets: 0,
             backup_history: VecDeque::new(),
             backup_carrier: None,
+            backup_carrier_started_at: Timestamp::default(),
+            backup_replay_retry_at: Timestamp::default(),
             backup_history_gap: false,
             skipped_receive_packets: 0,
         })
@@ -582,6 +589,7 @@ impl SrtGroup {
     /// inspecting [`Self::members`].
     pub fn refresh_member_states(&mut self) {
         self.refresh_states();
+        self.trim_carrier_history();
     }
 
     /// Begin an orderly close of every physical member while retaining the
@@ -1062,6 +1070,7 @@ impl SrtGroup {
             if self.members[index].state != GroupMemberState::Unstable
                 || self.members[index].connection.state() != ConnectionState::Connected
                 || !self.members[index].connection.can_send()
+                || self.backup_recovery_pending(index)
             {
                 continue;
             }
@@ -1078,6 +1087,19 @@ impl SrtGroup {
         }
     }
 
+    fn backup_recovery_pending(&self, index: usize) -> bool {
+        // After timer-driven replay the old carrier can already be at the
+        // group cursor without having drained its former flight. The current
+        // carrier requalifies as soon as its window has room again.
+        let member = &self.members[index];
+        self.mode == GroupMode::Backup
+            && self.backup_carrier != Some(member.id)
+            && member
+                .connection
+                .sender_buffer()
+                .is_some_and(|sender| !sender.is_empty())
+    }
+
     fn active_indices(&self) -> Vec<usize> {
         self.members
             .iter()
@@ -1090,13 +1112,19 @@ impl SrtGroup {
             .collect()
     }
 
-    fn has_active_member(&self) -> bool {
-        !self.active_indices().is_empty()
+    fn first_active_index(&self) -> Option<usize> {
+        self.members.iter().position(|member| {
+            member.state == GroupMemberState::Active
+                && member.connection.state() == ConnectionState::Connected
+        })
     }
 
-    fn promote_backup_member(&mut self) {
-        let Some((index, _)) = self
-            .members
+    fn has_active_member(&self) -> bool {
+        self.first_active_index().is_some()
+    }
+
+    fn backup_standby_index(&self) -> Option<usize> {
+        self.members
             .iter()
             .enumerate()
             .filter(|(_, member)| {
@@ -1104,10 +1132,13 @@ impl SrtGroup {
                     && member.connection.state() == ConnectionState::Connected
             })
             .max_by_key(|(_, member)| (member.weight, std::cmp::Reverse(member.id)))
-        else {
-            return;
-        };
-        self.members[index].state = GroupMemberState::Active;
+            .map(|(index, _)| index)
+    }
+
+    fn promote_backup_member(&mut self) {
+        if let Some(index) = self.backup_standby_index() {
+            self.members[index].state = GroupMemberState::Active;
+        }
     }
 }
 

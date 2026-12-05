@@ -1039,6 +1039,92 @@ fn backup_send_uses_the_established_leg_only() {
     });
 }
 
+#[test]
+fn owner_backup_replays_at_the_group_deadline_without_another_write() {
+    let runtime = compio::runtime::Runtime::new().expect("compio runtime builds");
+    runtime.block_on(async {
+        let (first, first_address) = owner_with_bonded_listener(32);
+        let (second, second_address) = owner_with_bonded_listener(32);
+        let mut receivers = [first, second];
+        let mut owner = Owner::new(32);
+        let config = bonded(
+            23,
+            GroupType::Backup,
+            &[(first_address, 2), (second_address, 1)],
+        );
+        let id = admitted(owner.connect_bonded(&config, Timestamp::default()).unwrap());
+        let both_connected = |owner: &Owner| {
+            connected(owner, &id)
+                && all_legs_established(owner, &id, 2)
+                && group_stats(owner, &id)
+                    .legs
+                    .iter()
+                    .all(|leg| leg.connection.sender.is_some())
+        };
+        let joined = drive_bonded_receivers(&mut owner, &mut receivers, 5_000, 400, |owner, _| {
+            both_connected(owner)
+        })
+        .await;
+        assert!(both_connected(&owner));
+        let sent = Timestamp::from_micros(joined + 20_001);
+        let payload = b"the last application write";
+        owner
+            .logical_caller_mut(&id)
+            .unwrap()
+            .send(payload, sent)
+            .unwrap();
+        let budget = OwnerServiceBudget::default();
+        let _ = owner.service(sent, budget).await;
+        let primary_address = group_stats(&owner, &id)
+            .legs
+            .iter()
+            .find(|leg| {
+                leg.connection
+                    .sender
+                    .is_some_and(|sender| sender.total_data_packets_sent == 1)
+            })
+            .expect("Backup sent the payload on one leg")
+            .peer_addr;
+        let standby = usize::from(primary_address == Some(first_address));
+
+        // Neither receiver is serviced while the carrier stalls. A fresh
+        // sender without RTT samples uses 2*100 ms + 4*50 ms.
+        let due = sent.add_micros(400_001);
+        let before = Timestamp::from_micros(due.as_micros() - 1);
+        let _ = owner.service(before, budget).await;
+        assert_eq!(group_stats(&owner, &id).aggregate.unstable_legs, 0);
+        assert_eq!(owner.time_until_next_deadline(before, 1_000_000), 1);
+        assert_eq!(owner.time_until_next_deadline(due, 1_000_000), 0);
+        let _ = owner.service(due, budget).await;
+        let stats = group_stats(&owner, &id);
+        assert_eq!(stats.aggregate.unstable_legs, 1);
+        assert_eq!(stats.aggregate.logical_payloads_sent, 1);
+        assert_eq!(stats.aggregate.wire_unique_packets_sent, 2);
+        assert!(owner.time_until_next_deadline(due, 1_000_000) > 0);
+
+        let mut delivered = Vec::new();
+        for step in 1..=40 {
+            let now = due.add_micros(step * 5_000);
+            let _ = receivers[standby].service(now, budget).await;
+            let mut events = Vec::new();
+            receivers[standby].poll_listener_events(&mut events);
+            for event in events {
+                if let srt_proto::ConnectionEvent::DataReceived { payload, .. } = event.event {
+                    delivered.push(payload);
+                }
+            }
+            let _ = owner.service(now, budget).await;
+            owner.wait_for_activity(Duration::from_millis(1)).await;
+        }
+        assert_eq!(delivered.len(), 1);
+        assert!(delivered[0].eq(payload.as_slice()));
+        assert!(owner.shutdown_and_drain(Duration::from_secs(5)).await);
+        for receiver in &mut receivers {
+            assert!(receiver.shutdown_and_drain(Duration::from_secs(5)).await);
+        }
+    });
+}
+
 /// A live bonded caller does not weaken the Owner's shutdown invariants.
 #[test]
 fn shutdown_with_a_live_bonded_caller_is_quiescent() {

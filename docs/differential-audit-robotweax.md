@@ -28,7 +28,8 @@ change in PR #118, the differential hardening pass that followed it (PR #119,
 merged with a later Miri-only CI commit on top of the audited head), and the
 further review-driven corrections in PR #120 (marked "Update (PR #120)" in
 the affected entries below), and a later pass against Robotweax v0.2.7
-(entries marked "Robotweax v0.2.7 pass").
+(entries marked "Robotweax v0.2.7 pass"). The review below covers releases after
+the v0.3.2 live comparison.
 
 ## Reference revisions
 
@@ -49,6 +50,49 @@ the source references are what the behaviour was read out of.
 Robotweax has no `v0.2.1`/`v0.2.2` tags in its history: their changelog text is
 squashed into the root import commit `2c88fae`, so those two releases are cited
 by `CHANGELOG.md` line numbers rather than by tag.
+
+---
+
+## Release review: v0.3.3–v0.3.7
+
+Compared the [tagged changelog](https://github.com/Robotweax/srt/blob/v0.3.7/CHANGELOG.md)
+and the release notes below against `srt-rs` at `34a09ae`. **Applies** means
+the same behavior or a missing safeguard is visible in the Rust source.
+**Partial** means only part of the upstream change applies. **Different** means
+the upstream mechanism does not exist here. **Fixed** marks a finding closed by
+the follow-up correctness change; its regression tests are named in the row.
+These are source findings, separate from the
+[18/18 v0.3.7 live rerun](live-interop-validation.md#robotweax-v037-live-rerun).
+
+| Release | Fix or behavior | Applicability to `srt-rs` |
+|---|---|---|
+| [v0.3.3](https://github.com/Robotweax/srt/blob/v0.3.3/docs/release-notes-0.3.3.md) | Delayed DATA after receive-key replacement | **Fixed.** [`crypto.rs`](../crates/srt-protocol/src/crypto.rs) keeps one prior GCM key per selector for a bounded, wrap-safe range of receive positions and tries it only after the current key fails authentication. CTR cannot authenticate a generation, so ambiguous CTR DATA is dropped instead of decrypted under the wrong key, for at most one flow window after a late replacement ([`SECURITY.md`](../crates/srt-protocol/SECURITY.md)). Tests: `late_gcm_data_opens_under_the_prior_generation`, `ambiguous_ctr_data_does_not_reach_the_application`, `late_ctr_replacement_resumes_within_one_flow_window`, `gcm_prior_eligibility_crosses_wrap_but_expires_before_sequence_reuse`. |
+| v0.3.3 | Failed GCM open and maximum payload | **Fixed for the tag; ceiling unchanged.** `CryptoContext::decrypt_gcm_detached` authenticates before it removes the tag, so a failed open leaves ciphertext and tag intact (`failed_detached_gcm_open_preserves_ciphertext_and_tag`). `decrypt_encrypted_payload` still checks the wire payload ceiling; the low-level GCM helpers do not. |
+| v0.3.3 | Timer starvation of listener close; retiring a superseded route | **Different.** `Owner` maintenance has a separate service budget, and explicit retirement removes routing and timers before bounded storage reclamation ([contract](owner-contract.md#6-explicit-continuation-never-hidden-queueing), `2471b28`). There is no multicast listen-commit path. |
+| v0.3.3 | Misaligned epoll payload and Windows timer period | **Different.** `HighResWaiter::collect_ready` in [`high_res_waiter.rs`](../crates/srt-transport/src/high_res_waiter.rs) copies `event.u64` before borrowing the token. Built-in I/O is Linux-only (`7b13426`). |
+| [v0.3.4](https://github.com/Robotweax/srt/blob/v0.3.4/docs/release-notes-0.3.4.md) | Filter unrelated pending setup before changing session state | **Fixed.** Once the caller has sent its CONCLUSION, a repeated INDUCTION must match the stored cookie, socket ID, version and magic; a CONCLUSION reply must match the cookie and ISN and carry HSRSP rather than only HSREQ; a rejection must echo the pending cookie (0 before the INDUCTION reply). Anything else is ignored without changing state. The KMRSP and listener KM validation run before peer settings are stored. Haivision's accepted-child socket ID still completes. Two deliberate differences from libsrt: a foreign-ISN CONCLUSION is ignored instead of failing with `MN_SECURITY`, and a SHUTDOWN or other non-handshake control received during the handshake is ignored instead of ending the attempt. Tests: `unrelated_pending_handshakes_leave_the_caller_attempt_intact`, `mismatching_conclusion_kmrsp_does_not_commit_peer_settings_or_keys`, `listener_km_failure_does_not_commit_conclusion_metadata`. |
+| v0.3.4 | Pending and connected group members share a cap; failed enrolment must not leak a reservation | **Already guarded.** `MAX_GROUP_MEMBERS` bounds retained members. [`admission.rs`](../crates/srt-transport/src/admission.rs) counts connected legs awaiting adoption as well as retained members. Half-open peers have a separate bound. Adoption is synchronous under the table borrow, so it does not have the same detached C accept-queue enrolment. |
+| v0.3.4 | Polling on sparse channels; file receive open/truncate; optional epoll wake | **Different.** Owners use readiness and protocol deadlines rather than the C runtime's fixed polling policy. This stack does not provide the C epoll or file receive API, or SRT File mode. |
+| v0.3.4 | Batch receive lengths and stale sender address | **Already guarded.** `recvmsg_batch_into` clamps the length to its slot and reports `MSG_TRUNC`; `prepare_entry` clears sender address storage ([`socket_io.rs`](../crates/srt-transport/src/socket_io.rs), `e746c3c`). |
+| [v0.3.5](https://github.com/Robotweax/srt/blob/v0.3.5/docs/release-notes-0.3.5.md) | Carry fractional pacing intervals | **Applies.** `SenderBuffer::recompute_packet_send_period` in [`srt_sender.rs`](../crates/srt-protocol/src/srt_sender.rs) rounds each period to whole microseconds; the deadline accumulator has no fractional carry. The existing phase fix (`ee1afc6`) handles late servicing, not interval quantization. The measured impact at a deployed rate is not known. |
+| v0.3.5 | Recheck a one-packet gap before an immediate NAK | **Applies.** `handle_data_packet` queues the NAK as soon as `ReceiverBuffer::receive` exposes a gap, without a one-read grace period or a check at handoff if that position arrived in the same receive batch. This is avoidable repair traffic, not evidence of dropped media. |
+| v0.3.5 | Mobile timer waits, Linux/macOS timer-recovery heuristic, Windows DLL shutdown, File pacing, C option resets | **Different.** No corresponding mobile spin/resubmit policy, Windows runtime, File controller, or `srt_setsockopt` interface. Typed group configuration is validated rather than applying C group options to an open endpoint. |
+| [v0.3.6](https://github.com/Robotweax/srt/blob/v0.3.6/docs/release-notes-0.3.6.md) | Count framing for direct and bonded Live pacing | **Fixed.** `SenderBuffer` charges the SRT header plus any negotiated GCM tag in pacing, first-transmission and retransmission byte counters, for direct sends, group members and Backup replay. `ReceiverBuffer` counts the same datagram bytes (`pacing_and_srt_bytes_include_the_negotiated_gcm_tag`). |
+| v0.3.6 | Accept completed during another worker's dispatch | **Different.** A thread-affine `Owner` drives its own protocol state and publishes events, rather than blocking in `srt_accept` on a separate dispatch worker. |
+| v0.3.6 | Bound a Broadcast leg's ACK by DATA or a validated drop on that leg | **Fixed.** `ReceiverBuffer` keeps the leg's own evidence frontier apart from group delivery progress. Group retirement can release a held suffix but cannot raise the leg's ACK. Tests: `group_retirement_does_not_ack_other_leg_until_actual_evidence_across_wrap`, `group_light_ack_reports_only_late_leg_data_across_wrap`. |
+| v0.3.6 | Avoid Backup replay during acknowledged idle intervals | **Already guarded.** A replay deadline exists only while the carrier holds outstanding submitted DATA, and replay sends only retained unacknowledged history ([`srt_group/send.rs`](../crates/srt-protocol/src/srt_group/send.rs), `3c1cf00`; `backup_idle_replay_observes_the_ack_before_the_due_turn`). |
+| [v0.3.7](https://github.com/Robotweax/srt/blob/v0.3.7/docs/release-notes-0.3.7.md) | Backup response deadline between writes | **Fixed.** `SrtGroup::next_backup_replay_deadline` and `service_backup_replay` give the group its own response deadline. `CallerTable`, `PeerTable` and both standalone `GroupConn` drivers schedule it and replay onto an eligible standby without another write. Admission is all-or-nothing. Tests: `owner_backup_replays_at_the_group_deadline_without_another_write`, `listener_backup_replays_at_the_group_deadline_without_another_write`, `standalone_backup_only_replays_if_the_due_visit_does_not_receive_an_ack`, `backup_idle_replay_has_no_wake_for_a_full_or_unavailable_standby`. |
+| v0.3.7 | Broadcast acknowledges held DATA when retiring a group gap | **Already guarded in source.** `advance_expected_sequence` removes retired losses and recomputes `first_unresolved_seq`, which already includes held DATA when no intervening gap remains. This avoids leaving the ACK behind a retired gap; it is separate from the per-path over-ACK above. The exact held-tail wire case was not run. |
+| v0.3.7 | Confirm directional keys before DATA; install on the alternate selector for interoperability | **Partial.** Rust already gates send readiness on exact KM confirmation (`8a697ef`, `initial_bidirectional_crypto_uses_distinct_confirmed_keys`). Local initial confirmation announces on the current selector, not the alternate selector. The Robotweax matrix passed; gosrt was not tested. The optional shared handshake key is not implemented and is not a proposed fix. |
+| v0.3.7 | CTR late copies across a whole group key generation | **Different mechanism; fails closed.** Rust does not route by accepted position. Late GCM copies use the bounded prior key above; ambiguous CTR copies, including on bonded legs, are dropped. |
+| v0.3.7 | Receive-gap scan during sensor FEC repair; terminal FEC loss | **Different.** There is no supported sensor FEC path. Ordinary Live receive work is budgeted and resumes at a continuation (`5f5c566`); this does not qualify the upstream FEC case. |
+| v0.3.7 | Full group accept queue; provider/epoll teardown at process exit | **Different.** `PeerTable` uses bounded admission and logical events, not the C group accept queue. Crypto state is per connection, not a process-global C++ provider. |
+
+Robotweax-only profiles were outside the comparison: multicast and hybrid
+control, experimental P-256 peer authentication, ACP1, MPEG-TS null packet
+deletion, implementation identity, standby RTT monitoring, and Windows BCrypt.
+Their feature-specific fixes have no matching implementation here. The
+review itself changed no production code; the **Fixed** rows did.
 
 ---
 

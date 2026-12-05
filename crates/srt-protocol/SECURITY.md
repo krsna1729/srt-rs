@@ -20,6 +20,20 @@ published crate so consumers receive the important protocol constraints.
 - Reflection protection remembers the four most recently retired transmit
   keys independently of receive-key history. This is bounded hardening, not
   unlimited replay protection or peer authentication.
+- HSv5 KM carries no DATA cutover sequence. After a receive-key replacement,
+  AES-GCM keeps one prior key per selector for at most 69,536 receive
+  positions, never into a 31-bit sequence epoch the key did not start in, and
+  delivers only after authentication. AES-CTR cannot authenticate the
+  generation. When a selector is replaced after its own DATA was seen (for
+  example, a KMREQ that arrives after a libsrt sender switched), that
+  selector's DATA is dropped up to one maximum flow window (65,536 positions)
+  past the receive cursor. DATA under the other selector ends that span early.
+- Every receive key, current or prior, opens DATA only within the 31-bit
+  sequence epoch in which it was installed, because a wrapped sequence would
+  reuse its nonce. A peer that never refreshes its key therefore has DATA
+  dropped after 2^31 positions. With automatic key refresh, an srt-rs sender
+  refuses to send past that limit; an application that handles
+  `KeyRefreshNeeded` itself must refresh before it.
 - Secret configuration is redacted from `Debug`; connection-owned secret
   buffers are zeroized after use and on drop. Application-owned copies remain
   the application's responsibility.

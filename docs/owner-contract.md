@@ -108,12 +108,14 @@ are separate, and callers accumulate deltas themselves.
 
 ### 5. Timers belong to the protocol
 
-The `Owner` invents no timers. Deadlines come from protocol outputs
-(`SetTimer`/`ClearTimer`) applied to the transport's timer store, and a visit
-fires only deadlines that have actually elapsed. Therefore a session's pacing,
-ACK/NAK cadence, keepalive, handshake retry, inactivity timeout, shutdown retry,
-and sender retransmission timeout are all protocol decisions; the transport only
-honours them.
+The `Owner` invents no timers. Connection deadlines come from protocol
+outputs (`SetTimer`/`ClearTimer`) applied to the transport's timer store.
+A Backup caller also contributes the group's outstanding-DATA response
+deadline. The `Owner` visits deadlines that have actually elapsed; it
+can replay a retained flight onto an eligible standby without another
+application write. An ACKed idle group does not schedule a replay.
+Pacing, ACK/NAK cadence, keepalive, handshake retry, inactivity timeout,
+shutdown retry, and sender retransmission timeout remain protocol decisions.
 
 Encrypted caller and listener connections, including bonded legs, schedule
 transmit key refresh on the DATA admission path. An application does not need
