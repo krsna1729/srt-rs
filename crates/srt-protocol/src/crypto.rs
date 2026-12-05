@@ -444,7 +444,6 @@ struct RxKey {
     ctr: Option<Box<CachedCtr>>,
     gcm: Option<Box<CachedGcm>>,
     first_position: u64,
-    bootstrap: bool,
 }
 
 impl RxKey {
@@ -470,7 +469,6 @@ impl RxKey {
             ctr,
             gcm,
             first_position: 0,
-            bootstrap: false,
         })
     }
 
@@ -545,14 +543,14 @@ impl RxSequence {
         None
     }
 
-    fn replace_ctr(&mut self, flag: KeyFlag, bootstrap: bool) {
+    fn replace_ctr(&mut self, flag: KeyFlag) {
         self.ctr_overlap[rx_slot_index(flag)] = match self.newest_ctr {
             // In the ordinary alternating schedule, seeing the other
             // selector at a later position bounds the old selector's span.
             Some((other, latest)) if other != flag => CtrOverlap::Before(latest),
-            // Directional startup can replace the shared handshake key
-            // before sending any DATA. Preserve that transition.
-            None if bootstrap => CtrOverlap::None,
+            // No CTR DATA has been seen under any key (directional startup,
+            // Robotweax replacing the handshake key): nothing to confuse.
+            None => CtrOverlap::None,
             // The selector's own DATA was seen, e.g. a libsrt sender that
             // switched before its late KMREQ arrived. The sender cannot have
             // sent the replaced generation beyond one flow window past the
@@ -673,7 +671,7 @@ impl RxKeys {
                 eligible: start..end,
             });
         } else {
-            sequence.replace_ctr(flag, old.bootstrap);
+            sequence.replace_ctr(flag);
         }
     }
 
@@ -883,8 +881,7 @@ impl CryptoContext {
         key_length: KeyLength,
         cipher_mode: CipherMode,
     ) -> Result<Self, Error> {
-        let mut rx_key = RxKey::new(sek, salt, key_length, cipher_mode)?;
-        rx_key.bootstrap = true;
+        let rx_key = RxKey::new(sek, salt, key_length, cipher_mode)?;
         // The other transmit slot is reserved for the next key (KM refresh
         // provides it). All-zero by construction: rejected as a key by
         // validation and skipped by cache_ctr/cache_gcm, so it can never
@@ -2377,7 +2374,7 @@ mod tests {
             ctr_overlap: [CtrOverlap::None; 2],
         };
         sequence.observe_ctr(KeyFlag::Odd, 12);
-        sequence.replace_ctr(KeyFlag::Odd, false);
+        sequence.replace_ctr(KeyFlag::Odd);
         let end = 10 + u64::from(MAX_FLOW_WINDOW);
         assert!(!sequence.allows_ctr(KeyFlag::Odd, 13));
         assert!(!sequence.allows_ctr(KeyFlag::Odd, end - 1));
