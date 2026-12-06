@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795976155692,
+  "lastUpdate": 1796558348762,
   "repoUrl": "https://github.com/krsna1729/srt-rs",
   "entries": {
     "Benchmark": [
@@ -110,6 +110,43 @@ window.BENCHMARK_DATA = {
           {
             "name": "tokio",
             "value": 41356.4,
+            "unit": "pkt/s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Saikrishna Edupuganti",
+            "username": "krsna1729",
+            "email": "6157640+krsna1729@users.noreply.github.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "b210123ed729e8cfdd4603d0c38a6a9db3457dd7",
+          "message": "Fix Robotweax-derived receive-key, handshake, group ACK, Backup and GCM byte gaps (#203)\n\n* docs: audit Robotweax 0.3.3–0.3.7 and refresh live interop\n\n- Record source-level applicability for each release since 0.3.2.\n- Record the 18/18 Linux live matrix against the tagged 0.3.7 SDK and keep its coverage separate from the audit.\n\n* Fix Robotweax-derived receive-key, handshake, group ACK, Backup and GCM byte gaps\n\nProblem (Robotweax v0.3.3–v0.3.7 source review, docs/differential-audit-robotweax.md):\n- Receive-key replacement kept only the active even/odd keys: late GCM DATA failed authentication and late CTR DATA decrypted to garbage. A failed detached GCM open dropped the caller's tag.\n- Pending caller/listener handshakes stored peer socket ID, settings, stream ID and group metadata before cookie/ISN/KM validation. An unrelated INDUCTION or rejection could rewrite or end the attempt.\n- Group delivery retirement raised a lagging Broadcast leg's wire ACK beyond that leg's own DATA or drop evidence.\n- Backup replay ran only from send_backup. With no further application write, the group never moved a silent carrier's flight to the standby.\n- Pacing and SRT byte counters ignored the negotiated 16-byte GCM tag.\n\nChange:\n- crypto.rs: one bounded prior GCM key per selector (at most 69,536 positions, never across a 31-bit epoch), tried after the current key fails. Ambiguous CTR DATA is dropped. A late same-selector replacement drops at most one flow window past the receive cursor, or less once the other selector appears. Detached GCM open authenticates before it removes the tag. SECURITY.md documents both CTR limits and the per-key epoch limit.\n- srt_connection.rs: validate cookie, socket ID, ISN, request/response shape and KMRSP before storing any peer state. The listener validates KM before metadata. A foreign-ISN CONCLUSION and non-handshake control received while pending are ignored rather than failing the attempt (deliberate libsrt deviations, documented). Haivision's accepted-child socket ID still completes.\n- srt_receiver.rs: ack_evidence_offset caps each leg's ACK at its own evidence. Group retirement can release held suffixes but cannot raise the cap.\n- srt_group: next_backup_replay_deadline/service_backup_replay. Admission is all-or-nothing via SrtConnection::can_admit_group_replay (window, retained span, key-space headroom, output-queue room). Only a former carrier waits for its flight to drain; a lone carrier requalifies when its window reopens.\n- Transport: the replay deadline is scheduled in CallerTable, PeerTable (backup_replay_deadlines, cached so per-datagram syncs touch the index only to move it earlier, Backup groups only), GroupConn and Tokio GroupConn. A caller or listener leg quarantined for an output failure is marked Broken. Only Backup groups reindex on first-transmission DATA.\n- srt_sender.rs / srt_receiver.rs: data_overhead (a u8; no SenderBuffer growth) charges the header plus GCM tag in pacing and in sent and received SRT byte counters.\n\nEvidence:\n- New regressions, each failing under its mutation on this tree:\n  - ack_sequence → expected_seq: group_retirement_does_not_ack_other_leg_until_actual_evidence_across_wrap and group_light_ack_reports_only_late_leg_data_across_wrap fail.\n  - PeerTable replay servicing disabled: listener_backup_replays_at_the_group_deadline_without_another_write fails.\n  - PeerTable quarantine without mark_member_broken: a_quarantined_listener_leg_is_broken_in_its_group fails (legs Active, Standby).\n  - CTR allows_ctr guard removed: ambiguous_ctr_data_does_not_reach_the_application fails.\n  - Unbounded late CTR overlap: late_ctr_replacement_resumes_within_one_flow_window fails.\n  - Prior GCM candidate disabled: late_gcm_data_opens_under_the_prior_generation fails.\n  - ConclusionSent INDUCTION match guard removed: unrelated_pending_handshakes_leave_the_caller_attempt_intact fails.\n  - Backup recovery gate applied to the current carrier: a_lone_backup_carrier_requalifies_when_its_window_reopens fails.\n  - pacing_and_srt_bytes_include_the_negotiated_gcm_tag fails before the sender change (left 20, right 36).\n- cargo test -p srt-proto --all-features and -p srt-transport --all-features: all pass. cargo xtask precommit (fmt, clippy, reportcard, doc, typos): pass.\n- Live interop on Linux x86-64: direct matrix 18/18 against Haivision 1.5.7 and 18/18 against Robotweax v0.3.7. Bonding with SRT_REQUIRE_BONDING=1: Haivision 10/10, Robotweax 8/10. The two Robotweax failures (one receiver, two endpoints) reproduce identically on origin/main 2c18619.\n- Independent review (pr-reviewer): no blockers. Fixed S1 (bounded late CTR overlap), S2 (lone-carrier requalify), S3 (Backup-only, cached replay indexing), S4 (listener quarantine marks Broken), and S5 (epoch limit documented), plus the doc nits.\n\n* Model fail-closed CTR overlap; drop bootstrap-only exemption\n\nProblem: CI prop_km_model failed. Two same-selector CTR replacements with no DATA in between refused the new key, because the no-DATA exemption applied only to the bootstrap handshake key. The model also expected libsrt's decrypt-with-whatever-the-slot-holds behavior after a replacement that followed the selector's own DATA.\nChange: a CTR replacement before any CTR DATA has been seen never opens an overlap, whatever key it replaces. This matches SECURITY.md (\"replaced after its own DATA was seen\"). RxKey.bootstrap is removed. The KM model now names FAIL_CLOSED_CTR: after such a replacement it expects that selector's DATA to be refused up to 65,536 positions past the receive cursor, or until DATA under the other selector bounds the old generation.\nEvidence: cargo test -p pbt passes, including prop_km_model whose minimal cases were [Kmreq(Even) x2] and then [PeerData(Even), Kmreq(Even) x2]. cargo test -p srt-proto --all-features passes. cargo xtask precommit passes. CTR and key-refresh interop (refreshes_key, aes128, aes256): 6/6 against Haivision 1.5.7 and 6/6 against Robotweax v0.3.7.",
+          "timestamp": "2026-12-05T16:47:18Z",
+          "url": "https://github.com/krsna1729/srt-rs/commit/b210123ed729e8cfdd4603d0c38a6a9db3457dd7"
+        },
+        "date": 1796558348469,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "compio",
+            "value": 37614.3,
+            "unit": "pkt/s"
+          },
+          {
+            "name": "mio",
+            "value": 96324.9,
+            "unit": "pkt/s"
+          },
+          {
+            "name": "tokio",
+            "value": 59861.5,
             "unit": "pkt/s"
           }
         ]
