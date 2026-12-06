@@ -2356,6 +2356,16 @@ impl ReceiverBuffer {
         self.total_naks_sent = self.total_naks_sent.saturating_add(u64::from(count));
     }
 
+    /// A queued NAK was withdrawn before it reached the wire.
+    pub(crate) fn retract_nak_sent(&mut self) {
+        self.total_naks_sent = self.total_naks_sent.saturating_sub(1);
+    }
+
+    /// Whether `seq` is still an unrecovered loss.
+    pub(crate) fn is_lost(&self, seq: u32) -> bool {
+        self.loss_list.contains(seq)
+    }
+
     pub(crate) fn record_undecryptable(&mut self) {
         self.total_undecryptable = self.total_undecryptable.saturating_add(1);
     }

@@ -878,6 +878,11 @@ pub struct SrtConnection {
     /// front, so this stays an accurate count of how many leading slots are
     /// priority actions without re-scanning the queue.
     output_queue_priority: usize,
+    /// The sequence of the last one-packet loss this connection queued a NAK
+    /// for. If that packet arrives while the NAK is still queued (a reorder
+    /// within one receive batch), the NAK is withdrawn; see
+    /// [`Self::retract_queued_singleton_nak`].
+    queued_singleton_nak: Option<u32>,
     /// See [`WaitingReplies`].
     waiting_replies: WaitingReplies,
     /// Outstanding delayed-materialization crypto reservations per key flag.
@@ -1463,6 +1468,7 @@ impl SrtConnection {
             output_queue: VecDeque::new(),
             output_queue_bytes: 0,
             output_queue_priority: 0,
+            queued_singleton_nak: None,
             waiting_replies: WaitingReplies::default(),
             pending_tx_even: 0,
             pending_tx_odd: 0,
@@ -1528,6 +1534,7 @@ impl SrtConnection {
             output_queue: VecDeque::new(),
             output_queue_bytes: 0,
             output_queue_priority: 0,
+            queued_singleton_nak: None,
             waiting_replies: WaitingReplies::default(),
             pending_tx_even: 0,
             pending_tx_odd: 0,
@@ -3758,7 +3765,8 @@ impl SrtConnection {
         // Receive before delivery. Ready packets are moved into the bounded
         // application queue below, so unread application data remains part of
         // the advertised receive window instead of accumulating without bound.
-        let (losses, should_ack) = {
+        let seq = pkt.sequence_number;
+        let (losses, should_ack, filled_queued_nak) = {
             let receiver = match self.receiver.as_mut() {
                 Some(r) => r,
                 None => return Ok(()),
@@ -3769,15 +3777,20 @@ impl SrtConnection {
                 crypto.advance_rx_sequence(receiver.expected_sequence());
             }
             let should_ack = receiver.should_send_ack(now);
+            let filled = self.queued_singleton_nak == Some(seq) && !receiver.is_lost(seq);
 
-            (losses, should_ack)
+            (losses, should_ack, filled)
         };
 
+        if filled_queued_nak {
+            self.retract_queued_singleton_nak(seq);
+        }
         // 損失が検出された場合、NAK を送信
         if let Some(loss) = losses {
             let mut control_info = Vec::with_capacity(8);
             encode_loss_range(&mut control_info, loss.first_seq, loss.last_seq);
             self.send_encoded_nak(control_info, now);
+            self.queued_singleton_nak = (loss.first_seq == loss.last_seq).then_some(loss.first_seq);
         }
 
         self.enqueue_ready_data(now);
@@ -3789,6 +3802,36 @@ impl SrtConnection {
         }
 
         Ok(())
+    }
+
+    /// Withdraw a still-queued NAK for the one-packet loss `seq`, which has
+    /// just arrived: the report would only make the peer retransmit a packet
+    /// this receiver already holds. Owners feed a whole receive batch before
+    /// they drain output, so a packet reordered within the batch is caught
+    /// here; once the NAK has been drained, nothing is found. NAKs are
+    /// datagrams, which never occupy the leading priority slots.
+    fn retract_queued_singleton_nak(&mut self, seq: u32) {
+        self.queued_singleton_nak = None;
+        let encoded = (seq & 0x7FFF_FFFF).to_be_bytes();
+        let Some(index) = self.output_queue.iter().position(|output| {
+            count_work!(OutputQueueVisits);
+            matches!(
+                output,
+                QueuedOutput::Datagram(PendingDatagram::Control(pkt))
+                    if pkt.control_type == ControlType::Nak && pkt.control_info == encoded
+            )
+        }) else {
+            return;
+        };
+        debug_assert!(index >= self.output_queue_priority);
+        if let Some(output) = self.output_queue.remove(index) {
+            self.output_queue_bytes = self
+                .output_queue_bytes
+                .saturating_sub(output_bytes(&output));
+        }
+        if let Some(receiver) = self.receiver.as_mut() {
+            receiver.retract_nak_sent();
+        }
     }
 
     fn decrypt_data_packet(&mut self, pkt: &mut DataPacket) -> Result<(), Error> {
@@ -16485,6 +16528,57 @@ mod tests {
             decoded,
             vec![0x7FFF_FFFC, 0x7FFF_FFFD, 0x7FFF_FFFE, 0x7FFF_FFFF, 0]
         );
+    }
+
+    /// Feed DATA `seqs` in one receive batch, then drain: the NAK loss lists
+    /// emitted and the NAK counter.
+    fn batch_naks(conn: &mut SrtConnection, seqs: &[u32]) -> (Vec<Vec<u32>>, u64) {
+        for &seq in seqs {
+            conn.handle_data_packet(
+                DataPacket::new(seq, 1, 1, 0, Vec::new().into()),
+                Timestamp::from_micros(1),
+            )
+            .expect("in-window DATA is accepted");
+        }
+        let naks = std::iter::from_fn(|| conn.poll_output().unwrap())
+            .filter_map(|output| match output {
+                ConnectionOutput::SendPacket(bytes) => match SrtPacket::decode(&bytes) {
+                    Ok(SrtPacket::Control(packet)) if packet.control_type == ControlType::Nak => {
+                        Some(parse_loss_list(&packet.control_info, usize::MAX).unwrap())
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        (naks, conn.stats().receiver.unwrap().total_naks_sent)
+    }
+
+    fn connected_listener_at(initial_seq: u32) -> SrtConnection {
+        let mut conn = SrtConnection::new_listener(ConnectionOptions::default());
+        conn.set_state(ConnectionState::Connected);
+        conn.init_buffers(Timestamp::default(), initial_seq, 0);
+        conn
+    }
+
+    /// A one-packet gap filled by a packet reordered within the same receive
+    /// batch is never reported: the queued NAK is withdrawn and not counted.
+    /// Once the NAK has been drained, or while any of a wider gap is still
+    /// missing, it stands.
+    #[test]
+    fn a_singleton_gap_filled_in_the_same_batch_sends_no_nak() {
+        let mut conn = connected_listener_at(0);
+        assert_eq!(batch_naks(&mut conn, &[0, 2, 1, 4, 3]), (vec![], 0));
+
+        let mut conn = connected_listener_at(0x7FFF_FFFF);
+        assert_eq!(batch_naks(&mut conn, &[0x7FFF_FFFF, 1, 0]), (vec![], 0));
+
+        let mut conn = connected_listener_at(0);
+        assert_eq!(batch_naks(&mut conn, &[0, 2]), (vec![vec![1]], 1));
+        assert_eq!(batch_naks(&mut conn, &[1]), (vec![], 1));
+
+        let mut conn = connected_listener_at(0);
+        assert_eq!(batch_naks(&mut conn, &[0, 3, 1]), (vec![vec![1, 2]], 1));
     }
 
     #[test]

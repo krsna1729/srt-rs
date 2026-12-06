@@ -405,8 +405,15 @@ pub struct SenderBuffer {
 
     /// Latency (microseconds).
     latency_us: u64,
-    /// Packet send interval (microseconds).
+    /// Packet send interval (whole microseconds; the remainder is in
+    /// `packet_send_period_fraction`).
     packet_send_period: u64,
+    /// Sub-microsecond part of the computed period, in 1/65,536 µs.
+    packet_send_period_fraction: u16,
+    /// Fraction owed by the slots sent so far on the current schedule. When
+    /// it adds up to a whole microsecond, the next slot is one microsecond
+    /// later, so the schedule averages the exact period.
+    pacing_fraction_carry: u16,
     /// Instant at which the next paced send becomes eligible.
     ///
     /// This is a *deadline*, not a record of the last send. It was previously
@@ -636,6 +643,8 @@ impl SenderBuffer {
             peer_window_end: initial_seq.wrapping_add(flow_window) & SEQUENCE_MASK,
             latency_us: latency_ms as u64 * 1000,
             packet_send_period: 0,
+            packet_send_period_fraction: 0,
+            pacing_fraction_carry: 0,
             next_send_due: None,
             retransmit_due: Timestamp::from_micros(0),
             packet_send_period_overridden: false,
@@ -928,6 +937,8 @@ impl SenderBuffer {
     /// Set the packet send interval (microseconds).
     pub fn set_packet_send_period(&mut self, period: u64) {
         self.packet_send_period = period;
+        self.packet_send_period_fraction = 0;
+        self.pacing_fraction_carry = 0;
         self.packet_send_period_overridden = true;
     }
 
@@ -944,8 +955,8 @@ impl SenderBuffer {
     /// has gone idle so a later resume admits exactly one immediate packet.
     pub fn discard_idle_pacing_debt(&mut self, now: Timestamp) {
         self.repay_pacing_debt = false;
-        let period = self.packet_send_period;
-        if period == 0 {
+        let step = self.fresh_pacing_step();
+        if step == 0 {
             return;
         }
         let Some(due) = self.next_send_due else {
@@ -953,7 +964,8 @@ impl SenderBuffer {
         };
         let now_us = now.as_micros();
         if due.as_micros() <= now_us {
-            self.next_send_due = Some(Timestamp::from_micros(now_us.saturating_add(period)));
+            self.next_send_due = Some(Timestamp::from_micros(now_us.saturating_add(step)));
+            self.pacing_fraction_carry = 0;
         }
     }
 
@@ -988,36 +1000,46 @@ impl SenderBuffer {
     /// `now`, so a caller looping while eligible cannot drain more than one
     /// packet per instant. With the flag on, a deadline may land at or before
     /// `now` so missed slots can be repaid in the same visit.
+    ///
+    /// A kept phase advances by the whole period plus one microsecond each
+    /// time the carried fraction reaches a whole microsecond, so the average
+    /// interval is the exact period, not the rounded one. A rebased schedule
+    /// starts with the period rounded up and owes no fraction, so a restart
+    /// never runs ahead of the rate.
     pub fn record_send_time(&mut self, now: Timestamp) {
         let period = self.packet_send_period;
         if period == 0 {
             self.next_send_due = Some(now);
             return;
         }
-        self.next_send_due = Some(Timestamp::from_micros(
-            self.next_due_after_send(now, period),
-        ));
+        let (carry, whole_microsecond) = self
+            .pacing_fraction_carry
+            .overflowing_add(self.packet_send_period_fraction);
+        let slot_step = period + u64::from(whole_microsecond);
+        let (next, kept_phase) = self.next_due_after_send(now, slot_step);
+        self.pacing_fraction_carry = if kept_phase { carry } else { 0 };
+        self.next_send_due = Some(Timestamp::from_micros(next));
     }
 
-    fn next_due_after_send(&self, now: Timestamp, period: u64) -> u64 {
+    /// The next deadline, and whether it keeps the schedule's phase.
+    fn next_due_after_send(&self, now: Timestamp, slot_step: u64) -> (u64, bool) {
         let now_us = now.as_micros();
         let next_slot = self
             .next_send_due
-            .map(|due| due.as_micros().saturating_add(period));
-        if self.repay_pacing_debt {
+            .map(|due| due.as_micros().saturating_add(slot_step));
+        match next_slot {
+            Some(next) if next > now_us => (next, true),
             // At most one extra packet at this instant. Full libsrt debt
             // would emit every missed slot here; with N=600 pumped in one
             // park that is an incast, not a repair.
-            match next_slot {
-                Some(next) if next > now_us => next,
-                Some(_) => now_us,
-                None => now_us.saturating_add(period),
-            }
-        } else {
-            next_slot
-                .filter(|&next| next > now_us)
-                .unwrap_or_else(|| now_us.saturating_add(period))
+            Some(_) if self.repay_pacing_debt => (now_us, true),
+            _ => (now_us.saturating_add(self.fresh_pacing_step()), false),
         }
+    }
+
+    /// The first interval of a schedule: the exact period rounded up.
+    fn fresh_pacing_step(&self) -> u64 {
+        self.packet_send_period + u64::from(self.packet_send_period_fraction != 0)
     }
 
     /// Number of live packets in flight.
@@ -1366,7 +1388,14 @@ impl SenderBuffer {
     fn recompute_packet_send_period(&mut self) {
         let wire_packet_size = self.avg_payload_size + f64::from(self.data_overhead);
         let period_us = 1_000_000.0 * wire_packet_size / self.max_bandwidth_bytes_per_sec as f64;
-        self.packet_send_period = period_us.round() as u64;
+        let scaled = (period_us * 65_536.0).round() as u64;
+        (self.packet_send_period, self.packet_send_period_fraction) = if scaled < 65_536 {
+            // Below one microsecond: no more than one packet per microsecond
+            // (or unpaced below half of one), as before; no fraction.
+            (period_us.round() as u64, 0)
+        } else {
+            (scaled >> 16, scaled as u16)
+        };
     }
 
     /// Add a payload to the buffer and produce header + payload for wire encoding.
@@ -1660,7 +1689,7 @@ impl SenderBuffer {
     /// is capped at `RETRANSMIT_PACING_BURST` slots, so after an idle
     /// schedule at most that many go at once.
     fn record_retransmit_send_time(&mut self, now: Timestamp) {
-        let period = self.packet_send_period;
+        let period = self.fresh_pacing_step();
         if period == 0 {
             return;
         }
@@ -3579,7 +3608,10 @@ mod tests {
         // report replaces the initial estimate as libsrt's does instead of
         // being smoothed into it -- deliberate. A twelfth added
         // `data_overhead` (a `u8`, packed beside `rtt_sampled`), so pacing
-        // and SRT byte counters charge a negotiated GCM tag -- no growth.
+        // and SRT byte counters charge a negotiated GCM tag -- no growth. A
+        // thirteenth added the pacing period's fraction and its carry (two
+        // `u16`s, packed beside them) so pacing averages the exact period --
+        // no growth.
         assert!(inline_bytes <= 480);
         assert_eq!(window.heap_bytes(), 8_320);
     }
@@ -3824,6 +3856,29 @@ mod tests {
                 "lateness {lateness}: not eligible at {expected_due}"
             );
         }
+    }
+
+    /// A period with a fraction averages the exact rate while the phase is
+    /// kept: at 2.5 µs, punctual sends alternate 2 and 3 µs intervals rather
+    /// than all rounding to 3 µs, which would lose a sixth of the rate. A
+    /// rebased schedule starts with the period rounded up.
+    #[test]
+    fn pacing_carries_the_fractional_period() {
+        let wire_bytes = INITIAL_AVG_PAYLOAD_SIZE_BYTES as u64 + SRT_HEADER_SIZE as u64;
+        let mut buf = SenderBuffer::new(1000, 8192, 120);
+        buf.set_max_bandwidth(wire_bytes * 400_000);
+        buf.record_send_time(Timestamp::from_micros(0));
+        let mut due = buf.time_until_send(Timestamp::from_micros(0));
+        assert_eq!(due, 3, "a fresh schedule rounds its first interval up");
+        for _ in 0..1000 {
+            buf.record_send_time(Timestamp::from_micros(due));
+            due += buf.time_until_send(Timestamp::from_micros(due));
+        }
+        assert_eq!(due - 3, 2500, "1,000 kept slots average 2.5 µs");
+
+        let idle = due + 1000;
+        buf.record_send_time(Timestamp::from_micros(idle));
+        assert_eq!(buf.time_until_send(Timestamp::from_micros(idle)), 3);
     }
 
     /// `record_sent_payload_size` recomputes `packet_send_period` from the IIR
