@@ -4386,11 +4386,13 @@ impl SrtConnection {
 
     /// A conclusion must belong to this attempt before any negotiation can
     /// fail it. The responding socket may be a newly accepted child (and
-    /// Haivision may even echo our own socket ID in INDUCTION).
+    /// Haivision may even echo our own socket ID in INDUCTION). The ISN, not
+    /// the cookie, identifies the reply: datarhei/gosrt (MediaMTX) sends 0 as
+    /// its CONCLUSION cookie, and libsrt's caller does not compare it.
     fn check_caller_conclusion_identity(&self, hs: &HandshakePacket) -> Result<(), Error> {
-        if hs.syn_cookie != self.syn_cookie || hs.initial_packet_seq != self.initial_seq {
+        if hs.initial_packet_seq != self.initial_seq {
             return Err(Error::invalid_data(
-                "conclusion does not match the pending cookie and ISN",
+                "conclusion does not match the pending ISN",
             ));
         }
         let mut kinds = hs.extensions.iter().map(|ext| ext.ext_type);
@@ -7103,9 +7105,15 @@ mod tests {
     }
 
     /// An unrelated ISN must not replace or terminate the pending attempt.
+    /// The cookie does not identify the reply: gosrt answers with cookie 0.
     #[test]
     fn caller_refuses_a_conclusion_response_with_another_isn() {
-        for (response_isn, connects) in [(17, true), (18, false), (0, false)] {
+        for (response_isn, cookie, connects) in [
+            (17, None, true),
+            (17, Some(0), true),
+            (18, None, false),
+            (0, None, false),
+        ] {
             let (mut caller, mut listener) = isn_pair(17);
             caller.connect(Timestamp::default()).unwrap();
             listener
@@ -7119,6 +7127,9 @@ mod tests {
                 .unwrap();
             let (mut response, timestamp) = decode_handshake(&next_wire(&mut listener));
             response.initial_packet_seq = response_isn;
+            if let Some(cookie) = cookie {
+                response.syn_cookie = cookie;
+            }
             let result =
                 caller.handle_handshake_caller(response, timestamp, Timestamp::from_micros(4));
             assert_eq!(
@@ -7170,7 +7181,7 @@ mod tests {
         // the listener socket ID that sent INDUCTION.
         response.socket_id = 3;
         let mut stale = response.clone();
-        stale.syn_cookie += 1;
+        stale.initial_packet_seq += 1;
         assert!(caller.handle_handshake_caller(stale, 0, now).is_err());
         assert_eq!(caller.peer_socket_id(), 2);
         caller.handle_handshake_caller(response, 0, now).unwrap();
