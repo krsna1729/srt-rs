@@ -126,8 +126,9 @@ Implemented and verified against the installed libsrt 1.5.3 package:
 4. Binary discovery stays `command_available` on PATH — no build-directory
    probing.
 5. `libsrt_bonded_multiport_listener.c` is the one-receiver/two-endpoint
-   control: a single libsrt process listening on two UDP ports, which is how
-   bonding spans network paths. Keep it: it stops a future change from equating
+   control: a single libsrt process listening on two UDP ports and accepting
+   them as one bond (`srt_accept_bond`), which is how bonding spans network
+   paths. Keep it: it stops a future change from equating
    "different endpoint" with "different receiver". `libsrt_bonded_caller.c`
    takes an optional second `host port` pair and exits 3 when libsrt rejects a
    leg with `SRT_REJ_GROUP`; `libsrt_bonded_listener.c` takes an optional
@@ -302,11 +303,15 @@ cargo test --locked -p srt-bench --test libsrt_interop -- --test-threads=1 \
   libsrt_group_to compio_owner_bond_to libsrt_bonded_caller_
 ```
 
-Haivision passed 10/10 and Robotweax passed 8/10. Both Robotweax failures are
-one receiver reached through two endpoints. The Robotweax caller rejects its
-second leg with `SRT_REJ_GROUP`, and the Robotweax multiport listener does
-not exit after the Owner bond. `origin/main` (`2c18619`) fails both cases the
-same way, so the fixes did not cause them. They remain open.
+Haivision and Robotweax both pass 10/10. The two cases with one receiver
+reached through two endpoints use the `libsrt_bonded_multiport_listener`
+fixture, which accepts with `srt_accept_bond` over both listening sockets.
+Robotweax scopes a mirror group to one listener unless `srt_accept_bond` puts
+the listeners in one domain. Each unbonded listener therefore acts as an
+independent receiver: the second leg is answered by another mirror, so the
+caller rejects it with `SRT_REJ_GROUP`. libsrt 1.5.7 joins the existing
+mirror from either listener, so the fixture's earlier per-socket
+`srt_accept` passed only against Haivision.
 
 ## Deterministic receiver differential
 

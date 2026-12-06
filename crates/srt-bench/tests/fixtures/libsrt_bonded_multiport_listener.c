@@ -1,7 +1,8 @@
 // libsrt listener for ONE receiving group reachable at TWO listening
-// endpoints (two UDP ports of one process). This is the topology libsrt
-// bonding actually supports across different network paths: both legs land
-// in the same mirror group because the same libsrt instance answers them.
+// endpoints (two UDP ports of one process). `srt_accept_bond` puts both
+// listeners in one accept domain, so both legs land in the same mirror group.
+// Robotweax keeps unbonded listeners isolated even within one process, as if
+// they were independent receivers; libsrt 1.5.7 accepts either way.
 // Contrast with two independent listener processes, which libsrt rejects.
 #define _DEFAULT_SOURCE
 
@@ -62,19 +63,11 @@ int main(int argc, char** argv) {
         return result;
     }
 
-    // The first leg can arrive on either endpoint, so accept from whichever
-    // becomes readable first. The second leg joins the same mirror group in
-    // the background.
-    int epoll = srt_epoll_create();
-    int events = SRT_EPOLL_IN;
-    srt_epoll_add_usock(epoll, a, &events);
-    srt_epoll_add_usock(epoll, b, &events);
-    SRTSOCKET group = SRT_INVALID_SOCK;
-    for (int attempt = 0; attempt < 1500 && group == SRT_INVALID_SOCK; ++attempt) {
-        SRT_EPOLL_EVENT ready[2];
-        int count = srt_epoll_uwait(epoll, ready, 2, 10);
-        if (count > 0) group = srt_accept(ready[0].fd, NULL, NULL);
-    }
+    // The first leg can arrive on either endpoint. Accepting from both
+    // listeners as one bond lets the second leg join the same mirror group
+    // in the background.
+    SRTSOCKET listeners[2] = {a, b};
+    SRTSOCKET group = srt_accept_bond(listeners, 2, 15000);
     if (group == SRT_INVALID_SOCK || (group & SRTGROUP_MASK) == 0) {
         fprintf(stderr, "no bonded group was accepted\n");
         srt_cleanup();
