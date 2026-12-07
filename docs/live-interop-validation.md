@@ -132,7 +132,13 @@ Implemented and verified against the installed libsrt 1.5.3 package:
    "different endpoint" with "different receiver". `libsrt_bonded_caller.c`
    takes an optional second `host port` pair and exits 3 when libsrt rejects a
    leg with `SRT_REJ_GROUP`; `libsrt_bonded_listener.c` takes an optional
-   expected-member count (1 = an independent single-leg receiver).
+   expected-member count (1 = an independent single-leg receiver). Both
+   listener fixtures bind the port(s) they are given, the harness passes 0,
+   and print `listening <port>...` once `srt_listen` succeeds; the harness
+   starts the peer only after reading that line. A released port-0 socket
+   plus a fixed startup sleep let a port-raced or slow listener miss the
+   libsrt caller's 3-second connect window, which turned the expected
+   `SRT_REJ_GROUP` (exit 3) into a plain connect failure (exit 1).
    `libsrt_bonded_caller.c` and `libsrt_bonded_listener.c` are intentionally
    small C fixtures over libsrt's public group API. `srt-live-transmit` exposes `groupconnect`, but its
    single-client listener closes its accept socket after the first connection,

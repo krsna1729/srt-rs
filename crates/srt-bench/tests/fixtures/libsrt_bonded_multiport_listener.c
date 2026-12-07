@@ -18,6 +18,15 @@ static int fail(const char* operation) {
     return 1;
 }
 
+// See libsrt_bonded_listener.c: the harness passes port 0 and reads the bound
+// ports back from the first stdout line.
+static unsigned bound_port(SRTSOCKET socket) {
+    struct sockaddr_in addr = {0};
+    int len = sizeof(addr);
+    if (srt_getsockname(socket, (struct sockaddr*)&addr, &len) == SRT_ERROR) return 0;
+    return ntohs(addr.sin_port);
+}
+
 static SRTSOCKET listen_on(unsigned short port) {
     SRTSOCKET listener = srt_create_socket();
     if (listener == SRT_INVALID_SOCK) return SRT_INVALID_SOCK;
@@ -62,6 +71,9 @@ int main(int argc, char** argv) {
         srt_cleanup();
         return result;
     }
+    // Readiness: the harness starts the caller only after this line.
+    printf("listening %u %u\n", bound_port(a), bound_port(b));
+    fflush(stdout);
 
     // The first leg can arrive on either endpoint. Accepting from both
     // listeners as one bond lets the second leg join the same mirror group

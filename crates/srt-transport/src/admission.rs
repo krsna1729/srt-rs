@@ -1786,46 +1786,61 @@ impl PeerTable {
             .and_then(|slot| self.physical_at_slot(slot))
     }
 
-    fn group_admission_allowed(
+    /// The libsrt rejection reason for a CONCLUSION's GROUP request, `None`
+    /// when it may join. Mirrors `CUDT::interpretGroup` (core.cpp:3310-3475)
+    /// in its order: groups not accepted or a type at or past
+    /// `SRT_GTYPE_E_END` is `SRT_REJ_GROUP`, then an ID without
+    /// `SRTGROUP_MASK` is `SRT_REJ_ROGUE`. Sync on message numbers is then
+    /// `SRT_REJ_GROUP`, as libsrt's `applyFlags` refuses it. The undefined
+    /// type is a local restriction (libsrt creates a type-0 group; this
+    /// stack cannot schedule one), refused with the same code.
+    fn group_admission_refusal(
         &self,
         identity: &srt_lifecycle::HandshakeIdentity,
         handshake: &srt_proto::handshake::HandshakePacket,
         options: &AdmissionOptions,
         physical: Option<PhysicalPeerKey>,
-    ) -> bool {
-        let Some(group) = identity.group.as_ref() else {
-            return true;
+    ) -> Option<i32> {
+        use srt_proto::handshake::{
+            GFLAG_SYNCONMSG, GroupType, SRT_REJ_GROUP, SRT_REJ_ROGUE, SRTGROUP_MASK,
         };
-        let Some(mode) = srt_proto::GroupMode::from_group_type(group.extension.group_type) else {
-            return false;
-        };
+        let group = identity.group.as_ref()?;
+        let extension = &group.extension;
         if options.bonded_inputs != BondedInputPolicy::Accept
-            || group.group_id & srt_proto::handshake::SRTGROUP_MASK == 0
+            || matches!(extension.group_type, GroupType::Unknown(_))
         {
-            return false;
+            return Some(SRT_REJ_GROUP);
         }
-        self.group_member_admission_allowed(
-            &group.logical_key(),
-            mode,
-            handshake.socket_id,
-            physical,
-        )
+        if group.group_id & SRTGROUP_MASK == 0 {
+            return Some(SRT_REJ_ROGUE);
+        }
+        let mode = srt_proto::GroupMode::from_group_type(extension.group_type)
+            .filter(|_| extension.flags & GFLAG_SYNCONMSG == 0);
+        let Some(mode) = mode else {
+            return Some(SRT_REJ_GROUP);
+        };
+        self.group_member_admission(&group.logical_key(), mode, handshake.socket_id, physical)
+            .err()
     }
 
     /// CONCLUSION processing and local adoption run under the same table
     /// borrow. Count established legs awaiting relocation as occupied too:
     /// failed socket promotion must still be able to adopt them locally.
-    fn group_member_admission_allowed(
+    /// Refuses a member whose mode or socket ID conflicts with the group
+    /// (`SRT_REJ_GROUP`) or that would exceed the member limit
+    /// (`SRT_REJ_RESOURCE`).
+    fn group_member_admission(
         &self,
         key: &srt_lifecycle::LogicalGroupKey,
         mode: srt_proto::GroupMode,
         member_id: u32,
         physical: Option<PhysicalPeerKey>,
-    ) -> bool {
+    ) -> Result<(), i32> {
+        use srt_proto::handshake::{SRT_REJ_GROUP, SRT_REJ_RESOURCE};
         let mut occupied = 0;
         if let Some(existing) = self.groups.get(key) {
             if existing.group.mode() != mode || existing.group.member(member_id).is_some() {
-                return false;
+                return Err(SRT_REJ_GROUP);
             }
             // Broken members still own their slots and receive reservations.
             occupied = existing.group.members().len();
@@ -1848,11 +1863,13 @@ impl PeerTable {
             if srt_proto::GroupMode::from_group_type(extension.group_type) != Some(mode)
                 || entry.conn.peer_socket_id() == member_id
             {
-                return false;
+                return Err(SRT_REJ_GROUP);
             }
             occupied += 1;
         }
-        occupied < srt_proto::MAX_GROUP_MEMBERS
+        (occupied < srt_proto::MAX_GROUP_MEMBERS)
+            .then_some(())
+            .ok_or(SRT_REJ_RESOURCE)
     }
 
     fn apply_policy_hook<F>(
@@ -1972,8 +1989,7 @@ impl PeerTable {
             options,
             telemetry,
         } = context;
-        let group_admission_allowed =
-            self.group_admission_allowed(identity, packet, options, Some(physical));
+        let group_refusal = self.group_admission_refusal(identity, packet, options, Some(physical));
         let window_room = self
             .config
             .max_window_memory_bytes
@@ -1999,12 +2015,8 @@ impl PeerTable {
                     .and_then(srt_proto::stream_id::AccessControl::parse),
             };
             telemetry.record_policy_request();
-            if !group_admission_allowed {
-                if entry
-                    .conn
-                    .reject(RejectionReason::BAD_MODE.get(), now)
-                    .is_err()
-                {
+            if let Some(reason) = group_refusal {
+                if entry.conn.reject(reason, now).is_err() {
                     telemetry.record_invalid_datagram();
                     return Some(Admit::Dropped(AdmissionDropReason::InvalidPacket));
                 }
@@ -2424,13 +2436,15 @@ impl PeerTable {
     pub(crate) fn adopt(&mut self, leg: Box<RelocatedLeg>) -> Result<(), Box<RelocatedLeg>> {
         let window_bytes = leg.entry.conn.window_memory_bound_bytes();
         if let Some(affinity) = group_affinity_of(&leg.entry.conn)
-            && !self.group_member_admission_allowed(
-                &affinity.logical_key(),
-                srt_proto::GroupMode::from_group_type(affinity.extension.group_type)
-                    .expect("group affinity has a supported mode"),
-                leg.entry.conn.peer_socket_id(),
-                None,
-            )
+            && self
+                .group_member_admission(
+                    &affinity.logical_key(),
+                    srt_proto::GroupMode::from_group_type(affinity.extension.group_type)
+                        .expect("group affinity has a supported mode"),
+                    leg.entry.conn.peer_socket_id(),
+                    None,
+                )
+                .is_err()
         {
             // Preserve ownership for the caller's ordinary failed-relocation
             // path; never detach a successful session and silently lose it.

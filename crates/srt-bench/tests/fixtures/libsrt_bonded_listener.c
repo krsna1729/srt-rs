@@ -16,6 +16,16 @@ static int fail(const char* operation) {
     return 1;
 }
 
+// The port this listener actually bound. The harness passes port 0 and reads
+// it back from the first stdout line, so no other socket can take the port
+// between the harness choosing it and this process binding it.
+static unsigned bound_port(SRTSOCKET socket) {
+    struct sockaddr_in addr = {0};
+    int len = sizeof(addr);
+    if (srt_getsockname(socket, (struct sockaddr*)&addr, &len) == SRT_ERROR) return 0;
+    return ntohs(addr.sin_port);
+}
+
 static void report_members(SRTSOCKET group) {
     SRT_SOCKGROUPDATA members[2];
     size_t count = 2;
@@ -134,6 +144,9 @@ int main(int argc, char** argv) {
         srt_cleanup();
         return result;
     }
+    // Readiness: the harness starts the peer only after this line.
+    printf("listening %u\n", bound_port(listener));
+    fflush(stdout);
 
     SRTSOCKET group = srt_accept(listener, NULL, NULL);
     if (group == SRT_INVALID_SOCK) {

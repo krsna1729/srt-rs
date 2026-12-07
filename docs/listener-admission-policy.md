@@ -230,11 +230,19 @@ resolver with `ListenerPeerPolicy { group: Set(Some(GroupConfig::new(id, mode)))
 - The receiving group id is independent of delivery mode; Broadcast and Backup
   behave alike.
 
+A bonded CONCLUSION the listener cannot join is refused with libsrt's reason
+(`CUDT::interpretGroup`): `SRT_REJ_GROUP` (wire 1015) when bonded inputs are
+not accepted, the group type is one this stack cannot run, sync on message
+numbers (`GFLAG_SYNCONMSG`) is requested, or the leg conflicts with the
+group's mode or an existing member; `SRT_REJ_ROGUE` (1004) when the group ID
+lacks `SRTGROUP_MASK`.
+
 Inbound groups have the same `srt_proto::MAX_GROUP_MEMBERS` (64) member limit
-as outbound groups. A valid-cookie CONCLUSION that would exceed it receives
-`BAD_MODE` (1405) before establishment, rather than succeeding and failing
-during adoption. Concurrent half-open handshakes do not reserve slots: their
-CONCLUSIONs are serialized against the current membership. Established legs
+as outbound groups (libsrt has none). A valid-cookie CONCLUSION that would
+exceed it receives `SRT_REJ_RESOURCE` (1003) before establishment, rather than
+succeeding and failing during adoption. Concurrent half-open handshakes do not
+reserve slots: their CONCLUSIONs are serialized against the current membership.
+Established legs
 awaiting relocation do reserve their fallback capacity; relocation adoption
 rechecks the destination before taking ownership. Broken members retain their
 slots and receive-reservation ownership until group retirement, so replacement
