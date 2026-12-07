@@ -1788,9 +1788,11 @@ impl PeerTable {
 
     /// The libsrt rejection reason for a CONCLUSION's GROUP request, `None`
     /// when it may join. Mirrors `CUDT::interpretGroup` (core.cpp:3310-3475)
-    /// and `makeMePeerOf`: groups not accepted, a type this stack cannot run,
-    /// or sync on message numbers (`applyFlags`) is `SRT_REJ_GROUP`; an ID
-    /// without `SRTGROUP_MASK` is `SRT_REJ_ROGUE`.
+    /// in its order: groups not accepted or a type at or past
+    /// `SRT_GTYPE_E_END` is `SRT_REJ_GROUP`, then an ID without
+    /// `SRTGROUP_MASK` is `SRT_REJ_ROGUE`; `makeMePeerOf` then refuses a type
+    /// this stack cannot run (undefined) or sync on message numbers
+    /// (`applyFlags`) with `SRT_REJ_GROUP`.
     fn group_admission_refusal(
         &self,
         identity: &srt_lifecycle::HandshakeIdentity,
@@ -1798,19 +1800,24 @@ impl PeerTable {
         options: &AdmissionOptions,
         physical: Option<PhysicalPeerKey>,
     ) -> Option<i32> {
-        use srt_proto::handshake::{GFLAG_SYNCONMSG, SRT_REJ_GROUP, SRT_REJ_ROGUE, SRTGROUP_MASK};
-        let group = identity.group.as_ref()?;
-        let mode = srt_proto::GroupMode::from_group_type(group.extension.group_type)
-            .filter(|_| options.bonded_inputs == BondedInputPolicy::Accept);
-        let Some(mode) = mode else {
-            return Some(SRT_REJ_GROUP);
+        use srt_proto::handshake::{
+            GFLAG_SYNCONMSG, GroupType, SRT_REJ_GROUP, SRT_REJ_ROGUE, SRTGROUP_MASK,
         };
+        let group = identity.group.as_ref()?;
+        let extension = &group.extension;
+        if options.bonded_inputs != BondedInputPolicy::Accept
+            || matches!(extension.group_type, GroupType::Unknown(_))
+        {
+            return Some(SRT_REJ_GROUP);
+        }
         if group.group_id & SRTGROUP_MASK == 0 {
             return Some(SRT_REJ_ROGUE);
         }
-        if group.extension.flags & GFLAG_SYNCONMSG != 0 {
+        let mode = srt_proto::GroupMode::from_group_type(extension.group_type)
+            .filter(|_| extension.flags & GFLAG_SYNCONMSG == 0);
+        let Some(mode) = mode else {
             return Some(SRT_REJ_GROUP);
-        }
+        };
         self.group_member_admission(&group.logical_key(), mode, handshake.socket_id, physical)
             .err()
     }

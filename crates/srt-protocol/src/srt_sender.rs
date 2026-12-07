@@ -1302,7 +1302,9 @@ impl SenderBuffer {
     }
 
     /// Record an RTO expiry, returning the backed-off timeout to program.
+    /// This is also LiveCC's RTO event: the pacing period is recomputed.
     pub fn rto_expire(&mut self) -> u64 {
+        self.update_pacing_period();
         self.rto.expire(self.rto_base_timeout_micros())
     }
 
@@ -1389,7 +1391,10 @@ impl SenderBuffer {
     /// LiveCC's ACK and RTO events (draft-sharabayko-srt-01 §5.1.2 steps 2
     /// and 3; libsrt `LiveCC::onAck`/`onRTO`): recompute the pacing period
     /// from the current payload average, unless an explicit period is set.
-    pub(crate) fn update_pacing_period(&mut self) {
+    /// Runs on every ACK, as the draft words it ("on an acknowledgement
+    /// packet reception"); libsrt skips Light and repeated Full ACKs, which
+    /// changes nothing because the recompute is idempotent.
+    fn update_pacing_period(&mut self) {
         if !self.packet_send_period_overridden {
             self.recompute_packet_send_period();
         }
@@ -1742,7 +1747,8 @@ impl SenderBuffer {
         u64::from(self.sender_rtt_micros).max(MIN_RETRANSMIT_SUPPRESSION_MICROS)
     }
 
-    /// Process an ACK and release the buffer.
+    /// Process an ACK and release the buffer. This is also LiveCC's ACK
+    /// event: the pacing period is recomputed.
     ///
     /// `ack_seq` is the next expected sequence number (everything below it is ACKed).
     pub fn handle_ack(&mut self, ack_seq: u32) {
@@ -1757,6 +1763,7 @@ impl SenderBuffer {
         {
             self.peer_ack = ack_seq;
         }
+        self.update_pacing_period();
     }
 
     /// Discard as `discard_acked(seq)` would for every `seq` of
@@ -3950,11 +3957,18 @@ mod tests {
             "the retransmission is averaged too"
         );
 
-        buf.update_pacing_period();
+        // An ACK that acknowledges nothing is still LiveCC's ACK event.
+        buf.handle_ack(1000);
         // 1 MB/s: one microsecond per wire byte.
         let expected = buf.avg_payload_size + f64::from(buf.data_overhead);
         assert!(buf.packet_send_period < initial.0);
         assert!((buf.packet_send_period as f64 - expected).abs() < 1.0);
+
+        let after_ack = buf.packet_send_period;
+        buf.push_submitted(vec![0; 100], 100, 1, now);
+        assert_eq!(buf.packet_send_period, after_ack, "a send alone");
+        let _ = buf.rto_expire();
+        assert!(buf.packet_send_period < after_ack, "an RTO recomputes");
     }
 
     /// Spec §5.1.2: PKT_SND_PERIOD is the minimum inter-packet interval,

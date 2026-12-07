@@ -4180,10 +4180,12 @@ mod tests {
     }
 
     /// A listener refuses a bonded CONCLUSION it cannot join with the reason
-    /// libsrt's `CUDT::interpretGroup` gives (core.cpp:3310-3475): groups not
-    /// accepted, an undefined type, or sync on message numbers (`applyFlags`,
-    /// group.cpp:642) is `SRT_REJ_GROUP`; a group ID without `SRTGROUP_MASK`
-    /// is `SRT_REJ_ROGUE`.
+    /// libsrt gives, checked in its order (`CUDT::interpretGroup`,
+    /// core.cpp:3310-3475, then `makeMePeerOf`): groups not accepted or a
+    /// type at or past `SRT_GTYPE_E_END` is `SRT_REJ_GROUP`; then a group ID
+    /// without `SRTGROUP_MASK` is `SRT_REJ_ROGUE`; then the undefined type or
+    /// sync on message numbers (`applyFlags`, group.cpp:642) is
+    /// `SRT_REJ_GROUP`.
     #[test]
     fn bonded_conclusions_libsrt_refuses_carry_its_rejection_reasons() {
         use srt_proto::handshake::{
@@ -4191,7 +4193,7 @@ mod tests {
             SRTGROUP_MASK,
         };
         type Rewrite = fn(GroupExtensionData) -> GroupExtensionData;
-        let cases: [(&str, AdmissionOptions, Rewrite, i32); 4] = [
+        let cases: [(&str, AdmissionOptions, Rewrite, i32); 7] = [
             (
                 "groups not accepted",
                 AdmissionOptions::basic(0x2222, 0, true),
@@ -4224,6 +4226,35 @@ mod tests {
                     ..group
                 },
                 SRT_REJ_ROGUE,
+            ),
+            (
+                "undefined type",
+                bonded_listener_options(0x2222),
+                |group| GroupExtensionData {
+                    group_type: GroupType::Undefined,
+                    ..group
+                },
+                SRT_REJ_GROUP,
+            ),
+            (
+                "undefined type without SRTGROUP_MASK",
+                bonded_listener_options(0x2222),
+                |group| GroupExtensionData {
+                    group_type: GroupType::Undefined,
+                    group_id: group.group_id & !SRTGROUP_MASK,
+                    ..group
+                },
+                SRT_REJ_ROGUE,
+            ),
+            (
+                "type libsrt does not define, without SRTGROUP_MASK",
+                bonded_listener_options(0x2222),
+                |group| GroupExtensionData {
+                    group_type: GroupType::Unknown(3),
+                    group_id: group.group_id & !SRTGROUP_MASK,
+                    ..group
+                },
+                SRT_REJ_GROUP,
             ),
         ];
         for (case, options, rewrite, reason) in cases {
