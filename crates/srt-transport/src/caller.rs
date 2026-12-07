@@ -4181,11 +4181,12 @@ mod tests {
 
     /// A listener refuses a bonded CONCLUSION it cannot join with the reason
     /// libsrt gives, checked in its order (`CUDT::interpretGroup`,
-    /// core.cpp:3310-3475, then `makeMePeerOf`): groups not accepted or a
-    /// type at or past `SRT_GTYPE_E_END` is `SRT_REJ_GROUP`; then a group ID
-    /// without `SRTGROUP_MASK` is `SRT_REJ_ROGUE`; then the undefined type or
-    /// sync on message numbers (`applyFlags`, group.cpp:642) is
-    /// `SRT_REJ_GROUP`.
+    /// core.cpp:3310-3475): groups not accepted or a type at or past
+    /// `SRT_GTYPE_E_END` is `SRT_REJ_GROUP`; then a group ID without
+    /// `SRTGROUP_MASK` is `SRT_REJ_ROGUE`; then sync on message numbers
+    /// (`applyFlags`, group.cpp:642) is `SRT_REJ_GROUP`. The undefined type,
+    /// a local restriction libsrt does not share, is refused with
+    /// `SRT_REJ_GROUP` after the mask check.
     #[test]
     fn bonded_conclusions_libsrt_refuses_carry_its_rejection_reasons() {
         use srt_proto::handshake::{

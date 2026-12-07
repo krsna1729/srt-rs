@@ -1790,9 +1790,10 @@ impl PeerTable {
     /// when it may join. Mirrors `CUDT::interpretGroup` (core.cpp:3310-3475)
     /// in its order: groups not accepted or a type at or past
     /// `SRT_GTYPE_E_END` is `SRT_REJ_GROUP`, then an ID without
-    /// `SRTGROUP_MASK` is `SRT_REJ_ROGUE`; `makeMePeerOf` then refuses a type
-    /// this stack cannot run (undefined) or sync on message numbers
-    /// (`applyFlags`) with `SRT_REJ_GROUP`.
+    /// `SRTGROUP_MASK` is `SRT_REJ_ROGUE`. Sync on message numbers is then
+    /// `SRT_REJ_GROUP`, as libsrt's `applyFlags` refuses it. The undefined
+    /// type is a local restriction (libsrt creates a type-0 group; this
+    /// stack cannot schedule one), refused with the same code.
     fn group_admission_refusal(
         &self,
         identity: &srt_lifecycle::HandshakeIdentity,

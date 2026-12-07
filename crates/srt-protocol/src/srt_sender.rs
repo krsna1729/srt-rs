@@ -1392,8 +1392,9 @@ impl SenderBuffer {
     /// and 3; libsrt `LiveCC::onAck`/`onRTO`): recompute the pacing period
     /// from the current payload average, unless an explicit period is set.
     /// Runs on every ACK, as the draft words it ("on an acknowledgement
-    /// packet reception"); libsrt skips Light and repeated Full ACKs, which
-    /// changes nothing because the recompute is idempotent.
+    /// packet reception"). libsrt skips Light and repeated Full ACKs, so
+    /// this is an intentional difference: when sends change the payload
+    /// average between ACKs, the period can follow it one ACK earlier.
     fn update_pacing_period(&mut self) {
         if !self.packet_send_period_overridden {
             self.recompute_packet_send_period();
