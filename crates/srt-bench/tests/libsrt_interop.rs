@@ -1738,11 +1738,16 @@ fn compile_libsrt_bonded_listener() -> Option<std::path::PathBuf> {
 /// listener can answer. (A fixed startup sleep plus a released port-0 socket
 /// let a slow or port-raced listener miss the libsrt caller's 3 s connect
 /// window, turning an expected `SRT_REJ_GROUP` into a plain connect failure.)
+///
+/// Both output pipes are drained by their own threads from spawn, so a
+/// chatty fixture can never block on a full pipe, and dropping the value
+/// (including during a test panic) kills and reaps the process.
 struct ReadyListener {
     child: Child,
     ports: Vec<u16>,
     /// Everything the fixture writes to stdout after its readiness line.
-    stdout: std::thread::JoinHandle<Vec<u8>>,
+    stdout: Option<std::thread::JoinHandle<Vec<u8>>>,
+    stderr: Option<std::thread::JoinHandle<Vec<u8>>>,
 }
 
 impl ReadyListener {
@@ -1756,6 +1761,12 @@ impl ReadyListener {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap_or_else(|error| panic!("spawn {}: {error}", binary.display()));
+        let mut stderr = child.stderr.take().expect("piped fixture stderr");
+        let stderr = std::thread::spawn(move || {
+            let mut all = Vec::new();
+            let _ = stderr.read_to_end(&mut all);
+            all
+        });
         let stdout = child.stdout.take().expect("piped fixture stdout");
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let stdout = std::thread::spawn(move || {
@@ -1767,10 +1778,16 @@ impl ReadyListener {
             let _ = reader.read_to_end(&mut rest);
             rest
         });
+        let mut listener = Self {
+            child,
+            ports: Vec::new(),
+            stdout: Some(stdout),
+            stderr: Some(stderr),
+        };
         let line = ready_rx
             .recv_timeout(Duration::from_secs(10))
             .unwrap_or_default();
-        let ports: Vec<u16> = line
+        listener.ports = line
             .strip_prefix("listening ")
             .map(|ports| {
                 ports
@@ -1780,16 +1797,10 @@ impl ReadyListener {
                     .collect()
             })
             .unwrap_or_default();
-        if ports.len() == args.iter().filter(|&&arg| arg == "0").count() {
-            return Some(Self {
-                child,
-                ports,
-                stdout,
-            });
+        if listener.ports.len() == args.iter().filter(|&&arg| arg == "0").count() {
+            return Some(listener);
         }
-        let _ = child.kill();
-        let output = child.wait_with_output().expect("collect fixture output");
-        let _ = stdout.join();
+        let output = listener.reap();
         if bonding_unavailable(output.status.code()) {
             return None;
         }
@@ -1801,16 +1812,60 @@ impl ReadyListener {
         );
     }
 
-    fn wait(self, label: &str, timeout: Duration) -> Output {
-        let mut output = wait_for_child_with_timeout(self.child, label, timeout);
-        output.stdout = self.stdout.join().expect("fixture stdout reader");
-        output
+    /// Wait up to `timeout` for the fixture to exit on its own; past it, kill
+    /// it and fail the test.
+    fn wait(mut self, label: &str, timeout: Duration) -> Output {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(status) = self.child.try_wait().expect("poll libsrt fixture") {
+                return self.collect(status);
+            }
+            if Instant::now() >= deadline {
+                let output = self.reap();
+                panic!(
+                    "{label} did not exit within {} seconds; stderr: {}",
+                    timeout.as_secs(),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
-    fn kill(mut self) {
+    /// Kill the fixture (a no-op once it has exited), reap it, and collect
+    /// both streams.
+    fn reap(&mut self) -> Output {
+        let _ = self.child.kill();
+        let status = self.child.wait().expect("reap libsrt fixture");
+        self.collect(status)
+    }
+
+    /// The exited fixture's output; its pipes are closed, so the readers end.
+    fn collect(&mut self, status: ExitStatus) -> Output {
+        let join = |reader: Option<std::thread::JoinHandle<Vec<u8>>>| {
+            reader
+                .map(|reader| reader.join().expect("fixture output reader"))
+                .unwrap_or_default()
+        };
+        Output {
+            status,
+            stdout: join(self.stdout.take()),
+            stderr: join(self.stderr.take()),
+        }
+    }
+}
+
+impl Drop for ReadyListener {
+    fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = self.stdout.join();
+        // Never panic here: a test may already be unwinding.
+        for reader in [self.stdout.take(), self.stderr.take()]
+            .into_iter()
+            .flatten()
+        {
+            let _ = reader.join();
+        }
     }
 }
 
@@ -2537,12 +2592,10 @@ fn libsrt_group_to_independent_receivers_is_rejected_with_a_group_collision() {
         return;
     };
     let Some(second) = spawn_group_leg_listener(&listener) else {
-        first.kill();
         return;
     };
     let (code, stderr) = run_libsrt_two_endpoint_caller(&caller, first.ports[0], second.ports[0]);
-    first.kill();
-    second.kill();
+    drop((first, second));
     if bonding_unavailable(code) {
         return;
     }
@@ -2697,14 +2750,12 @@ fn compio_owner_bond_to_independent_libsrt_receivers_reports_a_peer_group_collis
         return;
     };
     let Some(second) = spawn_group_leg_listener(&listener) else {
-        first.kill();
         return;
     };
     let remote_a = SocketAddr::from(([127, 0, 0, 1], first.ports[0]));
     let remote_b = SocketAddr::from(([127, 0, 0, 1], second.ports[0]));
     let run = run_compio_bond(remote_a, remote_b);
-    first.kill();
-    second.kill();
+    drop((first, second));
 
     assert!(run.io_uring, "the production runtime is io_uring: {run:?}");
     assert_eq!(
