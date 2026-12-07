@@ -507,9 +507,14 @@ pub struct ConnectionOptions {
     pub crypto_salt: Option<[u8; 16]>,
     /// SEK for encryption.
     pub crypto_sek: Option<Vec<u8>>,
-    /// Key length.
+    /// Key length. Default AES-256. A listener uses the length in the
+    /// caller's KMREQ; a caller uses the listener's advertised length, if
+    /// any. An explicit `crypto_sek` must match the resulting length.
     pub key_length: KeyLength,
-    /// Cipher mode (CTR or GCM).
+    /// Cipher mode (CTR or GCM). Default GCM, which needs AES-128 or AES-256
+    /// and an `srt_version` of 1.5.4 or newer on both peers; set CTR for a
+    /// peer without compatible GCM support. A listener uses the cipher a
+    /// caller's KMREQ names.
     pub cipher_mode: CipherMode,
     /// Whether a listener advertises `key_length` as a preference in INDUCTION.
     /// When false, the caller chooses both cipher and key length in its KMREQ.
@@ -647,8 +652,10 @@ impl Default for ConnectionOptions {
             passphrase: None,
             crypto_salt: None,
             crypto_sek: None,
-            key_length: KeyLength::Aes128,
-            cipher_mode: CipherMode::Ctr,
+            // Match the typed `EncryptionConfig`. Listeners still accept a
+            // caller's explicit CTR offer for legacy compatibility.
+            key_length: KeyLength::Aes256,
+            cipher_mode: CipherMode::Gcm,
             advertise_listener_key_length: true,
             tsbpd_delay: 120,
             // Advertise the first version whose AES-GCM nonce and AAD match
@@ -6461,7 +6468,80 @@ mod tests {
         assert!(opts.passphrase.is_none());
         assert!(opts.crypto_salt.is_none());
         assert!(opts.crypto_sek.is_none());
-        assert_eq!(opts.key_length, KeyLength::Aes128);
+        assert_eq!(opts.key_length, KeyLength::Aes256);
+        assert_eq!(opts.cipher_mode, CipherMode::Gcm);
+    }
+
+    /// Raw options default to AES-256-GCM. A default listener accepts a
+    /// legacy caller's CTR offer, with or without a key-length preference.
+    /// A caller can also explicitly offer AES-128-CTR to a legacy listener.
+    /// Verify negotiated crypto and DATA in both directions.
+    #[test]
+    #[cfg_attr(
+        all(miri, not(feature = "miri-extended")),
+        ignore = "real KM handshakes derive a KEK via 2048 PBKDF2-HMAC-SHA1 iterations   \
+                  per side under Miri. Run in the miri-extended scheduled job."
+    )]
+    fn default_aes256_gcm_and_explicit_legacy_ctr_exchange_data() {
+        fn assert_delivers(from: &mut SrtConnection, to: &mut SrtConnection, now: Timestamp) {
+            const PAYLOAD: &[u8] = b"interoperable payload";
+            while to.poll_event().is_some() {}
+            from.send(PAYLOAD, now).expect("send");
+            forward_handshake_round(from, to, now);
+            // Handshake rounds advanced the simulated receive clock; drive
+            // the playout timer after any resulting TSBPD offset.
+            to.handle_timer(TimerId::DeliveryContinue, now.add_micros(50_000))
+                .expect("playout timer");
+            assert!(
+                std::iter::from_fn(|| to.poll_event()).any(|event| matches!(
+                    event,
+                    ConnectionEvent::DataReceived { payload, .. } if payload.eq(PAYLOAD)
+                )),
+                "{:?} decrypts the payload",
+                to.role
+            );
+        }
+        let options = |socket_id| ConnectionOptions {
+            socket_id,
+            syn_cookie: Some(7),
+            passphrase: Some(KM_FIXTURE_PASSPHRASE.to_owned()),
+            tsbpd_delay: 0,
+            ..ConnectionOptions::default()
+        };
+        let ctr = |socket_id| ConnectionOptions {
+            key_length: KeyLength::Aes128,
+            cipher_mode: CipherMode::Ctr,
+            ..options(socket_id)
+        };
+        let legacy = |socket_id| ConnectionOptions {
+            srt_version: LEGACY_GCM_MAX_SRT_VERSION,
+            ..ctr(socket_id)
+        };
+        let caller_chooses_length = ConnectionOptions {
+            advertise_listener_key_length: false,
+            ..options(2)
+        };
+        for (caller_side, listener_side, negotiated) in [
+            (options(1), options(2), (KeyLength::Aes256, CipherMode::Gcm)),
+            (legacy(1), options(2), (KeyLength::Aes256, CipherMode::Ctr)),
+            (
+                legacy(1),
+                caller_chooses_length,
+                (KeyLength::Aes128, CipherMode::Ctr),
+            ),
+            (ctr(1), legacy(2), (KeyLength::Aes128, CipherMode::Ctr)),
+        ] {
+            let mut caller = SrtConnection::new_caller(caller_side);
+            let mut listener = SrtConnection::new_listener(listener_side);
+            drive_handshake_to_connected(&mut caller, &mut listener);
+            for side in [&caller, &listener] {
+                let crypto = side.crypto.as_deref().expect("encrypted session");
+                assert_eq!((crypto.key_length(), crypto.cipher_mode()), negotiated);
+            }
+            let now = Timestamp::from_micros(100_000);
+            assert_delivers(&mut caller, &mut listener, now);
+            assert_delivers(&mut listener, &mut caller, now.add_micros(100_000));
+        }
     }
 
     #[test]
@@ -9173,6 +9253,7 @@ mod tests {
             passphrase: Some("shared-secret".to_owned()),
             crypto_salt: Some(test_km_salt()),
             crypto_sek: Some(sek.clone()),
+            key_length: KeyLength::Aes128,
             ..ConnectionOptions::default()
         });
         let mut listener = SrtConnection::new_listener(ConnectionOptions {
@@ -9181,6 +9262,7 @@ mod tests {
             passphrase: Some("shared-secret".to_owned()),
             crypto_salt: Some(test_km_salt()),
             crypto_sek: Some(sek),
+            key_length: KeyLength::Aes128,
             ..ConnectionOptions::default()
         });
         drive_handshake_to_connected(&mut caller, &mut listener);
@@ -13168,6 +13250,7 @@ mod tests {
             passphrase: Some("shared-secret".to_owned()),
             crypto_salt: Some(test_km_salt()),
             crypto_sek: Some(vec![0x24u8; 16]),
+            key_length: KeyLength::Aes128,
             cipher_mode,
             ..ConnectionOptions::default()
         };
@@ -14982,6 +15065,7 @@ mod tests {
                 passphrase: Some(KM_FIXTURE_PASSPHRASE.to_owned()),
                 crypto_salt: Some(test_km_salt()),
                 crypto_sek: Some(fixture_key(0x5A).to_vec()),
+                key_length: KeyLength::Aes128,
                 cipher_mode: mode,
                 tsbpd_delay: 0,
                 ..ConnectionOptions::default()
@@ -15189,6 +15273,7 @@ mod tests {
             passphrase: Some(KM_FIXTURE_PASSPHRASE.to_owned()),
             crypto_salt: Some(test_km_salt()),
             crypto_sek: Some(fixture_key(0x5A).to_vec()),
+            key_length: KeyLength::Aes128,
             cipher_mode: mode,
             ..ConnectionOptions::default()
         };
@@ -16307,6 +16392,7 @@ mod tests {
             passphrase: Some("old-secret-123".to_owned()),
             crypto_salt: Some([7; 16]),
             crypto_sek: Some(vec![9; 16]),
+            key_length: KeyLength::Aes128,
             ..ConnectionOptions::default()
         });
         listener
@@ -16461,6 +16547,8 @@ mod tests {
             passphrase: Some("test_passphrase".into()),
             crypto_salt: Some(test_km_salt()),
             crypto_sek: Some(sek.clone()),
+            key_length: KeyLength::Aes128,
+            cipher_mode: CipherMode::Ctr,
             ..Default::default()
         });
         conn.connect(Timestamp::from_micros(0)).unwrap();

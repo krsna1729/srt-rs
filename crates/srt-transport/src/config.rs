@@ -2747,8 +2747,6 @@ mod tests {
     fn typed_encryption_defaults_to_aes256_gcm_without_changing_plaintext() {
         let mut session = SessionConfig::default();
         assert_eq!(session.resolved_cipher_mode(), None);
-        assert_eq!(session.connection_options().cipher_mode, CipherMode::Ctr);
-        assert_eq!(session.connection_options().key_length, KeyLength::Aes128);
 
         session.set_encryption(Some(EncryptionConfig::new("test-passphrase")));
         assert_eq!(session.resolved_cipher_mode(), Some(CipherMode::Gcm));

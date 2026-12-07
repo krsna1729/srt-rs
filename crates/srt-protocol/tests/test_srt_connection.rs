@@ -372,6 +372,7 @@ fn test_handshake_with_encryption() {
         // no implicit zero default.
         crypto_salt: Some([0x42; 16]),
         key_length: KeyLength::Aes128,
+        cipher_mode: CipherMode::Ctr,
         tsbpd_delay: 0,
         ..Default::default()
     };
@@ -426,6 +427,7 @@ fn encrypted_connection_rejects_an_explicit_all_zero_sek() {
         passphrase: Some("zero-key-must-fail".to_string()),
         crypto_salt: Some([0x42; 16]),
         crypto_sek: Some(vec![0; 16]),
+        key_length: KeyLength::Aes128,
         ..Default::default()
     });
     let mut listener = SrtConnection::new_listener(ConnectionOptions {
@@ -559,6 +561,7 @@ fn test_handshake_with_aes256() {
         // no implicit zero default.
         crypto_salt: Some([0x42; 16]),
         key_length: KeyLength::Aes256,
+        cipher_mode: CipherMode::Ctr,
         tsbpd_delay: 0,
         ..Default::default()
     };
@@ -678,6 +681,7 @@ fn test_data_transfer_with_encryption() {
         // no implicit zero default.
         crypto_salt: Some([0x42; 16]),
         key_length: KeyLength::Aes128,
+        cipher_mode: CipherMode::Ctr,
         tsbpd_delay: 0,
         ..Default::default()
     };
@@ -1403,6 +1407,7 @@ fn test_receive_encrypted_data_with_aes256() {
         // no implicit zero default.
         crypto_salt: Some([0x42; 16]),
         key_length: KeyLength::Aes256,
+        cipher_mode: CipherMode::Ctr,
         tsbpd_delay: 0,
         ..Default::default()
     };

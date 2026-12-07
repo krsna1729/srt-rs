@@ -187,10 +187,9 @@ Reason severity is separate from the English explanation:
 | `runtime_capacity_unknown` | conditional | Host packet-processing capacity was not supplied. Same condition as `host_pps_capacity_unknown`; this is the D-class / `RUNTIME_CAPACITY_UNKNOWN` label until a fitted host μ exists. |
 
 Encryption key length and cipher mode are separate inputs. `--encryption`
-selects AES-128/192/256; it does not select GCM. `Encryption::apply_to` sets
-`key_length` and the passphrase only, and `ConnectionOptions` defaults to
-`CipherMode::Ctr`, which appends no authentication tag. Only `--cipher-mode
-gcm` adds `GCM_TAG_LEN` to the modelled DATA packet.
+selects AES-128/192/256; it does not select GCM. `Encryption::apply_to` pairs
+each key length with `CipherMode::Ctr`, which appends no authentication tag.
+Only `--cipher-mode gcm` adds `GCM_TAG_LEN` to the modelled DATA packet.
 
 `nic_wire_bps` is the AGGREGATE of forward DATA and reverse control at the
 link layer. Utilization is deliberately NOT derived from it: a conventional
