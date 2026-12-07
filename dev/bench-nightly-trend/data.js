@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796553913849,
+  "lastUpdate": 1796640382920,
   "repoUrl": "https://github.com/krsna1729/srt-rs",
   "entries": {
     "Benchmark": [
@@ -665,6 +665,43 @@ window.BENCHMARK_DATA = {
           {
             "name": "tokio",
             "value": 57862.1,
+            "unit": "pkt/s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Saikrishna Edupuganti",
+            "username": "krsna1729",
+            "email": "6157640+krsna1729@users.noreply.github.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "569288e89392c1d1551576bc8428ca0254098eeb",
+          "message": "Fix the bonding collision flake; align group admission and LiveCC with libsrt and the draft (#207)\n\n* Fix the bonding collision flake; align group admission and LiveCC with libsrt and the draft\n\nProblem: libsrt_group_to_independent_receivers_is_rejected_with_a_group_collision failed once against Haivision 1.5.7 (caller exit 1, not 3). The harness released a port-0 socket and handed the number to the C listener (TOCTOU; libsrt binds with SO_REUSEADDR), then slept a fixed 150 ms before starting the caller, whose libsrt connect window is 3 s. A listener that bound late or lost its port turned the expected SRT_REJ_GROUP into a plain connect failure. Manual runs with listener B delayed: 0-2.5 s exit 3, 3.5 s and 5 s exit 1. Each fixture compile also leaked a /tmp/srt-interop-libsrt-bonding-* directory (499 found).\nA compliance review against draft-sharabayko-srt-01 and libsrt 1.5.7 found: (1) a listener accepted an inbound GROUP with GFLAG_SYNCONMSG, which this stack does not implement and libsrt refuses (CUDTGroup::applyFlags); an outbound one passed is_valid_for_libsrt. (2) Every group refusal answered BAD_MODE (1405), an access-control code; libsrt interpretGroup answers SRT_REJ_GROUP, or SRT_REJ_ROGUE for an ID without SRTGROUP_MASK. (3) LiveCC averaged only first transmissions and recomputed the period on every send; the draft (5.1.2) and libsrt (TEV_SEND, onAck, onRTO) average every sent payload, retransmissions included, and recompute the period on ACK and RTO.\nChange: listener fixtures bind port 0 and print \"listening <port>...\" after srt_listen; ReadyListener spawns them, waits for that line and collects the remaining stdout, replacing free_port plus the sleeps in six tests. Fixtures compile once per process into CARGO_TARGET_TMPDIR (staged and renamed). is_valid_for_libsrt requires GFLAG_SYNCONMSG clear. PeerTable::group_admission_refusal returns libsrt reasons: SRT_REJ_GROUP for groups not accepted, an unrunnable type, sync on message numbers, or a mode or member conflict; SRT_REJ_ROGUE for a missing mask; the local 64-member limit answers the new SRT_REJ_RESOURCE (3). SenderBuffer feeds retransmitted payloads into the average, and SrtConnection recomputes the period on a non-Light ACK and on RTO. VENDOR.md records these behaviors, the zero-cookie CONCLUSION reply (draft 4.3.1.2: the listener answers \"without the cookie\"), the NAK withdrawal, and an intentional-differences entry for IIR 128 vs the draft 7/8 and the fractional period carry vs libsrt whole-microsecond truncation (which exceeds MAX_BW).\nEvidence: with a 4 s delay injected before srt_bind, the collision test fails on the origin/main harness (left Some(1), right Some(3), the original failure) and passes with ready listeners. New tests: bonded_conclusions_libsrt_refuses_carry_its_rejection_reasons (4 wire-crafted cases), member-limit reason in inbound_broadcast_member_capacity_rejects_racing_and_churn_joins, an M-flag case in group_cases, livecc_averages_every_send_and_recomputes_the_period_on_ack_or_rto, livecc_period_follows_small_payloads_after_an_ack_or_an_rto. Mutation checks, each failing its tests: outbound M-flag check, inbound M-flag check, ROGUE->GROUP, RESOURCE->GROUP, no retransmit averaging, per-send recompute, no ACK hook, no RTO hook.\ncargo xtask precommit passes; cargo test --locked: srt-proto --all-features 719 passed, pbt 201, srt-transport --all-features 591, 0 failed. Interop: direct 18/18 against Haivision 1.5.7 and Robotweax v0.3.7; bonding (SRT_REQUIRE_BONDING=1) 10/10 in each of 5 runs against both.\n\n* Add the connection-level LiveCC ACK/RTO test\n\nlivecc_period_follows_small_payloads_after_an_ack_or_an_rto: 256 sends of 100 bytes at 1 MB/s leave the period at 1472 us; a Small ACK or an RTO then drops it below half. Removing the ACK hook or the RTO hook in SrtConnection fails it (1472 -> 1472 us).\n\n* Recompute LiveCC pacing in the public sender events; match libsrt group-refusal order\n\nReview findings: (1) the recompute hook was crate-private, so a standalone public SenderBuffer never adapted its period; (2) it ran only for current non-Light ACKs, so a progressing Full ACK behind a Light ACK or a local drop skipped it (libsrt tracks m_iSndLastFullAck separately, core.cpp:8841-8856); (3) an Undefined-type GROUP without SRTGROUP_MASK answered SRT_REJ_GROUP where libsrt interpretGroup answers SRT_REJ_ROGUE (type check is only >= E_END, core.cpp:3317-3330); (4) VENDOR.md overstated the exact-rate claim.\nChange: SenderBuffer::handle_ack and rto_expire recompute the period themselves (every ACK, as the draft words it; recomputing is idempotent, so libsrt skipping Light and repeated Full ACKs makes no difference); the SrtConnection hooks are removed. group_admission_refusal checks in libsrt order: groups not accepted or type >= E_END (GROUP), missing mask (ROGUE), then undefined type or GFLAG_SYNCONMSG (GROUP). VENDOR.md limits the exact-average claim to steady new-data pacing at periods >= 1 us and names the exceptions.\nEvidence: livecc_averages_every_send_and_recomputes_the_period_on_ack_or_rto now drives handle_ack and rto_expire; bonded_conclusions_libsrt_refuses_carry_its_rejection_reasons gains undefined, undefined-without-mask (ROGUE) and unknown-without-mask (GROUP) cases. Mutations, each failing: no recompute in handle_ack, none in rto_expire, mask check moved after the mode check, unknown-type check moved after the mask. cargo xtask precommit passes; srt-proto --all-features 720 passed, srt-transport --all-features 591 passed, 0 failed.\n\n* Describe the ACK-recompute and undefined-type differences accurately\n\nRe-review: recomputing on Light and repeated Full ACKs is not a no-op when sends move the payload average between ACKs; it is an intentional draft-aligned difference (the period follows one ACK earlier). libsrt makeMePeerOf accepts type 0; refusing the undefined type is a local restriction. Doc comments and VENDOR.md now say so. No code change; cargo xtask precommit passes.",
+          "timestamp": "2026-12-07T07:01:17Z",
+          "url": "https://github.com/krsna1729/srt-rs/commit/569288e89392c1d1551576bc8428ca0254098eeb"
+        },
+        "date": 1796640382031,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "compio",
+            "value": 39397.6,
+            "unit": "pkt/s"
+          },
+          {
+            "name": "mio",
+            "value": 100488.4,
+            "unit": "pkt/s"
+          },
+          {
+            "name": "tokio",
+            "value": 60926.2,
             "unit": "pkt/s"
           }
         ]
