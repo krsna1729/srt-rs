@@ -758,6 +758,16 @@ impl SenderBuffer {
     pub fn note_dropreq_submitted(&mut self, first_seq: u32, last_seq: u32) {
         let mut sequence = first_seq & SEQUENCE_MASK;
         let last = last_seq & SEQUENCE_MASK;
+        // Only retained positions carry the flag. A range retired without a
+        // peer ACK, or skipped unsent by a group takeover, lies before
+        // `oldest_unacked`: step over it instead of walking it.
+        if sequence_less_than(sequence, self.oldest_unacked) {
+            if sequence_less_than(last, self.oldest_unacked) {
+                self.advance_justified_frontier();
+                return;
+            }
+            sequence = self.oldest_unacked;
+        }
         loop {
             if let Some(entry) = self.packets.get_mut(sequence) {
                 entry.drop_notified = true;
@@ -790,6 +800,26 @@ impl SenderBuffer {
         self.live_submitted_count = 0;
         self.justified_frontier = self.next_seq;
         self.pending_naks.clear();
+        true
+    }
+
+    /// [`Self::synchronize_next_sequence_number`] that gives up
+    /// `[skipped_from, sequence_number)` without sending it, as TLPKTDROP
+    /// gives up a too-late message: the positions count as dropped (this
+    /// sender never held their payloads, so no bytes) and become drops
+    /// retired without a peer ACK, so a NAK into them is answered with a
+    /// DROPREQ, as libsrt answers one below its fake ACK.
+    pub(crate) fn skip_to_sequence_number(
+        &mut self,
+        skipped_from: u32,
+        sequence_number: u32,
+    ) -> bool {
+        if !self.synchronize_next_sequence_number(sequence_number) {
+            return false;
+        }
+        self.peer_ack = skipped_from & SEQUENCE_MASK;
+        let skipped = self.next_seq.wrapping_sub(self.peer_ack) & SEQUENCE_MASK;
+        self.total_dropped = self.total_dropped.saturating_add(u64::from(skipped));
         true
     }
 

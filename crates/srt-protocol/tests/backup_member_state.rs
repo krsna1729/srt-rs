@@ -5,6 +5,7 @@
 //! standby and continues the group cursor on the promoted leg, and the stalled
 //! leg must drain its flight before it becomes eligible again.
 
+use srt_proto::group::MAX_BACKUP_HISTORY;
 use srt_proto::wire::SrtPacket;
 use srt_proto::{
     ConnectionOptions, ConnectionOutput, ConnectionState, GroupMemberState, GroupMode,
@@ -525,6 +526,41 @@ fn backup_idle_replay_observes_the_ack_before_the_due_turn() {
     group.service_backup_replay(due);
     assert_eq!(group.member(1).unwrap().state(), GroupMemberState::Active);
     assert!(data_sequences(group.member_mut(2).unwrap().connection_mut()).is_empty());
+}
+
+/// The idle replay also takes over a flight longer than the history bound:
+/// it replays the retained suffix and the standby gives up the evicted
+/// prefix as dropped, instead of offering no replay at all.
+#[test]
+fn backup_idle_replay_skips_what_the_history_bound_evicted() {
+    const EVICTED: u64 = 2;
+    let history = MAX_BACKUP_HISTORY as u64;
+    let (primary, _) = establish_pair(ConnectionOptions::default());
+    let (standby, _) = establish_pair(ConnectionOptions::default());
+    let mut group = SrtGroup::new(0x4000_0065, GroupMode::Backup).unwrap();
+    group.add_member(1, 2, primary).unwrap();
+    group.add_member(2, 1, standby).unwrap();
+    let _lost = submit_backup_flight(&mut group, history + EVICTED);
+    group.refresh_member_states();
+
+    let due = group
+        .next_backup_replay_deadline()
+        .expect("the evicted prefix no longer blocks the replay");
+    group.service_backup_replay(due);
+    assert_eq!(group.member(1).unwrap().state(), GroupMemberState::Unstable);
+    assert_eq!(group.member(2).unwrap().state(), GroupMemberState::Active);
+    let replay = data_sequences(group.member_mut(2).unwrap().connection_mut());
+    let expected: Vec<u32> = (EVICTED..history + EVICTED)
+        .map(|sequence| u32::try_from(sequence).unwrap())
+        .collect();
+    assert_eq!(replay, expected);
+    let stats = group
+        .member(2)
+        .unwrap()
+        .connection()
+        .sender_stats()
+        .unwrap();
+    assert_eq!(stats.total_dropped, EVICTED);
 }
 
 fn idle_backup_fixture(standby: bool) -> (SrtGroup, SrtConnection) {

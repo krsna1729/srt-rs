@@ -252,10 +252,10 @@ pub struct SrtGroup {
     /// A due, window-ready replay can still be refused by higher-level
     /// admission (e.g. a full output queue). Do not re-offer it on every wake.
     backup_replay_retry_at: Timestamp,
-    /// The carrier has unacknowledged packets older than the history holds
-    /// (the bound evicted them): a takeover would leave a hole, so it is
-    /// refused.
-    backup_history_gap: bool,
+    /// The carrier's oldest unacknowledged sequence while it is older than
+    /// the history holds (the bound evicted `[gap, front)`): a takeover
+    /// skips that range as dropped, which needs live packet drop.
+    backup_history_gap: Option<u32>,
     /// Packets the receive side skipped because no member delivered them
     /// before a later sequence was released.
     skipped_receive_packets: u64,
@@ -266,7 +266,8 @@ pub const BACKUP_MIN_STABILITY_TIMEOUT_MICROS: u64 = 60_000;
 
 /// Most unacknowledged Backup sends kept for a takeover replay: half the
 /// output queue, so a replay plus its live traffic never overflows the new
-/// leg's queue (an overflow disconnects it).
+/// leg's queue (an overflow disconnects it). A takeover skips older
+/// unacknowledged sends as dropped, as live TLPKTDROP would.
 pub const MAX_BACKUP_HISTORY: usize = crate::srt_connection::MAX_OUTPUT_QUEUE_ACTIONS / 2;
 
 impl std::fmt::Debug for SrtGroup {
@@ -307,7 +308,7 @@ impl SrtGroup {
             backup_carrier: None,
             backup_carrier_started_at: Timestamp::default(),
             backup_replay_retry_at: Timestamp::default(),
-            backup_history_gap: false,
+            backup_history_gap: None,
             skipped_receive_packets: 0,
         })
     }
@@ -524,6 +525,9 @@ impl SrtGroup {
             .iter()
             .position(|member| member.id == member_id)?;
         self.refresh_receive_epoch();
+        if self.backup_carrier == Some(member_id) {
+            self.trim_carrier_history();
+        }
         let mut member = self.members.remove(index);
         self.next_event_member = self
             .next_event_member

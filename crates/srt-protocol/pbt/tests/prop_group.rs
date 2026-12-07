@@ -365,6 +365,107 @@ proptest! {
     }
 }
 
+/// The DATA sequences and DROPREQ ranges `packets` carry, in order.
+fn data_and_dropreqs(packets: &[Vec<u8>]) -> (Vec<u32>, Vec<(u32, u32)>) {
+    use srt_proto::wire::{ControlType, SrtPacket};
+    let mut sequences = Vec::new();
+    let mut dropreqs = Vec::new();
+    for packet in packets {
+        match SrtPacket::decode(packet).expect("packet decodes") {
+            SrtPacket::Data(data) => sequences.push(data.sequence_number),
+            SrtPacket::Control(control) if control.control_type == ControlType::DropReq => {
+                let word = |at: usize| {
+                    u32::from_be_bytes(control.control_info[at..at + 4].try_into().expect("word"))
+                };
+                dropreqs.push((word(0), word(4)));
+            }
+            SrtPacket::Control(_) => {}
+        }
+    }
+    (sequences, dropreqs)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(16))]
+
+    /// Backup takeover across the replay history bound, against a bounded
+    /// group buffer model. The active sends `MAX_BACKUP_HISTORY + extra`
+    /// payloads, its peer acknowledges the first `acked`, then it is marked
+    /// broken or removed from the group.
+    /// Model: the group keeps the newest `MAX_BACKUP_HISTORY` sends, so the
+    /// takeover replays from `start = max(acked, extra)` through the new
+    /// payload, and `[acked, start)` is beyond replay. With live drop the
+    /// new carrier counts that range dropped and announces it with one
+    /// DROPREQ ahead of the replay; without it (the file API negotiates no
+    /// TLPKTDROP) a takeover that would skip is refused and emits no DATA.
+    #[test]
+    fn backup_takeover_across_the_history_bound_matches_a_bounded_buffer_model(
+        extra in 0u32..8,
+        acked in 0u32..16,
+        live in any::<bool>(),
+        remove in any::<bool>(),
+    ) {
+        let history = u32::try_from(srt_proto::group::MAX_BACKUP_HISTORY).expect("small bound");
+        let options = ConnectionOptions {
+            congestion_control: if live { "live" } else { "file" }.to_owned(),
+            ..Default::default()
+        };
+        let (caller_a, mut listener_a) = establish_pair(options.clone());
+        let (caller_b, _listener_b) = establish_pair(options);
+        let mut sender = SrtGroup::new(0x4000_0050, GroupMode::Backup).expect("sender group");
+        sender.add_member(1, 100, caller_a).expect("active");
+        sender.add_member(2, 1, caller_b).expect("standby");
+
+        let now = ts(100_000);
+        for index in 0..history + extra {
+            sender.send(b"flight", now).expect("the active sends");
+            let packets = drain(sender.member_mut(1).expect("active").connection_mut());
+            if index < acked {
+                for packet in packets {
+                    listener_a.feed_recv_buf(&packet, now).expect("delivered");
+                }
+            }
+        }
+        if acked > 0 {
+            listener_a.handle_timer(TimerId::Ack, ts(110_000)).expect("ack timer");
+            for packet in drain(&mut listener_a) {
+                sender
+                    .member_mut(1)
+                    .expect("active")
+                    .connection_mut()
+                    .feed_recv_buf(&packet, ts(110_000))
+                    .expect("ack");
+            }
+        }
+        if remove {
+            prop_assert!(sender.remove_member(1));
+        } else {
+            prop_assert!(sender.mark_member_broken(1));
+        }
+
+        let start = acked.max(extra);
+        let skipped = start - acked;
+        let ready = sender.can_send();
+        let sent = sender.send(b"after", ts(120_000));
+        let standby = sender.member_mut(2).expect("standby").connection_mut();
+        let (sequences, dropreqs) = data_and_dropreqs(&drain(standby));
+        if skipped > 0 && !live {
+            prop_assert!(!ready);
+            prop_assert!(sent.is_err());
+            prop_assert!(sequences.is_empty(), "a refused takeover emits no DATA");
+        } else {
+            prop_assert!(ready);
+            prop_assert!(sent.is_ok());
+            prop_assert_eq!(sequences, (start..=history + extra).collect::<Vec<_>>());
+            let expected: Vec<(u32, u32)> =
+                (skipped > 0).then(|| (acked, start - 1)).into_iter().collect();
+            prop_assert_eq!(dropreqs, expected);
+            let dropped = standby.sender_stats().expect("sender").total_dropped;
+            prop_assert_eq!(dropped, u64::from(skipped));
+        }
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(32))]
 

@@ -2988,12 +2988,14 @@ impl SrtConnection {
     }
 
     /// Check the whole Backup flight before changing the standby sequence
-    /// or admitting its first DATA packet.
+    /// or admitting its first DATA packet; `dropreq` reserves room for the
+    /// DROPREQ of a takeover that skips part of the flight.
     pub(crate) fn can_admit_group_replay(
         &self,
         first_sequence: u32,
         packets: usize,
         payload_bytes: usize,
+        dropreq: bool,
     ) -> bool {
         let Some(sender) = self.sender.as_ref() else {
             return false;
@@ -3018,18 +3020,19 @@ impl SrtConnection {
         {
             return false;
         }
-        self.replay_output_fits(packets, payload_bytes)
+        self.replay_output_fits(packets, payload_bytes, usize::from(dropreq))
     }
 
-    fn replay_output_fits(&self, packets: usize, payload_bytes: usize) -> bool {
+    fn replay_output_fits(&self, packets: usize, payload_bytes: usize, dropreqs: usize) -> bool {
         // A replay can cross one KM pre-announce threshold. Allow room
         // for its control datagram (Owners) or one event (raw drivers).
         let km_action = usize::from(self.crypto.is_some() && self.automatic_key_refresh);
         let wire_bytes = payload_bytes
             .saturating_add(packets.saturating_mul(SRT_HEADER_SIZE + self.data_tag_overhead()))
+            .saturating_add(dropreqs * (SRT_HEADER_SIZE + 8))
             .saturating_add(km_action * DEFAULT_MTU as usize);
         self.check_output_queue().is_ok()
-            && self.output_queue.len() + packets + km_action <= MAX_OUTPUT_QUEUE_ACTIONS
+            && self.output_queue.len() + packets + dropreqs + km_action <= MAX_OUTPUT_QUEUE_ACTIONS
             && self.output_queue_bytes.saturating_add(wire_bytes) <= MAX_OUTPUT_QUEUE_BYTES
             && (self.crypto.is_none()
                 || self.automatic_key_refresh
@@ -3105,26 +3108,55 @@ impl SrtConnection {
     /// Used to align a bonded group member's send sequence with the group's
     /// logical sequence; see [`crate::SrtGroup::add_member`].
     pub fn synchronize_send_sequence(&mut self, sequence_number: u32) -> Result<(), Error> {
+        self.move_send_sequence(None, sequence_number)
+    }
+
+    /// Start a Backup takeover at `sequence_number` past the part of the
+    /// flight the group can no longer replay, `[skipped_from,
+    /// sequence_number)`, as sender TLPKTDROP gives up a too-late message:
+    /// the range counts as dropped, a DROPREQ for it is queued ahead of the
+    /// replayed DATA, and a later NAK into it is answered with another.
+    /// Fails, changing nothing, if packets are in flight.
+    pub(crate) fn skip_send_sequence(
+        &mut self,
+        skipped_from: u32,
+        sequence_number: u32,
+        now: Timestamp,
+    ) -> Result<(), Error> {
+        self.move_send_sequence(Some(skipped_from), sequence_number)?;
+        let last = sequence_number.wrapping_sub(1) & 0x7FFF_FFFF;
+        self.send_drop_req(0, skipped_from & 0x7FFF_FFFF, last, now);
+        Ok(())
+    }
+
+    fn move_send_sequence(
+        &mut self,
+        skipped_from: Option<u32>,
+        sequence_number: u32,
+    ) -> Result<(), Error> {
         let Some(sender) = self.sender.as_mut() else {
             return Err(Error::invalid_state("sender buffer not initialized"));
         };
         let previous = sender.next_sequence_number();
-        if sender.synchronize_next_sequence_number(sequence_number) {
-            if self.automatic_key_refresh
-                && let Some(crypto) = self.crypto.as_deref_mut()
-            {
-                // Count a rewind as the long forward path around the sequence
-                // ring; a previously used position cannot be sent again.
-                crypto.skip_tx_sequences(sequence_number.wrapping_sub(previous) & 0x7FFF_FFFF);
-            }
-            #[cfg(any(test, feature = "test-support"))]
-            if let Some(checker) = self.wire_checker.as_deref_mut() {
-                checker.note_send_sequence_override(sequence_number);
-            }
-            Ok(())
-        } else {
-            Err(Error::invalid_state("sender buffer has in-flight packets"))
+        let moved = match skipped_from {
+            Some(skipped_from) => sender.skip_to_sequence_number(skipped_from, sequence_number),
+            None => sender.synchronize_next_sequence_number(sequence_number),
+        };
+        if !moved {
+            return Err(Error::invalid_state("sender buffer has in-flight packets"));
         }
+        if self.automatic_key_refresh
+            && let Some(crypto) = self.crypto.as_deref_mut()
+        {
+            // Count a rewind as the long forward path around the sequence
+            // ring; a previously used position cannot be sent again.
+            crypto.skip_tx_sequences(sequence_number.wrapping_sub(previous) & 0x7FFF_FFFF);
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(checker) = self.wire_checker.as_deref_mut() {
+            checker.note_send_sequence_override(sequence_number);
+        }
+        Ok(())
     }
 
     /// Whether sending is possible (window space and confirmed TX key).
@@ -5691,6 +5723,15 @@ impl SrtConnection {
 
     fn tlpktdrop_enabled(&self) -> bool {
         self.negotiated_feature(srt_flags::TLPKTDROP, srt_flags::TLPKTDROP)
+    }
+
+    /// A live skip must fit the peer's negotiated receive window. Leave
+    /// room for the first DATA so it can expose the gap if the DROPREQ is
+    /// lost, and require negotiated late drop so the peer can retire it.
+    pub(crate) fn peer_accepts_live_skip(&self, packets: u32) -> bool {
+        packets < self.negotiated_flow_window()
+            && self.negotiated_feature(srt_flags::TSBPDSND, srt_flags::TSBPDRCV)
+            && self.tlpktdrop_enabled()
     }
 
     /// When a group stops waiting for the gap ahead of a packet this
