@@ -339,15 +339,18 @@ pub struct GroupExtensionData {
 
 impl GroupExtensionData {
     /// Whether a libsrt peer accepts this GROUP extension: the ID carries
-    /// [`SRTGROUP_MASK`] and the type is one libsrt defines (below
-    /// `SRT_GTYPE_E_END`: undefined, broadcast, backup). libsrt's
-    /// `interpretGroup` refuses anything else (core.cpp:3317-3331), so an
-    /// outbound GROUP must satisfy it; a received one is still decoded raw
-    /// for policy inspection.
+    /// [`SRTGROUP_MASK`], the type is one libsrt defines (below
+    /// `SRT_GTYPE_E_END`: undefined, broadcast, backup), and
+    /// [`GFLAG_SYNCONMSG`] is clear. libsrt's `interpretGroup` refuses an
+    /// ID or type outside that (core.cpp:3317-3331) and `CUDTGroup::applyFlags`
+    /// refuses sync on message numbers (group.cpp:642), so an outbound GROUP
+    /// must satisfy it; a received one is still decoded raw for policy
+    /// inspection.
     #[must_use]
     pub const fn is_valid_for_libsrt(&self) -> bool {
         self.group_id & SRTGROUP_MASK != 0
             && matches!(self.group_type.to_u8(), 0..=MAX_LIBSRT_GROUP_TYPE)
+            && self.flags & GFLAG_SYNCONMSG == 0
     }
 }
 
@@ -357,10 +360,16 @@ const MAX_LIBSRT_GROUP_TYPE: u8 = 2;
 /// Libsrt's marker bit for group identifiers.
 pub const SRTGROUP_MASK: u32 = 1 << 30;
 
-/// `SRT_REJ_GROUP`: incompatible group. Used when a listener's own GROUP
-/// extension is one libsrt would refuse
-/// ([`GroupExtensionData::is_valid_for_libsrt`]).
+/// `SRT_REJ_GROUP`: incompatible group. libsrt (`interpretGroup`,
+/// `makeMePeerOf`) refuses with it a GROUP it cannot join: groups not
+/// accepted, a type it does not define, sync on message numbers, or a group
+/// it is already in under different settings.
 pub const SRT_REJ_GROUP: i32 = 15;
+
+/// `SRT_REJ_RESOURCE`: the listener could not allocate the session (libsrt:
+/// a socket or group it cannot create). Used when a bonded CONCLUSION would
+/// exceed the inbound group's member limit.
+pub const SRT_REJ_RESOURCE: i32 = 3;
 
 /// Synchronize group data on message boundaries.
 pub const GFLAG_SYNCONMSG: u8 = 0x01;

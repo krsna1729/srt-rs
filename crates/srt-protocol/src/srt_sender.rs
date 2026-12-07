@@ -1373,10 +1373,23 @@ impl SenderBuffer {
         self.total_srt_bytes_sent = self
             .total_srt_bytes_sent
             .saturating_add((size + usize::from(self.data_overhead)) as u64);
-        // Smooth payload size as in libsrt's LiveCC::updatePayloadSize.
+        self.record_payload_size(size);
+    }
+
+    /// LiveCC's send event (draft-sharabayko-srt-01 §5.1.2 step 1; libsrt
+    /// `LiveCC::updatePayloadSize` on `TEV_SEND`, raised for every packed
+    /// DATA packet): fold one original or retransmitted payload into the
+    /// average the pacing period is computed from.
+    fn record_payload_size(&mut self, size: usize) {
         self.avg_payload_size = (self.avg_payload_size * (AVG_PAYLOAD_SIZE_IIR_LEN - 1.0)
             + size as f64)
             / AVG_PAYLOAD_SIZE_IIR_LEN;
+    }
+
+    /// LiveCC's ACK and RTO events (draft-sharabayko-srt-01 §5.1.2 steps 2
+    /// and 3; libsrt `LiveCC::onAck`/`onRTO`): recompute the pacing period
+    /// from the current payload average, unless an explicit period is set.
+    pub(crate) fn update_pacing_period(&mut self) {
         if !self.packet_send_period_overridden {
             self.recompute_packet_send_period();
         }
@@ -1633,7 +1646,8 @@ impl SenderBuffer {
                     continue;
                 }
                 entry.note_retransmitted(now);
-                let wire_bytes = (entry.payload.len() + usize::from(self.data_overhead)) as u64;
+                let payload_len = entry.payload.len();
+                let wire_bytes = (payload_len + usize::from(self.data_overhead)) as u64;
                 let retransmission = (
                     DataHeader {
                         sequence_number: seq,
@@ -1652,6 +1666,7 @@ impl SenderBuffer {
                     .total_retransmitted_srt_bytes
                     .saturating_add(wire_bytes);
                 self.record_retransmit_send_time(now);
+                self.record_payload_size(payload_len);
                 return Some(retransmission);
             }
             self.stale_retransmits = self.stale_retransmits.saturating_sub(1);
@@ -3881,11 +3896,11 @@ mod tests {
         assert_eq!(buf.time_until_send(Timestamp::from_micros(idle)), 3);
     }
 
-    /// `record_sent_payload_size` recomputes `packet_send_period` from the IIR
-    /// payload average during the push, so the period can change between the
-    /// eligibility check and this bookkeeping. A shrinking period must not be
-    /// able to place the next deadline at or before `now`, which would let a
-    /// caller looping while eligible drain a burst.
+    /// An ACK or RTO recomputes `packet_send_period` from the IIR payload
+    /// average (LiveCC), so the period can change between one send and the
+    /// next. A shrinking period must not be able to place the next deadline
+    /// at or before `now`, which would let a caller looping while eligible
+    /// drain a burst.
     #[test]
     fn pacing_period_change_never_yields_a_deadline_in_the_past() {
         for (first, second, serviced, expected_due) in [
@@ -3908,6 +3923,38 @@ mod tests {
             assert!(buf.can_send_with_pacing(Timestamp::from_micros(expected_due)));
             assert!(!buf.can_send_with_pacing(Timestamp::from_micros(expected_due - 1)));
         }
+    }
+
+    /// LiveCC (draft-sharabayko-srt-01 §5.1.2; libsrt `LiveCC`): every sent
+    /// payload, original or retransmitted, feeds the payload average, and
+    /// only an ACK or RTO event recomputes the period from it.
+    #[test]
+    fn livecc_averages_every_send_and_recomputes_the_period_on_ack_or_rto() {
+        let mut buf = SenderBuffer::new(1000, 8192, 120);
+        buf.set_max_bandwidth(1_000_000);
+        let initial = (buf.packet_send_period, buf.packet_send_period_fraction);
+        let now = Timestamp::from_micros(0);
+        buf.push_submitted(vec![0; 100], 100, 1, now);
+        assert_eq!(
+            (buf.packet_send_period, buf.packet_send_period_fraction),
+            initial,
+            "a send alone does not move the period"
+        );
+        let after_original = buf.avg_payload_size;
+        assert!(after_original < INITIAL_AVG_PAYLOAD_SIZE_BYTES);
+
+        buf.handle_nak(&[1000]);
+        assert!(buf.pop_retransmit(1, now).is_some());
+        assert!(
+            buf.avg_payload_size < after_original,
+            "the retransmission is averaged too"
+        );
+
+        buf.update_pacing_period();
+        // 1 MB/s: one microsecond per wire byte.
+        let expected = buf.avg_payload_size + f64::from(buf.data_overhead);
+        assert!(buf.packet_send_period < initial.0);
+        assert!((buf.packet_send_period as f64 - expected).abs() < 1.0);
     }
 
     /// Spec §5.1.2: PKT_SND_PERIOD is the minimum inter-packet interval,

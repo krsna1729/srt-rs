@@ -2267,6 +2267,8 @@ impl SrtConnection {
                 if let Some(sequence) = queued {
                     sender.rto_set_probe_pending(sequence);
                 }
+                // LiveCC's RTO event (libsrt `LiveCC::onRTO`).
+                sender.update_pacing_period();
                 (true, queued.is_some())
             }
         }) else {
@@ -4895,6 +4897,10 @@ impl SrtConnection {
                 available_buffer_packets,
                 rate_feedback,
             );
+            // LiveCC recomputes its pacing period on each full ACK, not on a
+            // Light one (libsrt `processCtrlAck` raises `TEV_ACK` only past
+            // its Light-ACK return).
+            sender.update_pacing_period();
         }
 
         // ACKACK acknowledges receipt of any ACK that named an ACK number.
@@ -6522,8 +6528,8 @@ mod tests {
     }
 
     /// GROUP extensions paired with whether libsrt accepts them
-    /// (`interpretGroup`, core.cpp:3317-3331).
-    fn group_cases() -> [(GroupExtensionData, bool); 5] {
+    /// (`interpretGroup`, core.cpp:3317-3331; `applyFlags`, group.cpp:642).
+    fn group_cases() -> [(GroupExtensionData, bool); 6] {
         let group = |group_id, group_type| GroupExtensionData {
             group_id,
             group_type,
@@ -6536,6 +6542,13 @@ mod tests {
             (group(SRTGROUP_MASK | 42, GroupType::Undefined), true),
             (group(42, GroupType::Broadcast), false),
             (group(SRTGROUP_MASK | 42, GroupType::Unknown(3)), false),
+            (
+                GroupExtensionData {
+                    flags: crate::srt_handshake::GFLAG_SYNCONMSG,
+                    ..group(SRTGROUP_MASK | 42, GroupType::Broadcast)
+                },
+                false,
+            ),
         ]
     }
 

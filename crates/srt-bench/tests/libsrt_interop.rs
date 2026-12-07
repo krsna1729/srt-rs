@@ -1665,21 +1665,45 @@ fn libsrt_caller_obeys_rust_stream_id_policy() {
     );
 }
 
+/// Compile a C fixture once per test process into Cargo's per-target scratch
+/// directory. The binary is built under a process-unique name and renamed
+/// into place, so concurrent runs never execute a partial file and nothing
+/// accumulates in the system temporary directory.
 fn compile_libsrt_fixture(name: &str) -> Option<std::path::PathBuf> {
+    static COMPILED: OnceLock<Mutex<std::collections::HashMap<String, std::path::PathBuf>>> =
+        OnceLock::new();
+    let compiled = COMPILED.get_or_init(Mutex::default);
+    if let Some(path) = compiled
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(name)
+    {
+        return Some(path.clone());
+    }
     let source =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/{name}.c"));
-    let output = scratch_dir("libsrt-bonding").join(name);
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("libsrt-fixtures");
+    std::fs::create_dir_all(&dir).expect("create libsrt fixture directory");
+    let output = dir.join(name);
+    let staging = dir.join(format!("{name}.{}", std::process::id()));
     let mut diagnostics = Vec::new();
     for library in ["srt", "srt-gnutls", "srt-openssl"] {
         let result = Command::new("cc")
             .args(["-std=c11", "-Wall", "-Wextra", "-Werror"])
             .arg(&source)
             .arg("-o")
-            .arg(&output)
+            .arg(&staging)
             .arg(format!("-l{library}"))
             .output();
         match result {
-            Ok(result) if result.status.success() => return Some(output),
+            Ok(result) if result.status.success() => {
+                std::fs::rename(&staging, &output).expect("install compiled libsrt fixture");
+                compiled
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(name.to_owned(), output.clone());
+                return Some(output);
+            }
             Ok(result) => diagnostics.push(format!(
                 "-l{library}: {}",
                 String::from_utf8_lossy(&result.stderr).trim()
@@ -1687,6 +1711,7 @@ fn compile_libsrt_fixture(name: &str) -> Option<std::path::PathBuf> {
             Err(error) => diagnostics.push(format!("-l{library}: {error}")),
         }
     }
+    let _ = std::fs::remove_file(&staging);
     let message = format!(
         "a C compiler and bonding-enabled libsrt development library are required ({})",
         diagnostics.join("; ")
@@ -1706,46 +1731,87 @@ fn compile_libsrt_bonded_listener() -> Option<std::path::PathBuf> {
     compile_libsrt_fixture("libsrt_bonded_listener")
 }
 
-fn spawn_libsrt_bonded_listener(listener: &std::path::Path) -> Option<(Child, u16)> {
-    let mut last_stderr = String::new();
-    for _ in 0..3 {
-        let port = free_port();
-        let mut child = Command::new(listener)
-            .arg(port.to_string())
+/// A libsrt listener fixture that bound its own UDP port(s) and announced
+/// them. The harness passes port 0, so no other socket can take a port
+/// between the harness choosing it and the fixture binding it, and the
+/// announcement comes after `srt_listen`, so the peer never starts before the
+/// listener can answer. (A fixed startup sleep plus a released port-0 socket
+/// let a slow or port-raced listener miss the libsrt caller's 3 s connect
+/// window, turning an expected `SRT_REJ_GROUP` into a plain connect failure.)
+struct ReadyListener {
+    child: Child,
+    ports: Vec<u16>,
+    /// Everything the fixture writes to stdout after its readiness line.
+    stdout: std::thread::JoinHandle<Vec<u8>>,
+}
+
+impl ReadyListener {
+    /// `None`: this libsrt was built without bonding (exit 77) and
+    /// `SRT_REQUIRE_BONDING` is unset.
+    fn spawn(binary: &std::path::Path, args: &[&str]) -> Option<Self> {
+        use std::io::{BufRead, Read};
+        let mut child = Command::new(binary)
+            .args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .unwrap_or_else(|error| panic!("spawn libsrt bonded listener: {error}"));
-        std::thread::sleep(Duration::from_millis(50));
-        match child
-            .try_wait()
-            .expect("poll libsrt bonded listener startup")
-        {
-            None => return Some((child, port)),
-            Some(status) => {
-                let output = child
-                    .wait_with_output()
-                    .expect("collect failed libsrt bonded listener startup");
-                if status.code() == Some(77) {
-                    if std::env::var_os("SRT_REQUIRE_BONDING").is_some() {
-                        panic!(
-                            "bonding is required but unavailable: {}",
-                            String::from_utf8_lossy(&output.stderr).trim()
-                        );
-                    }
-                    eprintln!(
-                        "skipping bonding interop: {}",
-                        String::from_utf8_lossy(&output.stderr).trim()
-                    );
-                    return None;
-                }
-                last_stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-            }
+            .unwrap_or_else(|error| panic!("spawn {}: {error}", binary.display()));
+        let stdout = child.stdout.take().expect("piped fixture stdout");
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let stdout = std::thread::spawn(move || {
+            let mut reader = std::io::BufReader::new(stdout);
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            let _ = ready_tx.send(line);
+            let mut rest = Vec::new();
+            let _ = reader.read_to_end(&mut rest);
+            rest
+        });
+        let line = ready_rx
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_default();
+        let ports: Vec<u16> = line
+            .strip_prefix("listening ")
+            .map(|ports| {
+                ports
+                    .split_whitespace()
+                    .filter_map(|port| port.parse().ok())
+                    .filter(|&port| port != 0)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if ports.len() == args.iter().filter(|&&arg| arg == "0").count() {
+            return Some(Self {
+                child,
+                ports,
+                stdout,
+            });
         }
+        let _ = child.kill();
+        let output = child.wait_with_output().expect("collect fixture output");
+        let _ = stdout.join();
+        if bonding_unavailable(output.status.code()) {
+            return None;
+        }
+        panic!(
+            "{} never announced its ports (status {:?}, line {line:?}): {}",
+            binary.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
-    panic!(
-        "libsrt bonded listener exited during startup after three dynamic-port attempts: {last_stderr}"
-    );
+
+    fn wait(self, label: &str, timeout: Duration) -> Output {
+        let mut output = wait_for_child_with_timeout(self.child, label, timeout);
+        output.stdout = self.stdout.join().expect("fixture stdout reader");
+        output
+    }
+
+    fn kill(mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = self.stdout.join();
+    }
 }
 
 /// A real libsrt broadcast group opens two physical legs to the public Rust
@@ -1870,12 +1936,11 @@ fn rust_broadcast_group_interoperates_with_libsrt_listener() {
     let Some(listener) = compile_libsrt_bonded_listener() else {
         return;
     };
-    let Some((child, port)) = spawn_libsrt_bonded_listener(&listener) else {
+    let Some(receiver) = ReadyListener::spawn(&listener, &["0"]) else {
         return;
     };
-    std::thread::sleep(Duration::from_millis(100));
 
-    let remote = SocketAddr::from(([127, 0, 0, 1], port));
+    let remote = SocketAddr::from(([127, 0, 0, 1], receiver.ports[0]));
     let caller = CallerConfig::builder(remote)
         .build()
         .expect("build bonded caller config");
@@ -1920,15 +1985,7 @@ fn rust_broadcast_group_interoperates_with_libsrt_listener() {
         std::thread::sleep(Duration::from_millis(5));
     }
 
-    let output =
-        wait_for_child_with_timeout(child, "libsrt bonded listener", Duration::from_secs(15));
-    if output.status.code() == Some(77) && std::env::var_os("SRT_REQUIRE_BONDING").is_none() {
-        eprintln!(
-            "skipping bonding interop: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-        return;
-    }
+    let output = receiver.wait("libsrt bonded listener", Duration::from_secs(15));
     let final_stats = group.stats();
     assert!(
         output.status.success(),
@@ -2325,11 +2382,10 @@ fn compio_owner_broadcast_bond_interoperates_with_libsrt_listener() {
     let Some(listener) = compile_libsrt_bonded_listener() else {
         return;
     };
-    let Some((child, port)) = spawn_libsrt_bonded_listener(&listener) else {
+    let Some(receiver) = ReadyListener::spawn(&listener, &["0"]) else {
         return;
     };
-    std::thread::sleep(Duration::from_millis(100));
-    let remote = SocketAddr::from(([127, 0, 0, 1], port));
+    let remote = SocketAddr::from(([127, 0, 0, 1], receiver.ports[0]));
     let payload = b"compio-owner-bonded-group-payload";
     let mut drained_at: Option<Instant> = None;
 
@@ -2381,15 +2437,7 @@ fn compio_owner_broadcast_bond_interoperates_with_libsrt_listener() {
             false
         },
     );
-    let output =
-        wait_for_child_with_timeout(child, "libsrt bonded listener", Duration::from_secs(15));
-    if output.status.code() == Some(77) && std::env::var_os("SRT_REQUIRE_BONDING").is_none() {
-        eprintln!(
-            "skipping bonding interop: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-        return;
-    }
+    let output = receiver.wait("libsrt bonded listener", Duration::from_secs(15));
 
     assert!(run.io_uring, "the production runtime is io_uring: {run:?}");
     assert!(run.sent, "the group never activated both legs: {run:?}");
@@ -2442,28 +2490,14 @@ fn bonding_unavailable(code: Option<i32>) -> bool {
     true
 }
 
-fn spawn_group_leg_listener(listener: &std::path::Path) -> (Child, u16) {
-    let port = free_port();
-    let child = Command::new(listener)
-        .arg(port.to_string())
-        .arg("1")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn single-leg libsrt group listener");
-    (child, port)
+/// An independent libsrt receiver expecting a single group member.
+fn spawn_group_leg_listener(listener: &std::path::Path) -> Option<ReadyListener> {
+    ReadyListener::spawn(listener, &["0", "1"])
 }
 
-fn spawn_multiport_listener(listener: &std::path::Path) -> (Child, u16, u16) {
-    let (a, b) = (free_port(), free_port());
-    let child = Command::new(listener)
-        .arg(a.to_string())
-        .arg(b.to_string())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn multi-endpoint libsrt group listener");
-    (child, a, b)
+/// One libsrt receiver listening on two endpoints.
+fn spawn_multiport_listener(listener: &std::path::Path) -> Option<ReadyListener> {
+    ReadyListener::spawn(listener, &["0", "0"])
 }
 
 /// Run the libsrt bonded caller fixture against two endpoints and return its
@@ -2499,13 +2533,16 @@ fn libsrt_group_to_independent_receivers_is_rejected_with_a_group_collision() {
     ) else {
         return;
     };
-    let (mut first, port_a) = spawn_group_leg_listener(&listener);
-    let (mut second, port_b) = spawn_group_leg_listener(&listener);
-    std::thread::sleep(Duration::from_millis(150));
-    let (code, stderr) = run_libsrt_two_endpoint_caller(&caller, port_a, port_b);
-    let _ = first.kill();
-    let _ = second.kill();
-    let _ = (first.wait(), second.wait());
+    let Some(first) = spawn_group_leg_listener(&listener) else {
+        return;
+    };
+    let Some(second) = spawn_group_leg_listener(&listener) else {
+        first.kill();
+        return;
+    };
+    let (code, stderr) = run_libsrt_two_endpoint_caller(&caller, first.ports[0], second.ports[0]);
+    first.kill();
+    second.kill();
     if bonding_unavailable(code) {
         return;
     }
@@ -2529,11 +2566,12 @@ fn libsrt_group_to_one_receiver_with_two_endpoints_forms_one_group() {
     ) else {
         return;
     };
-    let (child, port_a, port_b) = spawn_multiport_listener(&listener);
-    std::thread::sleep(Duration::from_millis(150));
-    let (code, stderr) = run_libsrt_two_endpoint_caller(&caller, port_a, port_b);
-    let output =
-        wait_for_child_with_timeout(child, "multiport libsrt listener", Duration::from_secs(15));
+    let Some(receiver) = spawn_multiport_listener(&listener) else {
+        return;
+    };
+    let (code, stderr) =
+        run_libsrt_two_endpoint_caller(&caller, receiver.ports[0], receiver.ports[1]);
+    let output = receiver.wait("multiport libsrt listener", Duration::from_secs(15));
     if bonding_unavailable(code) {
         return;
     }
@@ -2616,17 +2654,14 @@ fn compio_owner_bond_to_one_libsrt_receiver_with_two_endpoints_passes() {
     let Some(listener) = compile_libsrt_fixture("libsrt_bonded_multiport_listener") else {
         return;
     };
-    let (child, port_a, port_b) = spawn_multiport_listener(&listener);
-    std::thread::sleep(Duration::from_millis(150));
-    let run = run_compio_bond(
-        SocketAddr::from(([127, 0, 0, 1], port_a)),
-        SocketAddr::from(([127, 0, 0, 1], port_b)),
-    );
-    let output =
-        wait_for_child_with_timeout(child, "multiport libsrt listener", Duration::from_secs(15));
-    if output.status.code() == Some(77) && std::env::var_os("SRT_REQUIRE_BONDING").is_none() {
+    let Some(receiver) = spawn_multiport_listener(&listener) else {
         return;
-    }
+    };
+    let run = run_compio_bond(
+        SocketAddr::from(([127, 0, 0, 1], receiver.ports[0])),
+        SocketAddr::from(([127, 0, 0, 1], receiver.ports[1])),
+    );
+    let output = receiver.wait("multiport libsrt listener", Duration::from_secs(15));
     assert!(run.io_uring, "the production runtime is io_uring: {run:?}");
     assert_eq!(
         run.max_active_legs, 2,
@@ -2658,25 +2693,18 @@ fn compio_owner_bond_to_independent_libsrt_receivers_reports_a_peer_group_collis
     let Some(listener) = compile_libsrt_bonded_listener() else {
         return;
     };
-    let (mut first, port_a) = spawn_group_leg_listener(&listener);
-    let (mut second, port_b) = spawn_group_leg_listener(&listener);
-    std::thread::sleep(Duration::from_millis(150));
-    let remote_a = SocketAddr::from(([127, 0, 0, 1], port_a));
-    let remote_b = SocketAddr::from(([127, 0, 0, 1], port_b));
-    let run = run_compio_bond(remote_a, remote_b);
-    // A libsrt built without bonding makes both listeners exit 77 before any
-    // leg can connect. That is the environment, not a conformance failure, and
-    // it is the same skip every other bonding test in this file takes (with
-    // `SRT_REQUIRE_BONDING` turning it back into a failure).
-    let unavailable = [&mut first, &mut second].into_iter().any(
-        |child| matches!(child.try_wait(), Ok(Some(status)) if bonding_unavailable(status.code())),
-    );
-    let _ = first.kill();
-    let _ = second.kill();
-    let _ = (first.wait(), second.wait());
-    if unavailable {
+    let Some(first) = spawn_group_leg_listener(&listener) else {
         return;
-    }
+    };
+    let Some(second) = spawn_group_leg_listener(&listener) else {
+        first.kill();
+        return;
+    };
+    let remote_a = SocketAddr::from(([127, 0, 0, 1], first.ports[0]));
+    let remote_b = SocketAddr::from(([127, 0, 0, 1], second.ports[0]));
+    let run = run_compio_bond(remote_a, remote_b);
+    first.kill();
+    second.kill();
 
     assert!(run.io_uring, "the production runtime is io_uring: {run:?}");
     assert_eq!(

@@ -4139,12 +4139,14 @@ mod tests {
         assert!(table.bonded_stats().is_empty());
     }
 
-    /// The CONCLUSION with its GROUP type rewritten on the wire: a caller
-    /// refuses to emit a type libsrt does not define, but a listener must
-    /// still classify one it receives.
-    fn with_wire_group_type(
+    /// The CONCLUSION with its GROUP extension rewritten on the wire: a caller
+    /// refuses to emit a GROUP libsrt would refuse, but a listener must still
+    /// classify one it receives.
+    fn with_wire_group(
         conclusion: &[u8],
-        group_type: srt_proto::handshake::GroupType,
+        rewrite: fn(
+            srt_proto::handshake::GroupExtensionData,
+        ) -> srt_proto::handshake::GroupExtensionData,
     ) -> Vec<u8> {
         let SrtPacket::Control(control) = SrtPacket::decode(conclusion).expect("decodes") else {
             panic!("CONCLUSION is a control packet");
@@ -4154,10 +4156,7 @@ mod tests {
         handshake
             .extensions
             .retain(|ext| ext.ext_type != srt_proto::handshake::ExtensionType::Group);
-        handshake.add_group_extension(srt_proto::handshake::GroupExtensionData {
-            group_type,
-            ..group
-        });
+        handshake.add_group_extension(rewrite(group));
         let mut bytes = Vec::new();
         handshake
             .encode(control.timestamp, control.dest_socket_id)
@@ -4166,53 +4165,112 @@ mod tests {
         bytes
     }
 
-    #[test]
-    fn bonded_inputs_reject_unknown_group_type_with_bad_mode() {
-        let peer = "127.0.0.1:10000".parse().expect("address");
-        let options = bonded_listener_options(0x2222);
-        let telemetry = IngressTelemetry::new();
-        let mut table = PeerTable::new();
-        let (mut caller, conclusion) = prepare_conclusion_with_options(
-            &mut table,
-            peer,
-            ConnectionOptions {
-                socket_id: 0x1111,
-                group_extension: Some(srt_proto::handshake::GroupExtensionData {
-                    group_id: srt_proto::handshake::SRTGROUP_MASK | 42,
-                    group_type: srt_proto::handshake::GroupType::Broadcast,
-                    flags: 0,
-                    weight: 1,
-                }),
-                ..ConnectionOptions::default()
-            },
-            &options,
-            &telemetry,
-        );
-        let conclusion =
-            with_wire_group_type(&conclusion, srt_proto::handshake::GroupType::Unknown(3));
+    /// The reject reason a caller observed in the listener's rejection.
+    fn peer_rejection_reason(error: &srt_proto::Error) -> i32 {
+        error
+            .reason
+            .split_once("reason=")
+            .and_then(|(_, rest)| {
+                rest.split(|c: char| !c.is_ascii_digit() && c != '-')
+                    .next()?
+                    .parse()
+                    .ok()
+            })
+            .unwrap_or_else(|| panic!("no reject reason in {:?}", error.reason))
+    }
 
-        assert_eq!(
-            table.admit(
-                peer,
-                &conclusion,
-                Timestamp::from_micros(2),
-                &options,
-                0,
-                1,
-                &telemetry,
+    /// A listener refuses a bonded CONCLUSION it cannot join with the reason
+    /// libsrt's `CUDT::interpretGroup` gives (core.cpp:3310-3475): groups not
+    /// accepted, an undefined type, or sync on message numbers (`applyFlags`,
+    /// group.cpp:642) is `SRT_REJ_GROUP`; a group ID without `SRTGROUP_MASK`
+    /// is `SRT_REJ_ROGUE`.
+    #[test]
+    fn bonded_conclusions_libsrt_refuses_carry_its_rejection_reasons() {
+        use srt_proto::handshake::{
+            GFLAG_SYNCONMSG, GroupExtensionData, GroupType, SRT_REJ_GROUP, SRT_REJ_ROGUE,
+            SRTGROUP_MASK,
+        };
+        type Rewrite = fn(GroupExtensionData) -> GroupExtensionData;
+        let cases: [(&str, AdmissionOptions, Rewrite, i32); 4] = [
+            (
+                "groups not accepted",
+                AdmissionOptions::basic(0x2222, 0, true),
+                |group| group,
+                SRT_REJ_GROUP,
             ),
-            Admit::Rejected
-        );
-        let mut outbound = Vec::new();
-        table.poll_outbound(Timestamp::from_micros(2), &mut outbound);
-        let (_, rejection) = outbound
-            .into_iter()
-            .find(|(address, _)| *address == peer)
-            .expect("listener emits rejection");
-        let error = caller
-            .feed_recv_buf(&rejection, Timestamp::from_micros(3))
-            .expect_err("caller observes rejection");
-        assert!(error.reason.contains("reason=1405"));
+            (
+                "type libsrt does not define",
+                bonded_listener_options(0x2222),
+                |group| GroupExtensionData {
+                    group_type: GroupType::Unknown(3),
+                    ..group
+                },
+                SRT_REJ_GROUP,
+            ),
+            (
+                "sync on message numbers",
+                bonded_listener_options(0x2222),
+                |group| GroupExtensionData {
+                    flags: GFLAG_SYNCONMSG,
+                    ..group
+                },
+                SRT_REJ_GROUP,
+            ),
+            (
+                "group ID without SRTGROUP_MASK",
+                bonded_listener_options(0x2222),
+                |group| GroupExtensionData {
+                    group_id: group.group_id & !SRTGROUP_MASK,
+                    ..group
+                },
+                SRT_REJ_ROGUE,
+            ),
+        ];
+        for (case, options, rewrite, reason) in cases {
+            let peer = "127.0.0.1:10000".parse().expect("address");
+            let telemetry = IngressTelemetry::new();
+            let mut table = PeerTable::new();
+            let (mut caller, conclusion) = prepare_conclusion_with_options(
+                &mut table,
+                peer,
+                ConnectionOptions {
+                    socket_id: 0x1111,
+                    group_extension: Some(GroupExtensionData {
+                        group_id: SRTGROUP_MASK | 42,
+                        group_type: GroupType::Broadcast,
+                        flags: 0,
+                        weight: 1,
+                    }),
+                    ..ConnectionOptions::default()
+                },
+                &options,
+                &telemetry,
+            );
+            let conclusion = with_wire_group(&conclusion, rewrite);
+            assert_eq!(
+                table.admit(
+                    peer,
+                    &conclusion,
+                    Timestamp::from_micros(2),
+                    &options,
+                    0,
+                    1,
+                    &telemetry,
+                ),
+                Admit::Rejected,
+                "{case}"
+            );
+            let mut outbound = Vec::new();
+            table.poll_outbound(Timestamp::from_micros(2), &mut outbound);
+            let (_, rejection) = outbound
+                .into_iter()
+                .find(|(address, _)| *address == peer)
+                .expect("listener emits rejection");
+            let error = caller
+                .feed_recv_buf(&rejection, Timestamp::from_micros(3))
+                .expect_err("caller observes rejection");
+            assert_eq!(peer_rejection_reason(&error), reason, "{case}");
+        }
     }
 
     #[test]
@@ -4311,10 +4369,12 @@ mod tests {
             .iter()
             .find(|(peer, _)| *peer == address(last + 1))
             .expect("explicit rejection on the wire");
-        assert!(
-            excess
-                .feed_recv_buf(&rejection.1, Timestamp::from_micros(3))
-                .is_err()
+        let error = excess
+            .feed_recv_buf(&rejection.1, Timestamp::from_micros(3))
+            .expect_err("caller observes the member-limit rejection");
+        assert_eq!(
+            peer_rejection_reason(&error),
+            srt_proto::handshake::SRT_REJ_RESOURCE
         );
         assert_eq!(excess.state(), srt_proto::ConnectionState::Disconnected);
         assert_eq!(table.established_count(), srt_proto::MAX_GROUP_MEMBERS);
