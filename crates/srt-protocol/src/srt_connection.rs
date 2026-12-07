@@ -8921,6 +8921,58 @@ mod tests {
         );
     }
 
+    /// LiveCC recomputes the pacing period from the payload average on a
+    /// (non-Light) ACK and on an RTO (draft-sharabayko-srt-01 §5.1.2; libsrt
+    /// `LiveCC::onAck`/`onRTO`), not on each send: small payloads pace
+    /// faster once one of those events arrives.
+    #[test]
+    fn livecc_period_follows_small_payloads_after_an_ack_or_an_rto() {
+        let period = |caller: &SrtConnection| {
+            caller
+                .sender_stats()
+                .expect("connected sender")
+                .packet_send_period_micros
+        };
+        for event in ["ACK", "RTO"] {
+            let (mut caller, _listener) = connected_pair();
+            caller
+                .sender
+                .as_mut()
+                .expect("sender")
+                .set_max_bandwidth(1_000_000);
+            let initial = period(&caller);
+            let now = Timestamp::from_micros(2_000_000);
+            let oldest = caller.next_sequence_number().expect("connected sender");
+            for _ in 0..256 {
+                caller
+                    .send(&[0u8; 100], now)
+                    .expect("send admits the payload");
+            }
+            drain_outputs(&mut caller);
+            assert_eq!(period(&caller), initial, "{event}: sending alone");
+            if event == "ACK" {
+                caller
+                    .feed_recv_buf(
+                        &ack_datagram_with_feedback(
+                            caller.socket_id(),
+                            oldest,
+                            1,
+                            &[10_000, 500, 60],
+                        ),
+                        now,
+                    )
+                    .expect("a Small ACK is accepted");
+            } else {
+                caller
+                    .handle_timer(TimerId::SenderRto, now)
+                    .expect("RTO is handled");
+            }
+            // 1 MB/s: about one microsecond per average wire byte.
+            let updated = period(&caller);
+            assert!(updated < initial / 2, "{event}: {initial} -> {updated} µs");
+        }
+    }
+
     /// A cumulative ACK of a large flight retires it at once and leaves only
     /// dropping its packets to the retransmit continuation, which stops
     /// re-arming once they are dropped -- also once the connection is
