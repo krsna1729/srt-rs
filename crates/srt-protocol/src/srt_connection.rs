@@ -3118,35 +3118,36 @@ impl SrtConnection {
         self.move_send_sequence(None, sequence_number)
     }
 
-    /// Start a Backup takeover at `sequence_number` past the part of the
-    /// flight the group can no longer replay, `[skipped_from,
-    /// sequence_number)`, as sender TLPKTDROP gives up a too-late message:
-    /// the range counts as dropped, a DROPREQ for it is queued ahead of the
-    /// replayed DATA, and a later NAK into it is answered with another.
+    /// Start a Backup takeover by announcing `[wire_from, sequence_number)`
+    /// ahead of replayed DATA. Reannounce earlier drops without counting them
+    /// again: only `newly_dropped` positions increase the sender's stats.
     /// Fails, changing nothing, if packets are in flight.
     pub(crate) fn skip_send_sequence(
         &mut self,
-        skipped_from: u32,
+        wire_from: u32,
+        newly_dropped: u32,
         sequence_number: u32,
         now: Timestamp,
     ) -> Result<(), Error> {
-        self.move_send_sequence(Some(skipped_from), sequence_number)?;
+        self.move_send_sequence(Some((wire_from, newly_dropped)), sequence_number)?;
         let last = sequence_number.wrapping_sub(1) & 0x7FFF_FFFF;
-        self.send_drop_req(0, skipped_from & 0x7FFF_FFFF, last, now);
+        self.send_drop_req(0, wire_from & 0x7FFF_FFFF, last, now);
         Ok(())
     }
 
     fn move_send_sequence(
         &mut self,
-        skipped_from: Option<u32>,
+        drop: Option<(u32, u32)>,
         sequence_number: u32,
     ) -> Result<(), Error> {
         let Some(sender) = self.sender.as_mut() else {
             return Err(Error::invalid_state("sender buffer not initialized"));
         };
         let previous = sender.next_sequence_number();
-        let moved = match skipped_from {
-            Some(skipped_from) => sender.skip_to_sequence_number(skipped_from, sequence_number),
+        let moved = match drop {
+            Some((wire_from, newly_dropped)) => {
+                sender.skip_to_sequence_number(wire_from, newly_dropped, sequence_number)
+            }
             None => sender.synchronize_next_sequence_number(sequence_number),
         };
         if !moved {

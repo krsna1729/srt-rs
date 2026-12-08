@@ -203,6 +203,15 @@ impl SrtGroupMember {
     }
 }
 
+/// One contiguous Backup drop prefix, ending where replay starts.
+#[derive(Clone, Copy)]
+struct BackupHistoryGap {
+    /// First position not yet confirmed by a peer ACK.
+    wire_from: u32,
+    /// Positions the new carrier has to count as dropped for the first time.
+    newly_dropped: u32,
+}
+
 /// A bonded SRT group: a set of physical [`SrtGroupMember`] connections
 /// driven as one logical, deduplicated stream.
 ///
@@ -252,11 +261,9 @@ pub struct SrtGroup {
     /// A due, window-ready replay can still be refused by higher-level
     /// admission (e.g. a full output queue). Do not re-offer it on every wake.
     backup_replay_retry_at: Timestamp,
-    /// The carrier's oldest unacknowledged sequence while it is older than
-    /// the history holds (the bound evicted `[gap, front)`): a takeover
-    /// skips that range as dropped, which needs live packet drop. A standby
-    /// cursor aligned to the group tail is not evidence of delivery.
-    backup_history_gap: Option<u32>,
+    /// Snapshot of the carrier's gap for takeover after it is detached.
+    /// Aligning a standby cursor to the group tail proves no peer progress.
+    backup_history_gap: Option<BackupHistoryGap>,
     /// Packets the receive side skipped because no member delivered them
     /// before a later sequence was released.
     skipped_receive_packets: u64,

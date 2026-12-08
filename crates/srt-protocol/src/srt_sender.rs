@@ -803,23 +803,20 @@ impl SenderBuffer {
         true
     }
 
-    /// [`Self::synchronize_next_sequence_number`] that gives up
-    /// `[skipped_from, sequence_number)` without sending it, as TLPKTDROP
-    /// gives up a too-late message: the positions count as dropped (this
-    /// sender never held their payloads, so no bytes) and become drops
-    /// retired without a peer ACK, so a NAK into them is answered with a
-    /// DROPREQ, as libsrt answers one below its fake ACK.
+    /// Rebase an empty sender for Backup takeover. A peer can still NAK
+    /// `[wire_from, sequence_number)` until it ACKs the drop, but only
+    /// `newly_dropped` of those positions have not already been counted.
     pub(crate) fn skip_to_sequence_number(
         &mut self,
-        skipped_from: u32,
+        wire_from: u32,
+        newly_dropped: u32,
         sequence_number: u32,
     ) -> bool {
         if !self.synchronize_next_sequence_number(sequence_number) {
             return false;
         }
-        self.peer_ack = skipped_from & SEQUENCE_MASK;
-        let skipped = self.next_seq.wrapping_sub(self.peer_ack) & SEQUENCE_MASK;
-        self.total_dropped = self.total_dropped.saturating_add(u64::from(skipped));
+        self.peer_ack = wire_from & SEQUENCE_MASK;
+        self.total_dropped = self.total_dropped.saturating_add(u64::from(newly_dropped));
         true
     }
 
@@ -1292,6 +1289,11 @@ impl SenderBuffer {
     #[must_use]
     pub fn oldest_unacked_sequence(&self) -> u32 {
         self.oldest_unacked
+    }
+
+    /// Cumulative peer ACK position, excluding local drop retirement.
+    pub(crate) fn peer_ack_sequence(&self) -> u32 {
+        self.peer_ack
     }
 
     /// Current base timeout from the peer's most recent compatible ACK

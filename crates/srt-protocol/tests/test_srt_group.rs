@@ -892,9 +892,9 @@ fn backup_failover_skips_what_the_history_bound_evicted() {
         "the NAK-triggered retry does not recount the original drop"
     );
 
-    // The first takeover's new packet evicted one more sequence. A second
-    // takeover counts only that sequence, not the already abandoned range.
-    let (caller_c, _) = establish_pair_with_options(ConnectionOptions {
+    // A second takeover reannounces the first drop because the previous
+    // peer's ACK was lost, but counts only the newly evicted sequence.
+    let (caller_c, mut listener_c) = establish_pair_with_options(ConnectionOptions {
         initial_seq: Some(ISN),
         ..Default::default()
     });
@@ -906,12 +906,15 @@ fn backup_failover_skips_what_the_history_bound_evicted() {
     let SrtPacket::Control(drop) = SrtPacket::decode(&packets[0]).unwrap() else {
         panic!("the next carrier reports its own gap before replay");
     };
-    let newly_evicted = sequence_at(EVICTED);
-    assert_eq!(
-        dropreq_range(&drop),
-        Some((0, newly_evicted, newly_evicted))
-    );
+    assert_eq!(dropreq_range(&drop), Some((0, ISN, sequence_at(EVICTED))));
     assert_eq!(next.sender_stats().unwrap().total_dropped, 1);
+    for packet in &packets {
+        listener_c.feed_recv_buf(packet, ts(102_000)).unwrap();
+    }
+    let stats = listener_c.receiver_stats().unwrap();
+    assert_eq!(stats.total_dropped, u64::from(EVICTED + 1));
+    assert_eq!(stats.total_received, u64::from(history + 1));
+    assert_eq!(stats.total_lost, 0);
 }
 
 /// Without live drop (the file transmission API negotiates no TLPKTDROP)
@@ -967,6 +970,72 @@ fn backup_failover_refuses_a_skip_outside_the_standby_window() {
     assert!(!group.can_send());
     assert!(group.send(b"after", ts(100_000)).is_err());
     assert!(packets_from(group.member_mut(2).unwrap().connection_mut()).is_empty());
+}
+
+/// A locally abandoned prefix must still fit the next peer's receive
+/// window until a peer acknowledges it. The middle carrier's entire burst
+/// is lost, so the third peer starts with no knowledge of that prefix.
+#[test]
+fn backup_second_takeover_checks_the_entire_unacknowledged_skip() {
+    let history = u32::try_from(srt_proto::group::MAX_BACKUP_HISTORY).unwrap();
+    let narrow = history + 1;
+    let flight = history + narrow;
+    let wide = flight + 2;
+    let pair = |window| {
+        establish_pair_with_options(ConnectionOptions {
+            flow_window_packets: window,
+            receive_buffer_packets: window,
+            ..Default::default()
+        })
+    };
+    for window in [narrow, wide] {
+        let (primary, _) = pair(wide);
+        let (standby, _) = pair(wide);
+        let (third, mut peer) = pair(window);
+        let mut group = SrtGroup::new(0x4000_0026, GroupMode::Backup).unwrap();
+        group.add_member(1, 100, primary).unwrap();
+        group.add_member(2, 2, standby).unwrap();
+        for _ in 0..flight {
+            group.send(b"flight", ts(100_000)).unwrap();
+            let _lost = packets_from(group.member_mut(1).unwrap().connection_mut());
+        }
+        assert!(group.mark_member_broken(1));
+        group.send(b"second", ts(110_000)).unwrap();
+        let _lost = packets_from(group.member_mut(2).unwrap().connection_mut());
+        group.add_member(3, 1, third).unwrap();
+        let _handshake_tail = packets_from(group.member_mut(3).unwrap().connection_mut());
+        assert!(group.mark_member_broken(2));
+
+        let ready = group.can_send();
+        let result = group.send(b"third", ts(120_000));
+        let third = group.member_mut(3).unwrap().connection_mut();
+        let packets = packets_from(third);
+        if window == narrow {
+            assert!(!ready, "the unconfirmed prefix exceeds third-leg credit");
+            assert!(result.is_err());
+            assert!(packets.is_empty());
+        } else {
+            assert!(ready);
+            assert_eq!(result.unwrap(), 1);
+            assert_eq!(third.sender_stats().unwrap().total_dropped, 1);
+            let mut delivered_live = false;
+            for packet in &packets {
+                peer.feed_recv_buf(packet, ts(120_000)).unwrap();
+                delivered_live |= std::iter::from_fn(|| peer.poll_event()).any(|event| {
+                    matches!(
+                        event,
+                        srt_proto::ConnectionEvent::DataReceived { payload, .. }
+                            if payload.eq(&b"third"[..])
+                    )
+                });
+            }
+            assert!(delivered_live, "the new payload reaches the third peer");
+            let stats = peer.receiver_stats().unwrap();
+            assert_eq!(stats.total_dropped, u64::from(narrow + 1));
+            assert_eq!(stats.total_received, u64::from(history + 1));
+            assert_eq!(stats.total_lost, 0);
+        }
+    }
 }
 
 /// `(message number, first, last)` of a DROPREQ.

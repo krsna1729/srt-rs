@@ -5,13 +5,24 @@
 use bytes::Bytes;
 
 use super::{
-    BACKUP_MIN_STABILITY_TIMEOUT_MICROS, GroupMemberState, GroupMode, MAX_BACKUP_HISTORY,
-    SEQUENCE_MASK, SrtGroup,
+    BACKUP_MIN_STABILITY_TIMEOUT_MICROS, BackupHistoryGap, GroupMemberState, GroupMode,
+    MAX_BACKUP_HISTORY, SEQUENCE_MASK, SrtGroup,
 };
 use crate::error::Error;
 use crate::srt_connection::ConnectionState;
 use crate::srt_packet::sequence_less_than;
+use crate::srt_sender::SenderBuffer;
 use crate::time::Timestamp;
+
+impl BackupHistoryGap {
+    fn before_replay(sender: &SenderBuffer, first: u32) -> Option<Self> {
+        let wire_from = sender.peer_ack_sequence();
+        (wire_from != first).then(|| Self {
+            wire_from,
+            newly_dropped: first.wrapping_sub(sender.oldest_unacked_sequence()) & SEQUENCE_MASK,
+        })
+    }
+}
 
 impl SrtGroup {
     /// Send one payload through the group per its [`GroupMode`]. Returns the
@@ -127,7 +138,7 @@ impl SrtGroup {
             return false;
         }
         let takes_over = self.backup_carrier.is_some_and(|id| id != member.id);
-        if let Some(&(first, _, _)) = self.backup_history.front().filter(|_| takes_over) {
+        if let Some(first) = self.backup_replay_start().filter(|_| takes_over) {
             self.backup_replay_ready(
                 index,
                 first,
@@ -139,15 +150,24 @@ impl SrtGroup {
         }
     }
 
+    /// Even without retained DATA, a prior unconfirmed drop must be
+    /// announced before the next carrier sends new DATA.
+    fn backup_replay_start(&self) -> Option<u32> {
+        self.backup_history
+            .front()
+            .map(|&(sequence, _, _)| sequence)
+            .or(self.backup_history_gap.and(self.next_send_sequence))
+    }
+
     fn backup_replay_ready(
         &self,
         index: usize,
         first: u32,
         packets: usize,
-        skipped_from: Option<u32>,
+        gap: Option<BackupHistoryGap>,
     ) -> bool {
-        skipped_from.is_none_or(|from| {
-            let skipped = first.wrapping_sub(from) & SEQUENCE_MASK;
+        gap.is_none_or(|gap| {
+            let skipped = first.wrapping_sub(gap.wire_from) & SEQUENCE_MASK;
             self.members[index]
                 .connection
                 .peer_accepts_live_skip(skipped)
@@ -223,13 +243,14 @@ impl SrtGroup {
         // The history is contiguous. Locate the unacknowledged suffix without
         // walking or copying it on every transport-side deadline update. If
         // the bound evicted the carrier's oldest packets, it is all of it.
-        let (first, gap) = if sequence_less_than(oldest, front) {
-            (front, Some(oldest))
+        let first = if sequence_less_than(oldest, front) {
+            front
         } else {
-            (oldest, None)
+            oldest
         };
         let acked = (first.wrapping_sub(front) & SEQUENCE_MASK) as usize;
         let retained = self.backup_history.len().saturating_sub(acked);
+        let gap = BackupHistoryGap::before_replay(sender, first);
         if retained == 0 || !self.backup_replay_ready(target, first, retained, gap) {
             return None;
         }
@@ -381,7 +402,7 @@ impl SrtGroup {
         if takes_over {
             self.trim_carrier_history();
         }
-        let Some(&(first, _, _)) = self.backup_history.front().filter(|_| takes_over) else {
+        let Some(first) = self.backup_replay_start().filter(|_| takes_over) else {
             return if self.next_send_sequence.is_some() {
                 self.align_member_sequence(member_id)
             } else {
@@ -391,20 +412,16 @@ impl SrtGroup {
         let refused =
             || Error::invalid_state("Backup failover cannot replay the unacknowledged interval");
         let packets = self.backup_history.len() + usize::from(live_payload_len.is_some());
-        let skipped_from = self.backup_history_gap;
-        if !self.backup_replay_ready(index, first, packets, skipped_from) {
+        let gap = self.backup_history_gap;
+        if !self.backup_replay_ready(index, first, packets, gap) {
             return Err(refused());
         }
-        self.preflight_backup_replay(
-            index,
-            first,
-            packets,
-            live_payload_len,
-            skipped_from.is_some(),
-        )?;
+        self.preflight_backup_replay(index, first, packets, live_payload_len, gap.is_some())?;
         let connection = &mut self.members[index].connection;
-        match skipped_from {
-            Some(from) => connection.skip_send_sequence(from, first, now),
+        match gap {
+            Some(gap) => {
+                connection.skip_send_sequence(gap.wire_from, gap.newly_dropped, first, now)
+            }
             None if connection.next_sequence_number() != Some(first) => {
                 connection.synchronize_send_sequence(first)
             }
@@ -468,17 +485,13 @@ impl SrtGroup {
         self.trim_backup_history(index);
     }
 
-    /// Drop what the carrier at `index` has had acknowledged, and note
-    /// where its unacknowledged flight starts if the history no longer
-    /// reaches back to it (the bound may have evicted older ones).
+    /// Retire replay payloads through the carrier's local send frontier.
+    /// Keep any dropped prefix live for the next peer until it is ACKed.
     fn trim_backup_history(&mut self, index: usize) {
-        let Some(oldest) = self.members[index]
-            .connection
-            .sender_buffer()
-            .map(|sender| sender.oldest_unacked_sequence())
-        else {
+        let Some(sender) = self.members[index].connection.sender_buffer() else {
             return;
         };
+        let oldest = sender.oldest_unacked_sequence();
         while self
             .backup_history
             .front()
@@ -486,11 +499,11 @@ impl SrtGroup {
         {
             self.backup_history.pop_front();
         }
-        self.backup_history_gap = self
+        let first = self
             .backup_history
             .front()
-            .is_some_and(|&(front, _, _)| sequence_less_than(oldest, front))
-            .then_some(oldest);
+            .map_or(sender.next_sequence_number(), |&(sequence, _, _)| sequence);
+        self.backup_history_gap = BackupHistoryGap::before_replay(sender, first);
     }
 
     fn sequence_for_send(&self, active: &[usize]) -> Result<u32, Error> {
