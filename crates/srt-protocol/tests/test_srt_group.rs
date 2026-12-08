@@ -874,7 +874,8 @@ fn backup_failover_skips_what_the_history_bound_evicted() {
     nak.encode(&mut encoded)
         .expect("packet fits configured datagram bound");
     member.feed_recv_buf(&encoded, ts(101_000)).unwrap();
-    let answers: Vec<_> = packets_from(member)
+    let retry = packets_from(member);
+    let answers: Vec<_> = retry
         .iter()
         .filter_map(|packet| match SrtPacket::decode(packet) {
             Ok(SrtPacket::Control(control)) => dropreq_range(&control),
@@ -882,6 +883,35 @@ fn backup_failover_skips_what_the_history_bound_evicted() {
         })
         .collect();
     assert_eq!(answers, vec![(0, sequence_at(1), sequence_at(2))]);
+    for packet in retry {
+        listener_b.feed_recv_buf(&packet, ts(101_000)).unwrap();
+    }
+    assert_eq!(
+        listener_b.receiver_stats().unwrap().total_dropped,
+        u64::from(EVICTED),
+        "the NAK-triggered retry does not recount the original drop"
+    );
+
+    // The first takeover's new packet evicted one more sequence. A second
+    // takeover counts only that sequence, not the already abandoned range.
+    let (caller_c, _) = establish_pair_with_options(ConnectionOptions {
+        initial_seq: Some(ISN),
+        ..Default::default()
+    });
+    group.add_member(3, 1, caller_c).unwrap();
+    assert!(group.mark_member_broken(2));
+    group.send(b"next carrier", ts(102_000)).unwrap();
+    let next = group.member_mut(3).unwrap().connection_mut();
+    let packets = packets_from(next);
+    let SrtPacket::Control(drop) = SrtPacket::decode(&packets[0]).unwrap() else {
+        panic!("the next carrier reports its own gap before replay");
+    };
+    let newly_evicted = sequence_at(EVICTED);
+    assert_eq!(
+        dropreq_range(&drop),
+        Some((0, newly_evicted, newly_evicted))
+    );
+    assert_eq!(next.sender_stats().unwrap().total_dropped, 1);
 }
 
 /// Without live drop (the file transmission API negotiates no TLPKTDROP)

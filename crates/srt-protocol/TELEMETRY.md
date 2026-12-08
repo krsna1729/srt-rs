@@ -47,7 +47,8 @@ but produces no rate.
   it for retransmission. Repeated NAKs do not recount a sequence while it is
   already queued; a later loss after retransmission is a new loss occurrence.
 - Receiver `total_lost` counts newly detected missing sequence numbers.
-  `total_dropped` is the subset later abandoned by TLPKTDROP.
+  `total_dropped` counts positions discarded by TLPKTDROP or a peer DROPREQ,
+  without counting overlapping or repeated DROPREQs twice.
 - `payload_bytes_in_buffer` is exact. Available buffer capacity is exact in
   packets and includes DATA already delivered into the bounded application
   event queue but not yet polled. Thus a stalled application reduces the

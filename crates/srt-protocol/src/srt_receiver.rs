@@ -1348,11 +1348,20 @@ impl ReceiverBuffer {
             return None;
         }
 
+        // A classified position not buffered and no longer missing was
+        // already retired, even if an earlier hole still holds the ACK back.
+        let recovering_loss = !sequence_greater_than(seq, self.loss_detection_frontier);
+        if recovering_loss && !self.loss_list.contains(seq) {
+            self.total_duplicates += 1;
+            return None;
+        }
+
         // libsrt's circular receiver accepts offsets strictly below its
         // capacity. Anchor that span at the oldest retained TSBPD packet when
         // it precedes expected_seq, so progress cannot alias live storage in a
         // future direct-indexed packet window.
-        if !self.sequence_fits_live_span(seq) || !self.has_capacity_for_packet(seq) {
+        if !self.sequence_fits_live_span(seq) || !self.has_capacity_for_packet(seq, recovering_loss)
+        {
             return None;
         }
 
@@ -1378,8 +1387,10 @@ impl ReceiverBuffer {
             },
         );
 
-        let recovered_loss = self.loss_list.remove(seq);
-        self.advance_expected_seq(was_expected, recovered_loss);
+        if recovering_loss {
+            self.loss_list.remove(seq);
+        }
+        self.advance_expected_seq(was_expected, recovering_loss);
         self.release_retired_packets();
 
         new_loss_range
@@ -1494,11 +1505,14 @@ impl ReceiverBuffer {
             .saturating_add(self.application_backlog_packets)
     }
 
-    fn has_capacity_for_packet(&self, seq: u32) -> bool {
-        let recovery_credit = u32::from(self.loss_list.contains(seq));
-        let delta = 1u32
-            .saturating_add(self.newly_exposed_loss_count(seq))
-            .saturating_sub(recovery_credit);
+    fn has_capacity_for_packet(&self, seq: u32, recovering_loss: bool) -> bool {
+        // Recovery replaces a loss; new DATA fills all positions since the
+        // frontier (as losses for any intervening sequences).
+        let delta = if recovering_loss {
+            0
+        } else {
+            seq.wrapping_sub(self.loss_detection_frontier) & SEQUENCE_MASK
+        };
         self.receive_occupancy()
             .checked_add(delta)
             .is_some_and(|occupancy| occupancy <= self.max_buffer_size)
@@ -2240,15 +2254,21 @@ impl ReceiverBuffer {
         // classification frontier. Any intervening positions are genuine
         // newly exposed losses; the requested interval itself is accounted as
         // dropped and must never be rediscovered by a later packet.
-        self.advance_drop_frontier(first_seq, last_seq);
+        let newly_classified = self
+            .advance_drop_frontier(first_seq, last_seq)
+            .min(sequence_count);
 
         // Remove only packets in the requested circular interval. Those
         // become unreachable at once; their storage is released in bounded
         // visits, independent of the interval width.
         let packets_removed = self.remove_drop_packets(first_seq, last_seq);
-        let losses_removed = self.remove_drop_losses(first_seq, sequence_count);
+        let losses_removed = self.loss_list.remove_range(first_seq, sequence_count);
 
-        self.total_dropped = self.total_dropped.saturating_add(u64::from(sequence_count));
+        // Older positions count only if they were still buffered or missing.
+        // A retired position is absent from both sets, even behind a hole
+        // that has kept the cumulative ACK from advancing.
+        let dropped = newly_classified + packets_removed + losses_removed;
+        self.total_dropped = self.total_dropped.saturating_add(u64::from(dropped));
         self.set_expected_seq(self.first_unresolved_seq());
         Ok(DropRangeSummary {
             sequence_count,
@@ -2257,13 +2277,17 @@ impl ReceiverBuffer {
         })
     }
 
-    fn advance_drop_frontier(&mut self, first_seq: u32, last_seq: u32) {
-        if sequence_greater_than(last_seq, self.loss_detection_frontier) {
-            if sequence_greater_than(first_seq, self.loss_detection_frontier) {
-                let _ = self.detect_losses(first_seq);
-            }
-            self.loss_detection_frontier = last_seq;
+    /// Advance classification and return the number of new positions exposed.
+    fn advance_drop_frontier(&mut self, first_seq: u32, last_seq: u32) -> u32 {
+        if !sequence_greater_than(last_seq, self.loss_detection_frontier) {
+            return 0;
         }
+        let advanced = last_seq.wrapping_sub(self.loss_detection_frontier) & SEQUENCE_MASK;
+        if sequence_greater_than(first_seq, self.loss_detection_frontier) {
+            let _ = self.detect_losses(first_seq);
+        }
+        self.loss_detection_frontier = last_seq;
+        advanced
     }
 
     fn remove_drop_packets(&mut self, first_seq: u32, last_seq: u32) -> u32 {
@@ -2304,10 +2328,6 @@ impl ReceiverBuffer {
             base.wrapping_add(start) & SEQUENCE_MASK,
             base.wrapping_add(end) & SEQUENCE_MASK,
         ))
-    }
-
-    fn remove_drop_losses(&mut self, first_seq: u32, sequence_count: u32) -> u32 {
-        self.loss_list.remove_range(first_seq, sequence_count)
     }
 
     /// Release packets a DROPREQ or a forced advance removed, at most one
@@ -2489,7 +2509,7 @@ pub struct ReceiverStats {
     pub total_duplicates: u64,
     /// Accepted packets carrying the retransmission bit.
     pub total_retransmitted: u64,
-    /// Missing packets abandoned by TLPKTDROP.
+    /// Unique positions discarded by TLPKTDROP or a peer's DROPREQ.
     pub total_dropped: u64,
     /// Encrypted packets rejected because they could not be decrypted.
     pub total_undecryptable: u64,
@@ -5344,6 +5364,30 @@ mod tests {
             vec![loss_range(101, 102)]
         );
         assert_eq!(buf.stats().total_lost, 2);
+    }
+
+    #[test]
+    fn overlapping_dropreqs_count_each_sequence_once() {
+        let start = SEQUENCE_MASK - 1;
+        let now = Timestamp::from_micros(1_000);
+        let mut buf = ReceiverBuffer::new(start, 120, Timestamp::default(), 0);
+        // The retry arrives first and retires two positions across wrap,
+        // but leaves the oldest sequence unresolved.
+        buf.drop_range(SEQUENCE_MASK, 0).unwrap();
+        buf.drop_range(SEQUENCE_MASK, 0).unwrap();
+        assert_eq!(buf.stats().total_dropped, 2);
+        assert_eq!(buf.expected_sequence(), start);
+
+        // Delayed DATA cannot recreate a live position behind that hole.
+        buf.receive(make_packet(SEQUENCE_MASK, 1), now);
+        assert_eq!(buf.stats().total_received, 0);
+
+        // The original accounts only for the one remaining position.
+        buf.drop_range(start, 0).unwrap();
+        assert_eq!(buf.expected_sequence(), 1);
+        assert_eq!(buf.stats().total_dropped, 3);
+        buf.drop_range(start, 0).unwrap();
+        assert_eq!(buf.stats().total_dropped, 3);
     }
 
     #[test]
