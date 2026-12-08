@@ -789,7 +789,7 @@ fn backup_failover_replays_the_unacknowledged_prefix() {
 /// oldest retained send and gives up the evicted ones as TLPKTDROP gives up
 /// a too-late message: they count as dropped, one DROPREQ ahead of the
 /// replay tells the peer, and a later NAK into them gets another.
-/// Start just before sequence wrap so the DROPREQ spans the boundary.
+/// The standby joins after eviction; the DROPREQ spans the sequence wrap.
 #[test]
 fn backup_failover_skips_what_the_history_bound_evicted() {
     const EVICTED: u32 = 3;
@@ -805,12 +805,12 @@ fn backup_failover_skips_what_the_history_bound_evicted() {
     let (caller_b, mut listener_b) = establish_pair_with_options(options);
     let mut group = SrtGroup::new(0x4000_0023, GroupMode::Backup).unwrap();
     group.add_member(1, 100, caller_a).unwrap();
-    group.add_member(2, 1, caller_b).unwrap();
 
     for _ in 0..history + EVICTED {
         group.send(b"unacknowledged", ts(100_000)).unwrap();
         let _lost = packets_from(group.member_mut(1).unwrap().connection_mut());
     }
+    group.add_member(2, 1, caller_b).unwrap();
     assert!(group.mark_member_broken(1));
     assert!(group.can_send(), "readiness agrees with the takeover");
     group.send(b"after", ts(100_000)).unwrap();
@@ -885,8 +885,8 @@ fn backup_failover_skips_what_the_history_bound_evicted() {
 }
 
 /// Without live drop (the file transmission API negotiates no TLPKTDROP)
-/// nothing would ever give up the evicted packets, so a takeover across
-/// the history bound is still refused and the standby emits nothing.
+/// nothing would ever give up the evicted packets, so a standby joining after
+/// eviction must refuse takeover despite its cursor being at the group tail.
 #[test]
 fn backup_failover_without_live_drop_refuses_a_history_gap() {
     let options = ConnectionOptions {
@@ -897,12 +897,12 @@ fn backup_failover_without_live_drop_refuses_a_history_gap() {
     let (caller_b, _listener_b) = establish_pair_with_options(options);
     let mut group = SrtGroup::new(0x4000_0024, GroupMode::Backup).unwrap();
     group.add_member(1, 100, caller_a).unwrap();
-    group.add_member(2, 1, caller_b).unwrap();
 
     for _ in 0..=srt_proto::group::MAX_BACKUP_HISTORY {
         group.send(b"unacknowledged", ts(100_000)).unwrap();
         let _lost = packets_from(group.member_mut(1).unwrap().connection_mut());
     }
+    group.add_member(2, 1, caller_b).unwrap();
     assert!(group.mark_member_broken(1));
     assert!(!group.can_send());
     let error = group.send(b"after", ts(100_000)).unwrap_err();

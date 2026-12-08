@@ -391,7 +391,7 @@ proptest! {
     /// Backup takeover across the replay history bound, against a bounded
     /// group buffer model. The active sends `MAX_BACKUP_HISTORY + extra`
     /// payloads, its peer acknowledges the first `acked`, then it is marked
-    /// broken or removed from the group.
+    /// broken or removed. The standby joins before or after the flight.
     /// Model: the group keeps the newest `MAX_BACKUP_HISTORY` sends, so the
     /// takeover replays from `start = max(acked, extra)` through the new
     /// payload, and `[acked, start)` is beyond replay. With live drop the
@@ -404,6 +404,7 @@ proptest! {
         acked in 0u32..16,
         live in any::<bool>(),
         remove in any::<bool>(),
+        late_join in any::<bool>(),
     ) {
         let history = u32::try_from(srt_proto::group::MAX_BACKUP_HISTORY).expect("small bound");
         let options = ConnectionOptions {
@@ -411,10 +412,12 @@ proptest! {
             ..Default::default()
         };
         let (caller_a, mut listener_a) = establish_pair(options.clone());
-        let (caller_b, _listener_b) = establish_pair(options);
+        let standby = || establish_pair(options.clone()).0;
         let mut sender = SrtGroup::new(0x4000_0050, GroupMode::Backup).expect("sender group");
         sender.add_member(1, 100, caller_a).expect("active");
-        sender.add_member(2, 1, caller_b).expect("standby");
+        if !late_join {
+            sender.add_member(2, 1, standby()).expect("early standby");
+        }
 
         let now = ts(100_000);
         for index in 0..history + extra {
@@ -437,6 +440,9 @@ proptest! {
                     .expect("ack");
             }
         }
+        if late_join {
+            sender.add_member(2, 1, standby()).expect("late standby");
+        }
         if remove {
             prop_assert!(sender.remove_member(1));
         } else {
@@ -453,6 +459,7 @@ proptest! {
             prop_assert!(!ready);
             prop_assert!(sent.is_err());
             prop_assert!(sequences.is_empty(), "a refused takeover emits no DATA");
+            prop_assert!(dropreqs.is_empty(), "a refused takeover emits no DROPREQ");
         } else {
             prop_assert!(ready);
             prop_assert!(sent.is_ok());

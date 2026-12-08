@@ -254,7 +254,8 @@ pub struct SrtGroup {
     backup_replay_retry_at: Timestamp,
     /// The carrier's oldest unacknowledged sequence while it is older than
     /// the history holds (the bound evicted `[gap, front)`): a takeover
-    /// skips that range as dropped, which needs live packet drop.
+    /// skips that range as dropped, which needs live packet drop. A standby
+    /// cursor aligned to the group tail is not evidence of delivery.
     backup_history_gap: Option<u32>,
     /// Packets the receive side skipped because no member delivered them
     /// before a later sequence was released.

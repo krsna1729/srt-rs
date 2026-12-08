@@ -128,26 +128,15 @@ impl SrtGroup {
         }
         let takes_over = self.backup_carrier.is_some_and(|id| id != member.id);
         if let Some(&(first, _, _)) = self.backup_history.front().filter(|_| takes_over) {
-            let skipped_from = self.backup_skipped_from(index, self.backup_history_gap, first);
-            self.backup_replay_ready(index, first, self.backup_history.len() + 1, skipped_from)
+            self.backup_replay_ready(
+                index,
+                first,
+                self.backup_history.len() + 1,
+                self.backup_history_gap,
+            )
         } else {
             self.backup_window_ready(index, self.next_send_sequence, 1)
         }
-    }
-
-    /// Where a takeover by the member at `index` that replays from `first`
-    /// starts giving up the evicted flight `[gap, first)`: at `gap`, or at
-    /// the member's own next sequence if it already got past `gap`. `None`
-    /// when it skips nothing.
-    fn backup_skipped_from(&self, index: usize, gap: Option<u32>, first: u32) -> Option<u32> {
-        let gap = gap?;
-        let current = self.members[index].connection.next_sequence_number()?;
-        let from = if sequence_less_than(gap, current) {
-            current
-        } else {
-            gap
-        };
-        sequence_less_than(from, first).then_some(from)
     }
 
     fn backup_replay_ready(
@@ -241,8 +230,7 @@ impl SrtGroup {
         };
         let acked = (first.wrapping_sub(front) & SEQUENCE_MASK) as usize;
         let retained = self.backup_history.len().saturating_sub(acked);
-        let skipped_from = self.backup_skipped_from(target, gap, first);
-        if retained == 0 || !self.backup_replay_ready(target, first, retained, skipped_from) {
+        if retained == 0 || !self.backup_replay_ready(target, first, retained, gap) {
             return None;
         }
         let deadline = deadline.max(self.backup_replay_retry_at);
@@ -403,7 +391,7 @@ impl SrtGroup {
         let refused =
             || Error::invalid_state("Backup failover cannot replay the unacknowledged interval");
         let packets = self.backup_history.len() + usize::from(live_payload_len.is_some());
-        let skipped_from = self.backup_skipped_from(index, self.backup_history_gap, first);
+        let skipped_from = self.backup_history_gap;
         if !self.backup_replay_ready(index, first, packets, skipped_from) {
             return Err(refused());
         }
