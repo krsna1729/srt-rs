@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796726720543,
+  "lastUpdate": 1796813173774,
   "repoUrl": "https://github.com/krsna1729/srt-rs",
   "entries": {
     "Benchmark": [
@@ -739,6 +739,43 @@ window.BENCHMARK_DATA = {
           {
             "name": "tokio",
             "value": 41966.1,
+            "unit": "pkt/s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Saikrishna Edupuganti",
+            "username": "krsna1729",
+            "email": "6157640+krsna1729@users.noreply.github.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "3cc2929be1a4663b1f49f27d45efffe0f1c70ebd",
+          "message": "Apply the cargo-minor-patch bumps from #196 and drop a stale lint expectation (#209)\n\nProblem: Dependabot #196 (aes 0.9.4, zeroize 1.9.2, bytes 1.12.2, mio 1.2.5, loom 0.7.3) failed clippy: aes 0.9.4 shrank the AES-GCM key state, so the #[expect(clippy::large_enum_variant)] on CachedGcm became an unfulfilled expectation, an error under -D warnings. Its branch also predates the serde_json advisory fix on main.\nChange: the same five exact versions applied on current main (cargo update --precise), which also drops the unmaintained pin-utils (RUSTSEC-2026-0441) from the lockfile; the expectation is removed because the variants are no longer unbalanced.\nEvidence: cargo xtask precommit passes; cargo test --locked: srt-proto --all-features 720 passed, srt-transport --all-features 591 passed, 0 failed; cargo deny check advisories ok.",
+          "timestamp": "2026-12-07T16:40:11Z",
+          "url": "https://github.com/krsna1729/srt-rs/commit/3cc2929be1a4663b1f49f27d45efffe0f1c70ebd"
+        },
+        "date": 1796813172644,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "compio",
+            "value": 26231.2,
+            "unit": "pkt/s"
+          },
+          {
+            "name": "mio",
+            "value": 67155.9,
+            "unit": "pkt/s"
+          },
+          {
+            "name": "tokio",
+            "value": 42464.4,
             "unit": "pkt/s"
           }
         ]
