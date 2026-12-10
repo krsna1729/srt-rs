@@ -291,6 +291,15 @@ populations, capacity, routing, authorization, expiry, and malformed traffic.
 Minimized corpora are retained under each target's `fuzz/corpus/` directory for
 release runs.
 
+### Protocol crate releases
+
+The [release workflow](.github/workflows/release.yml) checks that a `v*` tag
+matches the `srt-proto` version, then runs verification and a package dry run.
+Pushing a tag never publishes to crates.io. To publish a verified revision,
+manually dispatch the workflow with **publish** enabled. The crates.io
+environment and its registry token are used only by that publish job, after
+verification succeeds.
+
 
 ## Licensing
 

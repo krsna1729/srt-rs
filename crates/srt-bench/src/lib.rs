@@ -215,7 +215,10 @@ impl Encryption {
         }
     }
 
-    /// Apply the benchmark's shared passphrase and selected AES key length.
+    /// Apply the benchmark's shared passphrase and selected AES key length,
+    /// with AES-CTR: the bench's encryption axis is the key length, its
+    /// wire model charges no GCM tag, and AES-192 has no GCM mode. The
+    /// protocol default (AES-256-GCM) is not inherited.
     pub fn apply_to(self, options: &mut srt_proto::ConnectionOptions) {
         let key_length = match self {
             Self::Plain => {
@@ -231,6 +234,7 @@ impl Encryption {
         };
         options.passphrase = Some("srt-bench-encryption".to_string());
         options.key_length = key_length;
+        options.cipher_mode = srt_proto::crypto::CipherMode::Ctr;
     }
 }
 
@@ -3554,6 +3558,7 @@ pub(crate) mod tests {
             mode.apply_to(&mut options);
             assert_eq!(options.passphrase.as_deref(), Some("srt-bench-encryption"));
             assert_eq!(options.key_length, key_length);
+            assert_eq!(options.cipher_mode, srt_proto::crypto::CipherMode::Ctr);
         }
 
         let mut options = ConnectionOptions::default();

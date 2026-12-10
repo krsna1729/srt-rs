@@ -148,12 +148,8 @@ fn the_cipher_tag_and_the_ip_family_both_narrow_the_protocol_bound() {
 
 #[test]
 fn key_length_alone_does_not_add_an_authentication_tag() {
-    // `--encryption 128|192|256` selects a KEY LENGTH. `Encryption::apply_to`
-    // sets `key_length` and the passphrase and never touches the cipher mode,
-    // and `ConnectionOptions` defaults to `CipherMode::Ctr`, which appends no
-    // tag. An AES cell must therefore predict exactly the same packet size as
-    // a plain one; charging GCM_TAG_LEN here invented 16 bytes per packet the
-    // implementation never sends.
+    // `--encryption 128|192|256` pairs each key length with CTR, so the
+    // benchmark's encrypted cells carry no authentication tag.
     let plain = known_input();
     let mut aes = plain.clone();
     aes.protocol.encryption = EncryptionMode::Aes256;

@@ -507,9 +507,14 @@ pub struct ConnectionOptions {
     pub crypto_salt: Option<[u8; 16]>,
     /// SEK for encryption.
     pub crypto_sek: Option<Vec<u8>>,
-    /// Key length.
+    /// Key length. Default AES-256. A listener uses the length in the
+    /// caller's KMREQ; a caller uses the listener's advertised length, if
+    /// any. An explicit `crypto_sek` must match the resulting length.
     pub key_length: KeyLength,
-    /// Cipher mode (CTR or GCM).
+    /// Cipher mode (CTR or GCM). Default GCM, which needs AES-128 or AES-256
+    /// and an `srt_version` of 1.5.4 or newer on both peers; set CTR for a
+    /// peer without compatible GCM support. A listener uses the cipher a
+    /// caller's KMREQ names.
     pub cipher_mode: CipherMode,
     /// Whether a listener advertises `key_length` as a preference in INDUCTION.
     /// When false, the caller chooses both cipher and key length in its KMREQ.
@@ -647,8 +652,10 @@ impl Default for ConnectionOptions {
             passphrase: None,
             crypto_salt: None,
             crypto_sek: None,
-            key_length: KeyLength::Aes128,
-            cipher_mode: CipherMode::Ctr,
+            // Match the typed `EncryptionConfig`. Listeners still accept a
+            // caller's explicit CTR offer for legacy compatibility.
+            key_length: KeyLength::Aes256,
+            cipher_mode: CipherMode::Gcm,
             advertise_listener_key_length: true,
             tsbpd_delay: 120,
             // Advertise the first version whose AES-GCM nonce and AAD match
@@ -830,6 +837,9 @@ pub struct SrtConnection {
     initial_seq: u32,
     /// Peer handshake ISN, retained even after the receive cursor advances.
     peer_initial_seq: Option<u32>,
+    /// Cumulative evidence from this leg's validated wire ACKs, never from
+    /// sender reconciliation or group sequence alignment.
+    validated_peer_ack: Option<u32>,
 
     /// Encryption context.
     /// Boxed: only encrypted sessions pay the context and expanded key
@@ -1452,6 +1462,7 @@ impl SrtConnection {
             syn_cookie: 0,
             initial_seq,
             peer_initial_seq: None,
+            validated_peer_ack: None,
             crypto: None,
             km_control: None,
             sender: None,
@@ -1518,6 +1529,7 @@ impl SrtConnection {
             syn_cookie: 0,
             initial_seq,
             peer_initial_seq: None,
+            validated_peer_ack: None,
             crypto: None,
             km_control: None,
             sender: None,
@@ -1954,6 +1966,7 @@ impl SrtConnection {
     /// data via `set_pacing_demand`.
     fn init_buffers(&mut self, now: Timestamp, peer_initial_seq: u32, tsbpd_time_base: i64) {
         self.peer_initial_seq = Some(peer_initial_seq & 0x7FFF_FFFF);
+        self.validated_peer_ack = None;
         let negotiated_window = self.negotiated_flow_window();
         let mut sender = SenderBuffer::new_with_encryption_overhead(
             self.initial_seq,
@@ -2988,12 +3001,14 @@ impl SrtConnection {
     }
 
     /// Check the whole Backup flight before changing the standby sequence
-    /// or admitting its first DATA packet.
+    /// or admitting its first DATA packet; `dropreq` reserves room for the
+    /// DROPREQ of a takeover that skips part of the flight.
     pub(crate) fn can_admit_group_replay(
         &self,
         first_sequence: u32,
         packets: usize,
         payload_bytes: usize,
+        dropreq: bool,
     ) -> bool {
         let Some(sender) = self.sender.as_ref() else {
             return false;
@@ -3018,18 +3033,19 @@ impl SrtConnection {
         {
             return false;
         }
-        self.replay_output_fits(packets, payload_bytes)
+        self.replay_output_fits(packets, payload_bytes, usize::from(dropreq))
     }
 
-    fn replay_output_fits(&self, packets: usize, payload_bytes: usize) -> bool {
+    fn replay_output_fits(&self, packets: usize, payload_bytes: usize, dropreqs: usize) -> bool {
         // A replay can cross one KM pre-announce threshold. Allow room
         // for its control datagram (Owners) or one event (raw drivers).
         let km_action = usize::from(self.crypto.is_some() && self.automatic_key_refresh);
         let wire_bytes = payload_bytes
             .saturating_add(packets.saturating_mul(SRT_HEADER_SIZE + self.data_tag_overhead()))
+            .saturating_add(dropreqs * (SRT_HEADER_SIZE + 8))
             .saturating_add(km_action * DEFAULT_MTU as usize);
         self.check_output_queue().is_ok()
-            && self.output_queue.len() + packets + km_action <= MAX_OUTPUT_QUEUE_ACTIONS
+            && self.output_queue.len() + packets + dropreqs + km_action <= MAX_OUTPUT_QUEUE_ACTIONS
             && self.output_queue_bytes.saturating_add(wire_bytes) <= MAX_OUTPUT_QUEUE_BYTES
             && (self.crypto.is_none()
                 || self.automatic_key_refresh
@@ -3105,26 +3121,56 @@ impl SrtConnection {
     /// Used to align a bonded group member's send sequence with the group's
     /// logical sequence; see [`crate::SrtGroup::add_member`].
     pub fn synchronize_send_sequence(&mut self, sequence_number: u32) -> Result<(), Error> {
+        self.move_send_sequence(None, sequence_number)
+    }
+
+    /// Start a Backup takeover by announcing `[wire_from, sequence_number)`
+    /// ahead of replayed DATA. Reannounce earlier drops without counting them
+    /// again: only `newly_dropped` positions increase the sender's stats.
+    /// Fails, changing nothing, if packets are in flight.
+    pub(crate) fn skip_send_sequence(
+        &mut self,
+        wire_from: u32,
+        newly_dropped: u32,
+        sequence_number: u32,
+        now: Timestamp,
+    ) -> Result<(), Error> {
+        self.move_send_sequence(Some((wire_from, newly_dropped)), sequence_number)?;
+        let last = sequence_number.wrapping_sub(1) & 0x7FFF_FFFF;
+        self.send_drop_req(0, wire_from & 0x7FFF_FFFF, last, now);
+        Ok(())
+    }
+
+    fn move_send_sequence(
+        &mut self,
+        drop: Option<(u32, u32)>,
+        sequence_number: u32,
+    ) -> Result<(), Error> {
         let Some(sender) = self.sender.as_mut() else {
             return Err(Error::invalid_state("sender buffer not initialized"));
         };
         let previous = sender.next_sequence_number();
-        if sender.synchronize_next_sequence_number(sequence_number) {
-            if self.automatic_key_refresh
-                && let Some(crypto) = self.crypto.as_deref_mut()
-            {
-                // Count a rewind as the long forward path around the sequence
-                // ring; a previously used position cannot be sent again.
-                crypto.skip_tx_sequences(sequence_number.wrapping_sub(previous) & 0x7FFF_FFFF);
+        let moved = match drop {
+            Some((wire_from, newly_dropped)) => {
+                sender.skip_to_sequence_number(wire_from, newly_dropped, sequence_number)
             }
-            #[cfg(any(test, feature = "test-support"))]
-            if let Some(checker) = self.wire_checker.as_deref_mut() {
-                checker.note_send_sequence_override(sequence_number);
-            }
-            Ok(())
-        } else {
-            Err(Error::invalid_state("sender buffer has in-flight packets"))
+            None => sender.synchronize_next_sequence_number(sequence_number),
+        };
+        if !moved {
+            return Err(Error::invalid_state("sender buffer has in-flight packets"));
         }
+        if self.automatic_key_refresh
+            && let Some(crypto) = self.crypto.as_deref_mut()
+        {
+            // Count a rewind as the long forward path around the sequence
+            // ring; a previously used position cannot be sent again.
+            crypto.skip_tx_sequences(sequence_number.wrapping_sub(previous) & 0x7FFF_FFFF);
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(checker) = self.wire_checker.as_deref_mut() {
+            checker.note_send_sequence_override(sequence_number);
+        }
+        Ok(())
     }
 
     /// Whether sending is possible (window space and confirmed TX key).
@@ -4821,6 +4867,7 @@ impl SrtConnection {
                 "ACK names sequence {ack_seq}, beyond this sender's peer-justified frontier"
             )));
         }
+        self.record_validated_peer_ack(ack_seq);
 
         // 送信バッファから ACK されたパケットを削除
         let mut ack_progressed = false;
@@ -4920,6 +4967,22 @@ impl SrtConnection {
         }
 
         Ok(())
+    }
+
+    fn record_validated_peer_ack(&mut self, sequence: u32) {
+        if sequence_less_than(self.peer_receive_base(), sequence) {
+            self.validated_peer_ack = Some(sequence);
+        }
+    }
+
+    pub(crate) fn validated_peer_ack(&self) -> Option<u32> {
+        self.validated_peer_ack
+    }
+
+    /// The peer starts receiving at our on-wire handshake ISN. A later
+    /// cumulative ACK on this leg can prove progress from that position.
+    fn peer_receive_base(&self) -> u32 {
+        self.validated_peer_ack.unwrap_or(self.initial_seq)
     }
 
     /// Handle a peer NAK. Returns whether the report proved peer activity:
@@ -5693,6 +5756,23 @@ impl SrtConnection {
         self.negotiated_feature(srt_flags::TLPKTDROP, srt_flags::TLPKTDROP)
     }
 
+    /// Check a gapped Backup replay against this leg's receive evidence.
+    /// DATA must be reachable even if the DROPREQ is lost. If the request
+    /// starts beyond this leg's proven base, it leaves a hole before it,
+    /// so the whole replay must fit without advancing the window.
+    pub(crate) fn peer_accepts_live_skip(&self, from: u32, first: u32, packets: usize) -> bool {
+        const MASK: u32 = 0x7fff_ffff;
+        let window = self.negotiated_flow_window();
+        let drop_len = first.wrapping_sub(from) & MASK;
+        let offset = first.wrapping_sub(self.peer_receive_base()) & MASK;
+        let replay_offset = if offset > drop_len { offset } else { 0 };
+        drop_len < window
+            && offset < window
+            && packets <= window.saturating_sub(replay_offset) as usize
+            && self.negotiated_feature(srt_flags::TSBPDSND, srt_flags::TSBPDRCV)
+            && self.tlpktdrop_enabled()
+    }
+
     /// When a group stops waiting for the gap ahead of a packet this
     /// connection released, queued by the sender at `source_time`; `None`
     /// when it never does (see `ReceiverBuffer::gives_up_at`).
@@ -6420,7 +6500,80 @@ mod tests {
         assert!(opts.passphrase.is_none());
         assert!(opts.crypto_salt.is_none());
         assert!(opts.crypto_sek.is_none());
-        assert_eq!(opts.key_length, KeyLength::Aes128);
+        assert_eq!(opts.key_length, KeyLength::Aes256);
+        assert_eq!(opts.cipher_mode, CipherMode::Gcm);
+    }
+
+    /// Raw options default to AES-256-GCM. A default listener accepts a
+    /// legacy caller's CTR offer, with or without a key-length preference.
+    /// A caller can also explicitly offer AES-128-CTR to a legacy listener.
+    /// Verify negotiated crypto and DATA in both directions.
+    #[test]
+    #[cfg_attr(
+        all(miri, not(feature = "miri-extended")),
+        ignore = "real KM handshakes derive a KEK via 2048 PBKDF2-HMAC-SHA1 iterations   \
+                  per side under Miri. Run in the miri-extended scheduled job."
+    )]
+    fn default_aes256_gcm_and_explicit_legacy_ctr_exchange_data() {
+        fn assert_delivers(from: &mut SrtConnection, to: &mut SrtConnection, now: Timestamp) {
+            const PAYLOAD: &[u8] = b"interoperable payload";
+            while to.poll_event().is_some() {}
+            from.send(PAYLOAD, now).expect("send");
+            forward_handshake_round(from, to, now);
+            // Handshake rounds advanced the simulated receive clock; drive
+            // the playout timer after any resulting TSBPD offset.
+            to.handle_timer(TimerId::DeliveryContinue, now.add_micros(50_000))
+                .expect("playout timer");
+            assert!(
+                std::iter::from_fn(|| to.poll_event()).any(|event| matches!(
+                    event,
+                    ConnectionEvent::DataReceived { payload, .. } if payload.eq(PAYLOAD)
+                )),
+                "{:?} decrypts the payload",
+                to.role
+            );
+        }
+        let options = |socket_id| ConnectionOptions {
+            socket_id,
+            syn_cookie: Some(7),
+            passphrase: Some(KM_FIXTURE_PASSPHRASE.to_owned()),
+            tsbpd_delay: 0,
+            ..ConnectionOptions::default()
+        };
+        let ctr = |socket_id| ConnectionOptions {
+            key_length: KeyLength::Aes128,
+            cipher_mode: CipherMode::Ctr,
+            ..options(socket_id)
+        };
+        let legacy = |socket_id| ConnectionOptions {
+            srt_version: LEGACY_GCM_MAX_SRT_VERSION,
+            ..ctr(socket_id)
+        };
+        let caller_chooses_length = ConnectionOptions {
+            advertise_listener_key_length: false,
+            ..options(2)
+        };
+        for (caller_side, listener_side, negotiated) in [
+            (options(1), options(2), (KeyLength::Aes256, CipherMode::Gcm)),
+            (legacy(1), options(2), (KeyLength::Aes256, CipherMode::Ctr)),
+            (
+                legacy(1),
+                caller_chooses_length,
+                (KeyLength::Aes128, CipherMode::Ctr),
+            ),
+            (ctr(1), legacy(2), (KeyLength::Aes128, CipherMode::Ctr)),
+        ] {
+            let mut caller = SrtConnection::new_caller(caller_side);
+            let mut listener = SrtConnection::new_listener(listener_side);
+            drive_handshake_to_connected(&mut caller, &mut listener);
+            for side in [&caller, &listener] {
+                let crypto = side.crypto.as_deref().expect("encrypted session");
+                assert_eq!((crypto.key_length(), crypto.cipher_mode()), negotiated);
+            }
+            let now = Timestamp::from_micros(100_000);
+            assert_delivers(&mut caller, &mut listener, now);
+            assert_delivers(&mut listener, &mut caller, now.add_micros(100_000));
+        }
     }
 
     #[test]
@@ -9132,6 +9285,7 @@ mod tests {
             passphrase: Some("shared-secret".to_owned()),
             crypto_salt: Some(test_km_salt()),
             crypto_sek: Some(sek.clone()),
+            key_length: KeyLength::Aes128,
             ..ConnectionOptions::default()
         });
         let mut listener = SrtConnection::new_listener(ConnectionOptions {
@@ -9140,6 +9294,7 @@ mod tests {
             passphrase: Some("shared-secret".to_owned()),
             crypto_salt: Some(test_km_salt()),
             crypto_sek: Some(sek),
+            key_length: KeyLength::Aes128,
             ..ConnectionOptions::default()
         });
         drive_handshake_to_connected(&mut caller, &mut listener);
@@ -13127,6 +13282,7 @@ mod tests {
             passphrase: Some("shared-secret".to_owned()),
             crypto_salt: Some(test_km_salt()),
             crypto_sek: Some(vec![0x24u8; 16]),
+            key_length: KeyLength::Aes128,
             cipher_mode,
             ..ConnectionOptions::default()
         };
@@ -14941,6 +15097,7 @@ mod tests {
                 passphrase: Some(KM_FIXTURE_PASSPHRASE.to_owned()),
                 crypto_salt: Some(test_km_salt()),
                 crypto_sek: Some(fixture_key(0x5A).to_vec()),
+                key_length: KeyLength::Aes128,
                 cipher_mode: mode,
                 tsbpd_delay: 0,
                 ..ConnectionOptions::default()
@@ -15148,6 +15305,7 @@ mod tests {
             passphrase: Some(KM_FIXTURE_PASSPHRASE.to_owned()),
             crypto_salt: Some(test_km_salt()),
             crypto_sek: Some(fixture_key(0x5A).to_vec()),
+            key_length: KeyLength::Aes128,
             cipher_mode: mode,
             ..ConnectionOptions::default()
         };
@@ -16266,6 +16424,7 @@ mod tests {
             passphrase: Some("old-secret-123".to_owned()),
             crypto_salt: Some([7; 16]),
             crypto_sek: Some(vec![9; 16]),
+            key_length: KeyLength::Aes128,
             ..ConnectionOptions::default()
         });
         listener
@@ -16420,6 +16579,8 @@ mod tests {
             passphrase: Some("test_passphrase".into()),
             crypto_salt: Some(test_km_salt()),
             crypto_sek: Some(sek.clone()),
+            key_length: KeyLength::Aes128,
+            cipher_mode: CipherMode::Ctr,
             ..Default::default()
         });
         conn.connect(Timestamp::from_micros(0)).unwrap();

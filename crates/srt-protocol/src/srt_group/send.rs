@@ -5,13 +5,22 @@
 use bytes::Bytes;
 
 use super::{
-    BACKUP_MIN_STABILITY_TIMEOUT_MICROS, GroupMemberState, GroupMode, MAX_BACKUP_HISTORY,
-    SEQUENCE_MASK, SrtGroup,
+    BACKUP_MIN_STABILITY_TIMEOUT_MICROS, BackupHistoryGap, GroupMemberState, GroupMode,
+    MAX_BACKUP_HISTORY, SEQUENCE_MASK, SrtGroup,
 };
 use crate::error::Error;
-use crate::srt_connection::ConnectionState;
+use crate::srt_connection::{ConnectionState, SrtConnection};
 use crate::srt_packet::sequence_less_than;
 use crate::time::Timestamp;
+
+impl BackupHistoryGap {
+    fn before_replay(wire_from: u32, oldest: u32, first: u32) -> Option<Self> {
+        (wire_from != first).then_some(Self {
+            wire_from,
+            newly_dropped: first.wrapping_sub(oldest) & SEQUENCE_MASK,
+        })
+    }
+}
 
 impl SrtGroup {
     /// Send one payload through the group per its [`GroupMode`]. Returns the
@@ -127,19 +136,39 @@ impl SrtGroup {
             return false;
         }
         let takes_over = self.backup_carrier.is_some_and(|id| id != member.id);
-        let replay = if takes_over {
-            self.backup_history.len()
+        if let Some(first) = self.backup_replay_start().filter(|_| takes_over) {
+            self.backup_replay_ready(
+                index,
+                first,
+                self.backup_history.len() + 1,
+                self.backup_history_gap,
+            )
         } else {
-            0
-        };
-        let sequence = self
-            .backup_history
+            self.backup_window_ready(index, self.next_send_sequence, 1)
+        }
+    }
+
+    /// Even without retained DATA, a prior unconfirmed drop must be
+    /// announced before the next carrier sends new DATA.
+    fn backup_replay_start(&self) -> Option<u32> {
+        self.backup_history
             .front()
-            .filter(|_| takes_over)
             .map(|&(sequence, _, _)| sequence)
-            .or(self.next_send_sequence);
-        (!takes_over || replay == 0 || !self.backup_history_gap)
-            && self.backup_window_ready(index, sequence, replay + 1)
+            .or(self.backup_history_gap.and(self.next_send_sequence))
+    }
+
+    fn backup_replay_ready(
+        &self,
+        index: usize,
+        first: u32,
+        packets: usize,
+        gap: Option<BackupHistoryGap>,
+    ) -> bool {
+        gap.is_none_or(|gap| {
+            self.members[index]
+                .connection
+                .peer_accepts_live_skip(gap.wire_from, first, packets)
+        }) && self.backup_window_ready(index, Some(first), packets)
     }
 
     fn backup_window_ready(&self, index: usize, sequence: Option<u32>, packets: usize) -> bool {
@@ -171,8 +200,8 @@ impl SrtGroup {
     }
 
     /// The group's send-side wake, separate from every physical SRT timer.
-    /// No submitted flight, missing history, or inadequate standby credit
-    /// needs a wake: normal RX or leg progress can make it actionable again.
+    /// No submitted flight, no retained payloads, or inadequate standby
+    /// credit needs a wake: normal RX or leg progress can make it actionable.
     #[must_use]
     pub fn next_backup_replay_deadline(&self) -> Option<Timestamp> {
         self.backup_replay_plan().map(|(_, _, deadline)| deadline)
@@ -201,7 +230,8 @@ impl SrtGroup {
     fn backup_replay_plan(&self) -> Option<(usize, usize, Timestamp)> {
         let &(front, _, _) = self.backup_history.front()?;
         let carrier = self.backup_carrier_index()?;
-        let sender = self.members[carrier].connection.sender_buffer()?;
+        let connection = &self.members[carrier].connection;
+        let sender = connection.sender_buffer()?;
         let deadline = self.backup_carrier_deadline(carrier)?;
         let target = self
             .first_active_index()
@@ -209,11 +239,18 @@ impl SrtGroup {
             .or_else(|| self.backup_standby_index())?;
         let oldest = sender.oldest_unacked_sequence();
         // The history is contiguous. Locate the unacknowledged suffix without
-        // walking or copying it on every transport-side deadline update.
-        let acked = (oldest.wrapping_sub(front) & SEQUENCE_MASK) as usize;
-        if acked >= self.backup_history.len()
-            || !self.backup_window_ready(target, Some(oldest), self.backup_history.len() - acked)
-        {
+        // walking or copying it on every transport-side deadline update. If
+        // the bound evicted the carrier's oldest packets, it is all of it.
+        let first = if sequence_less_than(oldest, front) {
+            front
+        } else {
+            oldest
+        };
+        let acked = (first.wrapping_sub(front) & SEQUENCE_MASK) as usize;
+        let retained = self.backup_history.len().saturating_sub(acked);
+        let confirmed = self.backup_confirmed_prefix(connection, oldest);
+        let gap = BackupHistoryGap::before_replay(confirmed, oldest, first);
+        if retained == 0 || !self.backup_replay_ready(target, first, retained, gap) {
             return None;
         }
         let deadline = deadline.max(self.backup_replay_retry_at);
@@ -270,7 +307,8 @@ impl SrtGroup {
 
     /// One Backup send. After a carrier stops hearing from its peer, or its
     /// window fills, a standby can take over by replaying the unacknowledged
-    /// flight before the new payload. Partial takeovers are refused.
+    /// flight before the new payload. Partial takeovers are refused, except
+    /// that live drop skips what the history bound evicted.
     fn send_backup(&mut self, payload: Bytes, now: Timestamp) -> Result<usize, Error> {
         let mut index = self
             .first_active_index()
@@ -345,7 +383,11 @@ impl SrtGroup {
     /// Prepare the member at `index` to carry the next Backup send: the
     /// previous carrier's still unacknowledged flight is replayed onto it,
     /// at the same sequences, when it takes over; otherwise it is aligned to
-    /// the group sequence.
+    /// the group sequence. If the history bound evicted the flight's oldest
+    /// packets, the takeover starts at the oldest retained one and the new
+    /// carrier gives up the rest as dropped (count, DROPREQ), as libsrt's
+    /// `sendBackupRexmit` skips what it cannot send; that needs a peer that
+    /// drops too-late packets, else the takeover is refused.
     fn take_over_backup_flight(
         &mut self,
         index: usize,
@@ -359,7 +401,7 @@ impl SrtGroup {
         if takes_over {
             self.trim_carrier_history();
         }
-        let Some(&(first, _, _)) = self.backup_history.front().filter(|_| takes_over) else {
+        let Some(first) = self.backup_replay_start().filter(|_| takes_over) else {
             return if self.next_send_sequence.is_some() {
                 self.align_member_sequence(member_id)
             } else {
@@ -369,16 +411,22 @@ impl SrtGroup {
         let refused =
             || Error::invalid_state("Backup failover cannot replay the unacknowledged interval");
         let packets = self.backup_history.len() + usize::from(live_payload_len.is_some());
-        if self.backup_history_gap || !self.backup_window_ready(index, Some(first), packets) {
+        let gap = self.backup_history_gap;
+        if !self.backup_replay_ready(index, first, packets, gap) {
             return Err(refused());
         }
-        self.preflight_backup_replay(index, first, packets, live_payload_len)?;
+        self.preflight_backup_replay(index, first, packets, live_payload_len, gap.is_some())?;
         let connection = &mut self.members[index].connection;
-        if connection.next_sequence_number() != Some(first) {
-            connection
-                .synchronize_send_sequence(first)
-                .map_err(|_| refused())?;
+        match gap {
+            Some(gap) => {
+                connection.skip_send_sequence(gap.wire_from, gap.newly_dropped, first, now)
+            }
+            None if connection.next_sequence_number() != Some(first) => {
+                connection.synchronize_send_sequence(first)
+            }
+            None => Ok(()),
         }
+        .map_err(|_| refused())?;
         for (sequence, payload, source_time) in &self.backup_history {
             connection
                 .send_shared_with_sequence_at(payload.clone(), *sequence, *source_time, now)
@@ -394,6 +442,7 @@ impl SrtGroup {
         first: u32,
         packets: usize,
         live_payload_len: Option<usize>,
+        dropreq: bool,
     ) -> Result<(), Error> {
         let connection = &self.members[index].connection;
         let limit = connection.effective_max_payload_size();
@@ -407,7 +456,7 @@ impl SrtGroup {
                 }
                 bytes += payload.len();
             }
-            if connection.can_admit_group_replay(first, packets, bytes) {
+            if connection.can_admit_group_replay(first, packets, bytes, dropreq) {
                 return Ok(());
             }
         }
@@ -427,6 +476,9 @@ impl SrtGroup {
 
     /// Keep a sent payload until its carrier's peer acknowledges it.
     fn record_backup_send(&mut self, index: usize, sequence: u32, payload: Bytes, now: Timestamp) {
+        if self.backup_carrier.is_none() {
+            self.backup_acknowledged = sequence;
+        }
         self.set_backup_carrier(index, now);
         if self.backup_history.len() >= MAX_BACKUP_HISTORY {
             self.backup_history.pop_front();
@@ -435,17 +487,14 @@ impl SrtGroup {
         self.trim_backup_history(index);
     }
 
-    /// Drop what the carrier at `index` has had acknowledged, and note
-    /// whether the history still reaches back to its oldest unacknowledged
-    /// sequence (the bound may have evicted older ones).
+    /// Retire replay payloads through the carrier's local send frontier.
+    /// Keep any dropped prefix live for the next peer until it is ACKed.
     fn trim_backup_history(&mut self, index: usize) {
-        let Some(oldest) = self.members[index]
-            .connection
-            .sender_buffer()
-            .map(|sender| sender.oldest_unacked_sequence())
-        else {
+        let connection = &self.members[index].connection;
+        let Some(sender) = connection.sender_buffer() else {
             return;
         };
+        let oldest = sender.oldest_unacked_sequence();
         while self
             .backup_history
             .front()
@@ -453,10 +502,23 @@ impl SrtGroup {
         {
             self.backup_history.pop_front();
         }
-        self.backup_history_gap = self
+        let first = self
             .backup_history
             .front()
-            .is_some_and(|&(front, _, _)| sequence_less_than(oldest, front));
+            .map_or(sender.next_sequence_number(), |&(sequence, _, _)| sequence);
+        self.backup_acknowledged = self.backup_confirmed_prefix(connection, oldest);
+        self.backup_history_gap =
+            BackupHistoryGap::before_replay(self.backup_acknowledged, oldest, first);
+    }
+
+    fn backup_confirmed_prefix(&self, connection: &SrtConnection, oldest: u32) -> u32 {
+        connection
+            .validated_peer_ack()
+            .filter(|&ack| {
+                sequence_less_than(self.backup_acknowledged, ack)
+                    && !sequence_less_than(oldest, ack)
+            })
+            .unwrap_or(self.backup_acknowledged)
     }
 
     fn sequence_for_send(&self, active: &[usize]) -> Result<u32, Error> {

@@ -203,6 +203,15 @@ impl SrtGroupMember {
     }
 }
 
+/// One contiguous Backup drop prefix, ending where replay starts.
+#[derive(Clone, Copy)]
+struct BackupHistoryGap {
+    /// First position not yet confirmed by a peer ACK.
+    wire_from: u32,
+    /// Positions the new carrier has to count as dropped for the first time.
+    newly_dropped: u32,
+}
+
 /// A bonded SRT group: a set of physical [`SrtGroupMember`] connections
 /// driven as one logical, deduplicated stream.
 ///
@@ -252,10 +261,12 @@ pub struct SrtGroup {
     /// A due, window-ready replay can still be refused by higher-level
     /// admission (e.g. a full output queue). Do not re-offer it on every wake.
     backup_replay_retry_at: Timestamp,
-    /// The carrier has unacknowledged packets older than the history holds
-    /// (the bound evicted them): a takeover would leave a hole, so it is
-    /// refused.
-    backup_history_gap: bool,
+    /// Cumulative group send prefix confirmed by validated wire ACKs on
+    /// its carriers, or the initial group send position before any ACK.
+    backup_acknowledged: u32,
+    /// Snapshot of the carrier's gap for takeover after it is detached.
+    /// Aligning a standby cursor to the group tail proves no peer progress.
+    backup_history_gap: Option<BackupHistoryGap>,
     /// Packets the receive side skipped because no member delivered them
     /// before a later sequence was released.
     skipped_receive_packets: u64,
@@ -266,7 +277,8 @@ pub const BACKUP_MIN_STABILITY_TIMEOUT_MICROS: u64 = 60_000;
 
 /// Most unacknowledged Backup sends kept for a takeover replay: half the
 /// output queue, so a replay plus its live traffic never overflows the new
-/// leg's queue (an overflow disconnects it).
+/// leg's queue (an overflow disconnects it). A takeover skips older
+/// unacknowledged sends as dropped, as live TLPKTDROP would.
 pub const MAX_BACKUP_HISTORY: usize = crate::srt_connection::MAX_OUTPUT_QUEUE_ACTIONS / 2;
 
 impl std::fmt::Debug for SrtGroup {
@@ -307,7 +319,8 @@ impl SrtGroup {
             backup_carrier: None,
             backup_carrier_started_at: Timestamp::default(),
             backup_replay_retry_at: Timestamp::default(),
-            backup_history_gap: false,
+            backup_acknowledged: 0,
+            backup_history_gap: None,
             skipped_receive_packets: 0,
         })
     }
@@ -524,6 +537,9 @@ impl SrtGroup {
             .iter()
             .position(|member| member.id == member_id)?;
         self.refresh_receive_epoch();
+        if self.backup_carrier == Some(member_id) {
+            self.trim_carrier_history();
+        }
         let mut member = self.members.remove(index);
         self.next_event_member = self
             .next_event_member

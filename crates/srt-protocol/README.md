@@ -63,7 +63,7 @@ use srt_proto::{
 let mut conn = SrtConnection::new_caller(ConnectionOptions {
     socket_id: 0x1000_0001,
     stream_id: Some("#!::r=live/stream1".into()),
-    ..Default::default() // tsbpd_delay=120ms, AES-128, flow window 8192 pkts
+    ..Default::default() // tsbpd_delay=120ms; no passphrase, so no encryption
 });
 conn.connect(Timestamp::from_micros(0))?;
 
@@ -95,6 +95,12 @@ loop {
     }
 }
 ```
+
+Adding a passphrase to default `ConnectionOptions` enables AES-256-GCM.
+For a legacy listener without compatible GCM support, explicitly set
+`cipher_mode: CipherMode::Ctr` and the peer's key length (for example,
+`key_length: KeyLength::Aes128`). Listeners accept the cipher and key length
+from the caller's KM request.
 
 srt-rs currently supports flow-control and receive windows up to 65,536
 packets. This is an implementation and resource limit, not an SRT wire-protocol

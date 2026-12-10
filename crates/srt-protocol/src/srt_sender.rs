@@ -758,6 +758,16 @@ impl SenderBuffer {
     pub fn note_dropreq_submitted(&mut self, first_seq: u32, last_seq: u32) {
         let mut sequence = first_seq & SEQUENCE_MASK;
         let last = last_seq & SEQUENCE_MASK;
+        // Only retained positions carry the flag. A range retired without a
+        // peer ACK, or skipped unsent by a group takeover, lies before
+        // `oldest_unacked`: step over it instead of walking it.
+        if sequence_less_than(sequence, self.oldest_unacked) {
+            if sequence_less_than(last, self.oldest_unacked) {
+                self.advance_justified_frontier();
+                return;
+            }
+            sequence = self.oldest_unacked;
+        }
         loop {
             if let Some(entry) = self.packets.get_mut(sequence) {
                 entry.drop_notified = true;
@@ -790,6 +800,23 @@ impl SenderBuffer {
         self.live_submitted_count = 0;
         self.justified_frontier = self.next_seq;
         self.pending_naks.clear();
+        true
+    }
+
+    /// Rebase an empty sender for Backup takeover. A peer can still NAK
+    /// `[wire_from, sequence_number)` until it ACKs the drop, but only
+    /// `newly_dropped` of those positions have not already been counted.
+    pub(crate) fn skip_to_sequence_number(
+        &mut self,
+        wire_from: u32,
+        newly_dropped: u32,
+        sequence_number: u32,
+    ) -> bool {
+        if !self.synchronize_next_sequence_number(sequence_number) {
+            return false;
+        }
+        self.peer_ack = wire_from & SEQUENCE_MASK;
+        self.total_dropped = self.total_dropped.saturating_add(u64::from(newly_dropped));
         true
     }
 

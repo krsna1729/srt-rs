@@ -115,13 +115,12 @@ impl EncryptionMode {
     /// Authentication-tag bytes a DATA packet carries.
     ///
     /// This is a property of the CIPHER MODE, not of the key length.
-    /// `EncryptionMode` selects AES-128/192/256 -- `Encryption::apply_to`
-    /// sets `key_length` and the passphrase and nothing else -- while the
-    /// protocol's `ConnectionOptions` default is `CipherMode::Ctr`, which
-    /// authenticates nothing and appends no tag. Charging `GCM_TAG_LEN` to
-    /// every encrypted cell added 16 bytes per packet that the
-    /// implementation never emits, inflating the MTU check, the SRT DATA
-    /// wire rate and the UDP/IP rate.
+    /// `EncryptionMode` selects AES-128/192/256, and `Encryption::apply_to`
+    /// pairs every key length with `CipherMode::Ctr`, which authenticates
+    /// nothing and appends no tag. Charging `GCM_TAG_LEN` to every
+    /// encrypted cell added 16 bytes per packet that the implementation
+    /// never emits, inflating the MTU check, the SRT DATA wire rate and the
+    /// UDP/IP rate.
     #[must_use]
     const fn tag_bytes(self, cipher: srt_proto::crypto::CipherMode) -> u64 {
         match (self, cipher) {
@@ -267,8 +266,8 @@ pub struct ProtocolEnvelope {
     /// 128/192/256-bit keys and says nothing about authentication.
     pub encryption: EncryptionMode,
     /// Cipher mode, which is what decides whether a DATA packet carries an
-    /// authentication tag. The protocol default is `Ctr`, which carries
-    /// none; srt-bench never selects `Gcm`.
+    /// authentication tag. `Encryption::apply_to` selects `Ctr`, which
+    /// carries none; srt-bench never selects `Gcm`.
     pub cipher_mode: srt_proto::crypto::CipherMode,
     /// Sender flow-control window (packets).
     pub flow_window_packets: u32,

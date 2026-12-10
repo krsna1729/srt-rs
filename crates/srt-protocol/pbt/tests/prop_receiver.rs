@@ -694,6 +694,8 @@ proptest! {
         prop_assert!(buf.receive(make_packet(initial, 0), now).is_none());
         let summary = buf.drop_range(first_drop, last_drop)?;
         prop_assert_eq!(summary.sequence_count, drop_len);
+        buf.drop_range(first_drop, last_drop)?;
+        prop_assert_eq!(buf.stats().total_dropped, u64::from(drop_len));
 
         let suffix = buf
             .receive(make_packet(next_received, 1), now)
@@ -827,6 +829,8 @@ proptest! {
         let last = first.wrapping_add(drop_len - 1) & SEQUENCE_MASK;
         let summary = buf.drop_range(first, last)?;
         prop_assert_eq!(summary.losses_removed, drop_len);
+        buf.drop_range(first, last)?;
+        prop_assert_eq!(buf.stats().total_dropped, u64::from(drop_len));
 
         let mut expected: Vec<u32> = (0..gap)
             .filter(|&offset| offset < drop_offset || offset >= drop_offset + drop_len)
@@ -970,6 +974,8 @@ proptest! {
         prop_assert_eq!(summary.sequence_count, drop_len);
         prop_assert_eq!(summary.packets_removed, drop_len);
         prop_assert_eq!(summary.losses_removed, 0);
+        buf.drop_range(first_seq, last_seq)?;
+        prop_assert_eq!(buf.stats().total_dropped, u64::from(drop_len));
 
         let mut delivered = Vec::new();
         while let Some(packet) = buf.pop_ready(now) {

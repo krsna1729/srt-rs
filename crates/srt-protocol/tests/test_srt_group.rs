@@ -674,8 +674,8 @@ fn fragmented_group_delivery_releases_already_pending_overlaps() {
 }
 
 #[test]
-fn backup_promotion_preserves_group_sequence() {
-    let (caller_a, _listener_a) = establish_pair();
+fn backup_promotion_preserves_sequence_without_replaying_acknowledged_data() {
+    let (caller_a, mut listener_a) = establish_pair();
     let (caller_b, _listener_b) = establish_pair();
     let mut group = SrtGroup::new(0x4000_0003, GroupMode::Backup).unwrap();
     group.add_member(1, 100, caller_a).unwrap();
@@ -688,13 +688,21 @@ fn backup_promotion_preserves_group_sequence() {
         .pop()
         .unwrap();
     assert_eq!(data_sequence(&primary_packet), 0);
-
-    assert!(group.mark_member_broken(1));
-    group.send(b"backup", ts(110_000)).unwrap();
-    let backup_packet = packets_from(group.member_mut(2).unwrap().connection_mut())
-        .pop()
+    listener_a
+        .feed_recv_buf(&primary_packet, ts(100_000))
         .unwrap();
-    assert_eq!(data_sequence(&backup_packet), 1);
+    listener_a.handle_timer(TimerId::Ack, ts(105_000)).unwrap();
+    transfer_to_group_member(&mut listener_a, &mut group, 1, ts(105_000));
+
+    assert!(group.remove_member(1));
+    group.send(b"backup", ts(110_000)).unwrap();
+    let packets = packets_from(group.member_mut(2).unwrap().connection_mut());
+    assert_eq!(
+        packets.len(),
+        1,
+        "no DROPREQ or replay for acknowledged DATA"
+    );
+    assert_eq!(data_sequence(&packets[0]), 1);
     assert_eq!(group.member(2).unwrap().state(), GroupMemberState::Active);
 }
 
@@ -777,23 +785,380 @@ fn backup_failover_replays_the_unacknowledged_prefix() {
 }
 
 /// An active flight longer than the replay history's bound has lost its
-/// oldest entries: a takeover could not replay them, so it is refused.
+/// oldest entries. With live drop negotiated, a takeover starts at the
+/// oldest retained send and gives up the evicted ones as TLPKTDROP gives up
+/// a too-late message: they count as dropped, one DROPREQ ahead of the
+/// replay tells the peer, and a later NAK into them gets another.
+/// The standby joins after eviction; the DROPREQ spans the sequence wrap.
 #[test]
-fn backup_failover_refuses_when_the_history_bound_dropped_part_of_the_flight() {
-    let (caller_a, _listener_a) = establish_pair();
-    let (caller_b, _listener_b) = establish_pair();
+fn backup_failover_skips_what_the_history_bound_evicted() {
+    const EVICTED: u32 = 3;
+    const MASK: u32 = 0x7fff_ffff;
+    const ISN: u32 = MASK - 1;
+    let history = u32::try_from(srt_proto::group::MAX_BACKUP_HISTORY).unwrap();
+    let sequence_at = |offset| (ISN + offset) & MASK;
+    let options = ConnectionOptions {
+        initial_seq: Some(ISN),
+        ..Default::default()
+    };
+    let (caller_a, _) = establish_pair_with_options(options.clone());
+    let (caller_b, mut listener_b) = establish_pair_with_options(options);
     let mut group = SrtGroup::new(0x4000_0023, GroupMode::Backup).unwrap();
     group.add_member(1, 100, caller_a).unwrap();
+
+    send_unacknowledged(&mut group, 1, history + EVICTED, b"unacknowledged");
     group.add_member(2, 1, caller_b).unwrap();
+    assert!(group.mark_member_broken(1));
+    assert!(group.can_send(), "readiness agrees with the takeover");
+    group.send(b"after", ts(100_000)).unwrap();
+
+    let takeover = packets_from(group.member_mut(2).unwrap().connection_mut());
+    let decoded: Vec<SrtPacket> = takeover
+        .iter()
+        .map(|packet| SrtPacket::decode(packet).unwrap())
+        .collect();
+    let Some(SrtPacket::Control(first)) = decoded.first() else {
+        panic!("the DROPREQ leads the replay");
+    };
+    assert_eq!(
+        dropreq_range(first),
+        Some((0, ISN, sequence_at(EVICTED - 1)))
+    );
+    let sequences: Vec<u32> = decoded
+        .iter()
+        .filter_map(|packet| match packet {
+            SrtPacket::Data(data) => Some(data.sequence_number),
+            SrtPacket::Control(_) => None,
+        })
+        .collect();
+    assert_eq!(
+        sequences,
+        (EVICTED..=history + EVICTED)
+            .map(sequence_at)
+            .collect::<Vec<_>>(),
+        "the replay resumes at the oldest retained send"
+    );
+    let stats = group
+        .member(2)
+        .unwrap()
+        .connection()
+        .sender_stats()
+        .unwrap();
+    assert_eq!(
+        (stats.total_dropped, stats.total_bytes_dropped),
+        (u64::from(EVICTED), 0),
+        "the evicted payloads are counted, their bytes are unknown"
+    );
+
+    // The peer retires the skipped range instead of reporting it lost.
+    feed_all(&mut listener_b, &takeover, ts(100_000));
+    let peer = listener_b.receiver_stats().unwrap();
+    assert_eq!(
+        (peer.total_dropped, peer.total_lost),
+        (u64::from(EVICTED), 0)
+    );
+
+    // Had that DROPREQ been lost, a NAK into the range gets it again.
+    let member = group.member_mut(2).unwrap().connection_mut();
+    let mut nak = ControlPacket::new(ControlType::Nak, 0, member.socket_id());
+    nak.control_info
+        .extend_from_slice(&(sequence_at(1) | 0x8000_0000).to_be_bytes());
+    nak.control_info
+        .extend_from_slice(&sequence_at(2).to_be_bytes());
+    let mut encoded = Vec::new();
+    nak.encode(&mut encoded)
+        .expect("packet fits configured datagram bound");
+    member.feed_recv_buf(&encoded, ts(101_000)).unwrap();
+    let retry = packets_from(member);
+    assert_eq!(dropreqs(&retry), vec![(0, sequence_at(1), sequence_at(2))]);
+    feed_all(&mut listener_b, &retry, ts(101_000));
+    assert_eq!(
+        listener_b.receiver_stats().unwrap().total_dropped,
+        u64::from(EVICTED),
+        "the NAK-triggered retry does not recount the original drop"
+    );
+
+    // A second takeover reannounces the first drop because the previous
+    // peer's ACK was lost, but counts only the newly evicted sequence.
+    let (caller_c, mut listener_c) = establish_pair_with_options(ConnectionOptions {
+        initial_seq: Some(ISN),
+        ..Default::default()
+    });
+    group.add_member(3, 1, caller_c).unwrap();
+    assert!(group.mark_member_broken(2));
+    group.send(b"next carrier", ts(102_000)).unwrap();
+    let next = group.member_mut(3).unwrap().connection_mut();
+    let packets = packets_from(next);
+    let SrtPacket::Control(drop) = SrtPacket::decode(&packets[0]).unwrap() else {
+        panic!("the next carrier reports its own gap before replay");
+    };
+    assert_eq!(dropreq_range(&drop), Some((0, ISN, sequence_at(EVICTED))));
+    assert_eq!(next.sender_stats().unwrap().total_dropped, 1);
+    feed_all(&mut listener_c, &packets, ts(102_000));
+    let stats = listener_c.receiver_stats().unwrap();
+    assert_eq!(stats.total_dropped, u64::from(EVICTED + 1));
+    assert_eq!(stats.total_received, u64::from(history + 1));
+    assert_eq!(stats.total_lost, 0);
+}
+
+/// Without live drop (the file transmission API negotiates no TLPKTDROP)
+/// nothing would ever give up the evicted packets, so a standby joining after
+/// eviction must refuse takeover despite its cursor being at the group tail.
+#[test]
+fn backup_failover_without_live_drop_refuses_a_history_gap() {
+    let options = ConnectionOptions {
+        congestion_control: "file".to_owned(),
+        ..Default::default()
+    };
+    let (caller_a, _listener_a) = establish_pair_with_options(options.clone());
+    let (caller_b, _listener_b) = establish_pair_with_options(options);
+    let mut group = SrtGroup::new(0x4000_0024, GroupMode::Backup).unwrap();
+    group.add_member(1, 100, caller_a).unwrap();
 
     for _ in 0..=srt_proto::group::MAX_BACKUP_HISTORY {
         group.send(b"unacknowledged", ts(100_000)).unwrap();
         let _lost = packets_from(group.member_mut(1).unwrap().connection_mut());
     }
+    group.add_member(2, 1, caller_b).unwrap();
     assert!(group.mark_member_broken(1));
+    assert!(!group.can_send());
     let error = group.send(b"after", ts(100_000)).unwrap_err();
     assert!(error.to_string().contains("cannot replay"), "{error}");
     assert!(data_sequences(group.member_mut(2).unwrap().connection_mut()).is_empty());
+}
+
+/// The standby can hold every replayed packet, but its receive window
+/// cannot accept the first replayed DATA if the DROPREQ is lost.
+#[test]
+fn backup_failover_refuses_a_skip_outside_the_standby_window() {
+    let history = u32::try_from(srt_proto::group::MAX_BACKUP_HISTORY).unwrap();
+    let standby_window = history + 1;
+    let flight = history + standby_window;
+    let (primary, _) = establish_pair_with_options(ConnectionOptions {
+        flow_window_packets: flight,
+        ..Default::default()
+    });
+    let (standby, _) = establish_pair_with_options(ConnectionOptions {
+        flow_window_packets: standby_window,
+        ..Default::default()
+    });
+    let mut group = SrtGroup::new(0x4000_0025, GroupMode::Backup).unwrap();
+    group.add_member(1, 100, primary).unwrap();
+    group.add_member(2, 1, standby).unwrap();
+    for _ in 0..flight {
+        group.send(b"unacknowledged", ts(100_000)).unwrap();
+        let _lost = packets_from(group.member_mut(1).unwrap().connection_mut());
+    }
+    let _handshake_tail = packets_from(group.member_mut(2).unwrap().connection_mut());
+    assert!(group.mark_member_broken(1));
+    assert!(!group.can_send());
+    assert!(group.send(b"after", ts(100_000)).is_err());
+    assert!(packets_from(group.member_mut(2).unwrap().connection_mut()).is_empty());
+}
+
+/// A locally abandoned prefix must still fit the next peer's receive
+/// window until a peer acknowledges it. The middle carrier's entire burst
+/// is lost, so the third peer starts with no knowledge of that prefix.
+#[test]
+fn backup_second_takeover_checks_the_entire_unacknowledged_skip() {
+    let history = u32::try_from(srt_proto::group::MAX_BACKUP_HISTORY).unwrap();
+    let narrow = history + 1;
+    let flight = history + narrow;
+    let wide = flight + 2;
+    let pair = |window| {
+        establish_pair_with_options(ConnectionOptions {
+            flow_window_packets: window,
+            receive_buffer_packets: window,
+            ..Default::default()
+        })
+    };
+    for window in [narrow, wide] {
+        let (primary, _) = pair(wide);
+        let (standby, _) = pair(wide);
+        let (third, mut peer) = pair(window);
+        let mut group = SrtGroup::new(0x4000_0026, GroupMode::Backup).unwrap();
+        group.add_member(1, 100, primary).unwrap();
+        group.add_member(2, 2, standby).unwrap();
+        send_unacknowledged(&mut group, 1, flight, b"flight");
+        assert!(group.mark_member_broken(1));
+        group.send(b"second", ts(110_000)).unwrap();
+        let _lost = packets_from(group.member_mut(2).unwrap().connection_mut());
+        group.add_member(3, 1, third).unwrap();
+        let _handshake_tail = packets_from(group.member_mut(3).unwrap().connection_mut());
+        assert!(group.mark_member_broken(2));
+
+        let ready = group.can_send();
+        let result = group.send(b"third", ts(120_000));
+        let third = group.member_mut(3).unwrap().connection_mut();
+        let packets = packets_from(third);
+        if window == narrow {
+            assert!(!ready, "the unconfirmed prefix exceeds third-leg credit");
+            assert!(result.is_err());
+            assert!(packets.is_empty());
+        } else {
+            assert!(ready);
+            assert_eq!(result.unwrap(), 1);
+            assert_eq!(third.sender_stats().unwrap().total_dropped, 1);
+            feed_all(&mut peer, &packets, ts(120_000));
+            assert!(
+                received_payload(&mut peer, b"third"),
+                "the new payload reaches the third peer"
+            );
+            let stats = peer.receiver_stats().unwrap();
+            assert_eq!(stats.total_dropped, u64::from(narrow + 1));
+            assert_eq!(stats.total_received, u64::from(history + 1));
+            assert_eq!(stats.total_lost, 0);
+        }
+    }
+}
+
+#[test]
+fn backup_reverse_receive_expiry_is_not_a_peer_ack() {
+    let history = u32::try_from(srt_proto::group::MAX_BACKUP_HISTORY).unwrap();
+    let (primary, mut primary_peer) = establish_pair();
+    let (standby, mut standby_peer) = establish_pair();
+    let mut group = SrtGroup::new(0x4000_0027, GroupMode::Backup).unwrap();
+    group.add_member(1, 100, primary).unwrap();
+    group.add_member(2, 1, standby).unwrap();
+    for _ in 0..history + 3 {
+        group.send(b"outbound", ts(100_000)).unwrap();
+        let _lost = packets_from(group.member_mut(1).unwrap().connection_mut());
+    }
+
+    // No outbound DATA reached the peer. Independently, reverse DATA 0–2
+    // is lost and reverse DATA 3 arrives. Expiry locally retires overlapping
+    // positions from the outbound sender without proving receipt.
+    for _ in 0..4 {
+        primary_peer.send(b"reverse", ts(101_000)).unwrap();
+    }
+    let reverse = packets_from(&mut primary_peer);
+    let active = group.member_mut(1).unwrap().connection_mut();
+    active
+        .feed_recv_buf(reverse.last().unwrap(), ts(101_000))
+        .unwrap();
+    active.handle_timer(TimerId::Ack, ts(110_000)).unwrap();
+    assert_eq!(active.receiver_stats().unwrap().total_dropped, 3);
+    assert_eq!(
+        active.sender_stats().unwrap().packets_in_buffer,
+        history + 1
+    );
+
+    assert!(group.mark_member_broken(1));
+    group.send(b"after", ts(111_000)).unwrap();
+    let takeover = packets_from(group.member_mut(2).unwrap().connection_mut());
+    feed_all(&mut standby_peer, &takeover, ts(111_000));
+    let stats = standby_peer.receiver_stats().unwrap();
+    assert_eq!((stats.total_dropped, stats.total_lost), (3, 0));
+    assert_eq!(stats.total_received, u64::from(history + 1));
+}
+
+#[test]
+fn backup_old_carrier_ack_does_not_prove_the_standby_receive_base() {
+    let history = u32::try_from(srt_proto::group::MAX_BACKUP_HISTORY).unwrap();
+    let narrow = history + 1;
+    let flight = history + narrow + 1;
+    let (primary, mut primary_peer) = establish_pair_with_options(ConnectionOptions {
+        flow_window_packets: flight,
+        receive_buffer_packets: flight,
+        ..Default::default()
+    });
+    let narrow_options = ConnectionOptions {
+        flow_window_packets: narrow,
+        receive_buffer_packets: narrow,
+        ..Default::default()
+    };
+    let (standby, _) = establish_pair_with_options(narrow_options.clone());
+    let mut group = SrtGroup::new(0x4000_0028, GroupMode::Backup).unwrap();
+    group.add_member(1, 100, primary).unwrap();
+    group.add_member(2, 2, standby).unwrap();
+    for sequence in 0..flight {
+        group.send(b"outbound", ts(100_000)).unwrap();
+        let outgoing = packets_from(group.member_mut(1).unwrap().connection_mut());
+        if sequence < narrow {
+            feed_all(&mut primary_peer, &outgoing, ts(100_000));
+            while primary_peer.poll_event().is_some() {}
+        }
+    }
+    primary_peer
+        .handle_timer(TimerId::Ack, ts(105_000))
+        .unwrap();
+    transfer_to_group_member(&mut primary_peer, &mut group, 1, ts(105_000));
+    let primary = group.member(1).unwrap().connection();
+    assert_eq!(
+        primary.sender_stats().unwrap().packets_in_buffer,
+        history + 1
+    );
+
+    let _handshake_tail = packets_from(group.member_mut(2).unwrap().connection_mut());
+    assert!(group.mark_member_broken(1));
+    assert!(
+        !group.can_send(),
+        "the first replay is beyond the standby window"
+    );
+    assert!(group.send(b"after", ts(110_000)).is_err());
+    assert!(packets_from(group.member_mut(2).unwrap().connection_mut()).is_empty());
+
+    // An otherwise identical leg negotiated the higher ISN on the wire.
+    // Its actual receiver can fit the one missing packet and the replay.
+    let (fitting, mut peer) = establish_pair_with_options(ConnectionOptions {
+        initial_seq: Some(narrow),
+        ..narrow_options
+    });
+    group.add_member(3, 1, fitting).unwrap();
+    let _handshake_tail = packets_from(group.member_mut(3).unwrap().connection_mut());
+    assert!(group.mark_member_broken(2));
+    assert!(group.can_send());
+    group.send(b"after", ts(110_000)).unwrap();
+    let takeover = packets_from(group.member_mut(3).unwrap().connection_mut());
+    feed_all(&mut peer, &takeover, ts(110_000));
+    let stats = peer.receiver_stats().unwrap();
+    assert_eq!((stats.total_dropped, stats.total_lost), (1, 0));
+    assert_eq!(stats.total_received, u64::from(history + 1));
+    assert!(received_payload(&mut peer, b"after"));
+}
+
+/// Send `count` group payloads whose packets the member's peer never sees.
+fn send_unacknowledged(group: &mut SrtGroup, member_id: u32, count: u32, payload: &[u8]) {
+    for _ in 0..count {
+        group.send(payload, ts(100_000)).unwrap();
+        let _lost = packets_from(group.member_mut(member_id).unwrap().connection_mut());
+    }
+}
+
+fn feed_all(peer: &mut SrtConnection, packets: &[Vec<u8>], now: Timestamp) {
+    for packet in packets {
+        peer.feed_recv_buf(packet, now).unwrap();
+    }
+}
+
+/// Drain the peer's events; whether one delivered `expected`.
+fn received_payload(peer: &mut SrtConnection, expected: &[u8]) -> bool {
+    let events: Vec<_> = std::iter::from_fn(|| peer.poll_event()).collect();
+    events.into_iter().any(|event| {
+        matches!(
+            event,
+            srt_proto::ConnectionEvent::DataReceived { payload, .. } if payload.eq(expected)
+        )
+    })
+}
+
+fn dropreqs(packets: &[Vec<u8>]) -> Vec<(u32, u32, u32)> {
+    packets
+        .iter()
+        .filter_map(|packet| match SrtPacket::decode(packet) {
+            Ok(SrtPacket::Control(control)) => dropreq_range(&control),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `(message number, first, last)` of a DROPREQ.
+fn dropreq_range(control: &ControlPacket) -> Option<(u32, u32, u32)> {
+    (control.control_type == ControlType::DropReq).then(|| {
+        let word =
+            |at: usize| u32::from_be_bytes(control.control_info[at..at + 4].try_into().unwrap());
+        (control.type_specific_info, word(0), word(4))
+    })
 }
 
 /// A Backup active that holds unacknowledged data and hears nothing from its

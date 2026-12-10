@@ -44,6 +44,9 @@ fn connection_options(passphrase: Option<&str>) -> ConnectionOptions {
         passphrase: passphrase.map(str::to_string),
         crypto_salt: passphrase.map(|_| [0x11u8; 16]),
         crypto_sek: passphrase.map(|_| vec![0x22u8; 16]),
+        // The "aes128" scenario keeps measuring AES-128-CTR.
+        key_length: srt_proto::crypto::KeyLength::Aes128,
+        cipher_mode: srt_proto::crypto::CipherMode::Ctr,
         ..Default::default()
     }
 }

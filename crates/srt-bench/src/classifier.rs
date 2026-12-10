@@ -384,11 +384,10 @@ fn protocol_from_cli(
     };
     let encryption = parse_encryption(value(cli, cell, &["encryption"]).unwrap_or("plain"))?;
     // srt-bench's `--encryption` selects a KEY LENGTH; `Encryption::apply_to`
-    // sets `key_length` and the passphrase and never touches the cipher mode,
-    // so a bench connection uses the protocol default `CipherMode::Ctr` and
-    // carries no authentication tag. `--cipher-mode` exists so a deployment
-    // that does negotiate GCM can be classified, but it must not be inferred
-    // from the key length.
+    // sets `key_length`, the passphrase and `CipherMode::Ctr`, so a bench
+    // connection carries no authentication tag. `--cipher-mode` exists so a
+    // deployment that does negotiate GCM can be classified, but it must not
+    // be inferred from the key length.
     let cipher_mode = match value(cli, cell, &["cipher-mode"]).unwrap_or("ctr") {
         "ctr" => srt_proto::crypto::CipherMode::Ctr,
         "gcm" => srt_proto::crypto::CipherMode::Gcm,

@@ -12,7 +12,7 @@
 //! isolated C throughput floor in `test/native/srt-scaling/`.
 
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use srt_proto::crypto::CipherMode;
+use srt_proto::crypto::{CipherMode, KeyLength};
 use srt_proto::{
     ConnectionOptions, ConnectionOutput, ConnectionState, SrtConnection, TimerId, Timestamp,
 };
@@ -67,6 +67,7 @@ fn connection_options_with_mode(
         passphrase: passphrase.map(str::to_string),
         crypto_salt: passphrase.map(|_| [0x11u8; 16]),
         crypto_sek: passphrase.map(|_| vec![0x22u8; 16]),
+        key_length: KeyLength::Aes128,
         cipher_mode,
         ..Default::default()
     }
