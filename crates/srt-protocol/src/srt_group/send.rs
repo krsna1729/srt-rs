@@ -9,17 +9,15 @@ use super::{
     MAX_BACKUP_HISTORY, SEQUENCE_MASK, SrtGroup,
 };
 use crate::error::Error;
-use crate::srt_connection::ConnectionState;
+use crate::srt_connection::{ConnectionState, SrtConnection};
 use crate::srt_packet::sequence_less_than;
-use crate::srt_sender::SenderBuffer;
 use crate::time::Timestamp;
 
 impl BackupHistoryGap {
-    fn before_replay(sender: &SenderBuffer, first: u32) -> Option<Self> {
-        let wire_from = sender.peer_ack_sequence();
-        (wire_from != first).then(|| Self {
+    fn before_replay(wire_from: u32, oldest: u32, first: u32) -> Option<Self> {
+        (wire_from != first).then_some(Self {
             wire_from,
-            newly_dropped: first.wrapping_sub(sender.oldest_unacked_sequence()) & SEQUENCE_MASK,
+            newly_dropped: first.wrapping_sub(oldest) & SEQUENCE_MASK,
         })
     }
 }
@@ -167,10 +165,9 @@ impl SrtGroup {
         gap: Option<BackupHistoryGap>,
     ) -> bool {
         gap.is_none_or(|gap| {
-            let skipped = first.wrapping_sub(gap.wire_from) & SEQUENCE_MASK;
             self.members[index]
                 .connection
-                .peer_accepts_live_skip(skipped)
+                .peer_accepts_live_skip(gap.wire_from, first, packets)
         }) && self.backup_window_ready(index, Some(first), packets)
     }
 
@@ -233,7 +230,8 @@ impl SrtGroup {
     fn backup_replay_plan(&self) -> Option<(usize, usize, Timestamp)> {
         let &(front, _, _) = self.backup_history.front()?;
         let carrier = self.backup_carrier_index()?;
-        let sender = self.members[carrier].connection.sender_buffer()?;
+        let connection = &self.members[carrier].connection;
+        let sender = connection.sender_buffer()?;
         let deadline = self.backup_carrier_deadline(carrier)?;
         let target = self
             .first_active_index()
@@ -250,7 +248,8 @@ impl SrtGroup {
         };
         let acked = (first.wrapping_sub(front) & SEQUENCE_MASK) as usize;
         let retained = self.backup_history.len().saturating_sub(acked);
-        let gap = BackupHistoryGap::before_replay(sender, first);
+        let confirmed = self.backup_confirmed_prefix(connection, oldest);
+        let gap = BackupHistoryGap::before_replay(confirmed, oldest, first);
         if retained == 0 || !self.backup_replay_ready(target, first, retained, gap) {
             return None;
         }
@@ -477,6 +476,9 @@ impl SrtGroup {
 
     /// Keep a sent payload until its carrier's peer acknowledges it.
     fn record_backup_send(&mut self, index: usize, sequence: u32, payload: Bytes, now: Timestamp) {
+        if self.backup_carrier.is_none() {
+            self.backup_acknowledged = sequence;
+        }
         self.set_backup_carrier(index, now);
         if self.backup_history.len() >= MAX_BACKUP_HISTORY {
             self.backup_history.pop_front();
@@ -488,7 +490,8 @@ impl SrtGroup {
     /// Retire replay payloads through the carrier's local send frontier.
     /// Keep any dropped prefix live for the next peer until it is ACKed.
     fn trim_backup_history(&mut self, index: usize) {
-        let Some(sender) = self.members[index].connection.sender_buffer() else {
+        let connection = &self.members[index].connection;
+        let Some(sender) = connection.sender_buffer() else {
             return;
         };
         let oldest = sender.oldest_unacked_sequence();
@@ -503,7 +506,19 @@ impl SrtGroup {
             .backup_history
             .front()
             .map_or(sender.next_sequence_number(), |&(sequence, _, _)| sequence);
-        self.backup_history_gap = BackupHistoryGap::before_replay(sender, first);
+        self.backup_acknowledged = self.backup_confirmed_prefix(connection, oldest);
+        self.backup_history_gap =
+            BackupHistoryGap::before_replay(self.backup_acknowledged, oldest, first);
+    }
+
+    fn backup_confirmed_prefix(&self, connection: &SrtConnection, oldest: u32) -> u32 {
+        connection
+            .validated_peer_ack()
+            .filter(|&ack| {
+                sequence_less_than(self.backup_acknowledged, ack)
+                    && !sequence_less_than(oldest, ack)
+            })
+            .unwrap_or(self.backup_acknowledged)
     }
 
     fn sequence_for_send(&self, active: &[usize]) -> Result<u32, Error> {

@@ -261,6 +261,9 @@ pub struct SrtGroup {
     /// A due, window-ready replay can still be refused by higher-level
     /// admission (e.g. a full output queue). Do not re-offer it on every wake.
     backup_replay_retry_at: Timestamp,
+    /// Cumulative group send prefix confirmed by validated wire ACKs on
+    /// its carriers, or the initial group send position before any ACK.
+    backup_acknowledged: u32,
     /// Snapshot of the carrier's gap for takeover after it is detached.
     /// Aligning a standby cursor to the group tail proves no peer progress.
     backup_history_gap: Option<BackupHistoryGap>,
@@ -316,6 +319,7 @@ impl SrtGroup {
             backup_carrier: None,
             backup_carrier_started_at: Timestamp::default(),
             backup_replay_retry_at: Timestamp::default(),
+            backup_acknowledged: 0,
             backup_history_gap: None,
             skipped_receive_packets: 0,
         })

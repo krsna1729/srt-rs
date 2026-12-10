@@ -837,6 +837,9 @@ pub struct SrtConnection {
     initial_seq: u32,
     /// Peer handshake ISN, retained even after the receive cursor advances.
     peer_initial_seq: Option<u32>,
+    /// Cumulative evidence from this leg's validated wire ACKs, never from
+    /// sender reconciliation or group sequence alignment.
+    validated_peer_ack: Option<u32>,
 
     /// Encryption context.
     /// Boxed: only encrypted sessions pay the context and expanded key
@@ -1459,6 +1462,7 @@ impl SrtConnection {
             syn_cookie: 0,
             initial_seq,
             peer_initial_seq: None,
+            validated_peer_ack: None,
             crypto: None,
             km_control: None,
             sender: None,
@@ -1525,6 +1529,7 @@ impl SrtConnection {
             syn_cookie: 0,
             initial_seq,
             peer_initial_seq: None,
+            validated_peer_ack: None,
             crypto: None,
             km_control: None,
             sender: None,
@@ -1961,6 +1966,7 @@ impl SrtConnection {
     /// data via `set_pacing_demand`.
     fn init_buffers(&mut self, now: Timestamp, peer_initial_seq: u32, tsbpd_time_base: i64) {
         self.peer_initial_seq = Some(peer_initial_seq & 0x7FFF_FFFF);
+        self.validated_peer_ack = None;
         let negotiated_window = self.negotiated_flow_window();
         let mut sender = SenderBuffer::new_with_encryption_overhead(
             self.initial_seq,
@@ -4861,6 +4867,7 @@ impl SrtConnection {
                 "ACK names sequence {ack_seq}, beyond this sender's peer-justified frontier"
             )));
         }
+        self.record_validated_peer_ack(ack_seq);
 
         // 送信バッファから ACK されたパケットを削除
         let mut ack_progressed = false;
@@ -4960,6 +4967,22 @@ impl SrtConnection {
         }
 
         Ok(())
+    }
+
+    fn record_validated_peer_ack(&mut self, sequence: u32) {
+        if sequence_less_than(self.peer_receive_base(), sequence) {
+            self.validated_peer_ack = Some(sequence);
+        }
+    }
+
+    pub(crate) fn validated_peer_ack(&self) -> Option<u32> {
+        self.validated_peer_ack
+    }
+
+    /// The peer starts receiving at our on-wire handshake ISN. A later
+    /// cumulative ACK on this leg can prove progress from that position.
+    fn peer_receive_base(&self) -> u32 {
+        self.validated_peer_ack.unwrap_or(self.initial_seq)
     }
 
     /// Handle a peer NAK. Returns whether the report proved peer activity:
@@ -5733,11 +5756,19 @@ impl SrtConnection {
         self.negotiated_feature(srt_flags::TLPKTDROP, srt_flags::TLPKTDROP)
     }
 
-    /// A live skip must fit the peer's negotiated receive window. Leave
-    /// room for the first DATA so it can expose the gap if the DROPREQ is
-    /// lost, and require negotiated late drop so the peer can retire it.
-    pub(crate) fn peer_accepts_live_skip(&self, packets: u32) -> bool {
-        packets < self.negotiated_flow_window()
+    /// Check a gapped Backup replay against this leg's receive evidence.
+    /// DATA must be reachable even if the DROPREQ is lost. If the request
+    /// starts beyond this leg's proven base, it leaves a hole before it,
+    /// so the whole replay must fit without advancing the window.
+    pub(crate) fn peer_accepts_live_skip(&self, from: u32, first: u32, packets: usize) -> bool {
+        const MASK: u32 = 0x7fff_ffff;
+        let window = self.negotiated_flow_window();
+        let drop_len = first.wrapping_sub(from) & MASK;
+        let offset = first.wrapping_sub(self.peer_receive_base()) & MASK;
+        let replay_offset = if offset > drop_len { offset } else { 0 };
+        drop_len < window
+            && offset < window
+            && packets <= window.saturating_sub(replay_offset) as usize
             && self.negotiated_feature(srt_flags::TSBPDSND, srt_flags::TSBPDRCV)
             && self.tlpktdrop_enabled()
     }

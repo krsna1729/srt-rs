@@ -1291,11 +1291,6 @@ impl SenderBuffer {
         self.oldest_unacked
     }
 
-    /// Cumulative peer ACK position, excluding local drop retirement.
-    pub(crate) fn peer_ack_sequence(&self) -> u32 {
-        self.peer_ack
-    }
-
     /// Current base timeout from the peer's most recent compatible ACK
     /// feedback.
     #[must_use]

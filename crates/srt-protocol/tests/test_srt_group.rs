@@ -806,10 +806,7 @@ fn backup_failover_skips_what_the_history_bound_evicted() {
     let mut group = SrtGroup::new(0x4000_0023, GroupMode::Backup).unwrap();
     group.add_member(1, 100, caller_a).unwrap();
 
-    for _ in 0..history + EVICTED {
-        group.send(b"unacknowledged", ts(100_000)).unwrap();
-        let _lost = packets_from(group.member_mut(1).unwrap().connection_mut());
-    }
+    send_unacknowledged(&mut group, 1, history + EVICTED, b"unacknowledged");
     group.add_member(2, 1, caller_b).unwrap();
     assert!(group.mark_member_broken(1));
     assert!(group.can_send(), "readiness agrees with the takeover");
@@ -854,9 +851,7 @@ fn backup_failover_skips_what_the_history_bound_evicted() {
     );
 
     // The peer retires the skipped range instead of reporting it lost.
-    for packet in &takeover {
-        listener_b.feed_recv_buf(packet, ts(100_000)).unwrap();
-    }
+    feed_all(&mut listener_b, &takeover, ts(100_000));
     let peer = listener_b.receiver_stats().unwrap();
     assert_eq!(
         (peer.total_dropped, peer.total_lost),
@@ -875,17 +870,8 @@ fn backup_failover_skips_what_the_history_bound_evicted() {
         .expect("packet fits configured datagram bound");
     member.feed_recv_buf(&encoded, ts(101_000)).unwrap();
     let retry = packets_from(member);
-    let answers: Vec<_> = retry
-        .iter()
-        .filter_map(|packet| match SrtPacket::decode(packet) {
-            Ok(SrtPacket::Control(control)) => dropreq_range(&control),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(answers, vec![(0, sequence_at(1), sequence_at(2))]);
-    for packet in retry {
-        listener_b.feed_recv_buf(&packet, ts(101_000)).unwrap();
-    }
+    assert_eq!(dropreqs(&retry), vec![(0, sequence_at(1), sequence_at(2))]);
+    feed_all(&mut listener_b, &retry, ts(101_000));
     assert_eq!(
         listener_b.receiver_stats().unwrap().total_dropped,
         u64::from(EVICTED),
@@ -908,9 +894,7 @@ fn backup_failover_skips_what_the_history_bound_evicted() {
     };
     assert_eq!(dropreq_range(&drop), Some((0, ISN, sequence_at(EVICTED))));
     assert_eq!(next.sender_stats().unwrap().total_dropped, 1);
-    for packet in &packets {
-        listener_c.feed_recv_buf(packet, ts(102_000)).unwrap();
-    }
+    feed_all(&mut listener_c, &packets, ts(102_000));
     let stats = listener_c.receiver_stats().unwrap();
     assert_eq!(stats.total_dropped, u64::from(EVICTED + 1));
     assert_eq!(stats.total_received, u64::from(history + 1));
@@ -995,10 +979,7 @@ fn backup_second_takeover_checks_the_entire_unacknowledged_skip() {
         let mut group = SrtGroup::new(0x4000_0026, GroupMode::Backup).unwrap();
         group.add_member(1, 100, primary).unwrap();
         group.add_member(2, 2, standby).unwrap();
-        for _ in 0..flight {
-            group.send(b"flight", ts(100_000)).unwrap();
-            let _lost = packets_from(group.member_mut(1).unwrap().connection_mut());
-        }
+        send_unacknowledged(&mut group, 1, flight, b"flight");
         assert!(group.mark_member_broken(1));
         group.send(b"second", ts(110_000)).unwrap();
         let _lost = packets_from(group.member_mut(2).unwrap().connection_mut());
@@ -1018,24 +999,157 @@ fn backup_second_takeover_checks_the_entire_unacknowledged_skip() {
             assert!(ready);
             assert_eq!(result.unwrap(), 1);
             assert_eq!(third.sender_stats().unwrap().total_dropped, 1);
-            let mut delivered_live = false;
-            for packet in &packets {
-                peer.feed_recv_buf(packet, ts(120_000)).unwrap();
-                delivered_live |= std::iter::from_fn(|| peer.poll_event()).any(|event| {
-                    matches!(
-                        event,
-                        srt_proto::ConnectionEvent::DataReceived { payload, .. }
-                            if payload.eq(&b"third"[..])
-                    )
-                });
-            }
-            assert!(delivered_live, "the new payload reaches the third peer");
+            feed_all(&mut peer, &packets, ts(120_000));
+            assert!(
+                received_payload(&mut peer, b"third"),
+                "the new payload reaches the third peer"
+            );
             let stats = peer.receiver_stats().unwrap();
             assert_eq!(stats.total_dropped, u64::from(narrow + 1));
             assert_eq!(stats.total_received, u64::from(history + 1));
             assert_eq!(stats.total_lost, 0);
         }
     }
+}
+
+#[test]
+fn backup_reverse_receive_expiry_is_not_a_peer_ack() {
+    let history = u32::try_from(srt_proto::group::MAX_BACKUP_HISTORY).unwrap();
+    let (primary, mut primary_peer) = establish_pair();
+    let (standby, mut standby_peer) = establish_pair();
+    let mut group = SrtGroup::new(0x4000_0027, GroupMode::Backup).unwrap();
+    group.add_member(1, 100, primary).unwrap();
+    group.add_member(2, 1, standby).unwrap();
+    for _ in 0..history + 3 {
+        group.send(b"outbound", ts(100_000)).unwrap();
+        let _lost = packets_from(group.member_mut(1).unwrap().connection_mut());
+    }
+
+    // No outbound DATA reached the peer. Independently, reverse DATA 0–2
+    // is lost and reverse DATA 3 arrives. Expiry locally retires overlapping
+    // positions from the outbound sender without proving receipt.
+    for _ in 0..4 {
+        primary_peer.send(b"reverse", ts(101_000)).unwrap();
+    }
+    let reverse = packets_from(&mut primary_peer);
+    let active = group.member_mut(1).unwrap().connection_mut();
+    active
+        .feed_recv_buf(reverse.last().unwrap(), ts(101_000))
+        .unwrap();
+    active.handle_timer(TimerId::Ack, ts(110_000)).unwrap();
+    assert_eq!(active.receiver_stats().unwrap().total_dropped, 3);
+    assert_eq!(
+        active.sender_stats().unwrap().packets_in_buffer,
+        history + 1
+    );
+
+    assert!(group.mark_member_broken(1));
+    group.send(b"after", ts(111_000)).unwrap();
+    let takeover = packets_from(group.member_mut(2).unwrap().connection_mut());
+    feed_all(&mut standby_peer, &takeover, ts(111_000));
+    let stats = standby_peer.receiver_stats().unwrap();
+    assert_eq!((stats.total_dropped, stats.total_lost), (3, 0));
+    assert_eq!(stats.total_received, u64::from(history + 1));
+}
+
+#[test]
+fn backup_old_carrier_ack_does_not_prove_the_standby_receive_base() {
+    let history = u32::try_from(srt_proto::group::MAX_BACKUP_HISTORY).unwrap();
+    let narrow = history + 1;
+    let flight = history + narrow + 1;
+    let (primary, mut primary_peer) = establish_pair_with_options(ConnectionOptions {
+        flow_window_packets: flight,
+        receive_buffer_packets: flight,
+        ..Default::default()
+    });
+    let narrow_options = ConnectionOptions {
+        flow_window_packets: narrow,
+        receive_buffer_packets: narrow,
+        ..Default::default()
+    };
+    let (standby, _) = establish_pair_with_options(narrow_options.clone());
+    let mut group = SrtGroup::new(0x4000_0028, GroupMode::Backup).unwrap();
+    group.add_member(1, 100, primary).unwrap();
+    group.add_member(2, 2, standby).unwrap();
+    for sequence in 0..flight {
+        group.send(b"outbound", ts(100_000)).unwrap();
+        let outgoing = packets_from(group.member_mut(1).unwrap().connection_mut());
+        if sequence < narrow {
+            feed_all(&mut primary_peer, &outgoing, ts(100_000));
+            while primary_peer.poll_event().is_some() {}
+        }
+    }
+    primary_peer
+        .handle_timer(TimerId::Ack, ts(105_000))
+        .unwrap();
+    transfer_to_group_member(&mut primary_peer, &mut group, 1, ts(105_000));
+    let primary = group.member(1).unwrap().connection();
+    assert_eq!(
+        primary.sender_stats().unwrap().packets_in_buffer,
+        history + 1
+    );
+
+    let _handshake_tail = packets_from(group.member_mut(2).unwrap().connection_mut());
+    assert!(group.mark_member_broken(1));
+    assert!(
+        !group.can_send(),
+        "the first replay is beyond the standby window"
+    );
+    assert!(group.send(b"after", ts(110_000)).is_err());
+    assert!(packets_from(group.member_mut(2).unwrap().connection_mut()).is_empty());
+
+    // An otherwise identical leg negotiated the higher ISN on the wire.
+    // Its actual receiver can fit the one missing packet and the replay.
+    let (fitting, mut peer) = establish_pair_with_options(ConnectionOptions {
+        initial_seq: Some(narrow),
+        ..narrow_options
+    });
+    group.add_member(3, 1, fitting).unwrap();
+    let _handshake_tail = packets_from(group.member_mut(3).unwrap().connection_mut());
+    assert!(group.mark_member_broken(2));
+    assert!(group.can_send());
+    group.send(b"after", ts(110_000)).unwrap();
+    let takeover = packets_from(group.member_mut(3).unwrap().connection_mut());
+    feed_all(&mut peer, &takeover, ts(110_000));
+    let stats = peer.receiver_stats().unwrap();
+    assert_eq!((stats.total_dropped, stats.total_lost), (1, 0));
+    assert_eq!(stats.total_received, u64::from(history + 1));
+    assert!(received_payload(&mut peer, b"after"));
+}
+
+/// Send `count` group payloads whose packets the member's peer never sees.
+fn send_unacknowledged(group: &mut SrtGroup, member_id: u32, count: u32, payload: &[u8]) {
+    for _ in 0..count {
+        group.send(payload, ts(100_000)).unwrap();
+        let _lost = packets_from(group.member_mut(member_id).unwrap().connection_mut());
+    }
+}
+
+fn feed_all(peer: &mut SrtConnection, packets: &[Vec<u8>], now: Timestamp) {
+    for packet in packets {
+        peer.feed_recv_buf(packet, now).unwrap();
+    }
+}
+
+/// Drain the peer's events; whether one delivered `expected`.
+fn received_payload(peer: &mut SrtConnection, expected: &[u8]) -> bool {
+    let events: Vec<_> = std::iter::from_fn(|| peer.poll_event()).collect();
+    events.into_iter().any(|event| {
+        matches!(
+            event,
+            srt_proto::ConnectionEvent::DataReceived { payload, .. } if payload.eq(expected)
+        )
+    })
+}
+
+fn dropreqs(packets: &[Vec<u8>]) -> Vec<(u32, u32, u32)> {
+    packets
+        .iter()
+        .filter_map(|packet| match SrtPacket::decode(packet) {
+            Ok(SrtPacket::Control(control)) => dropreq_range(&control),
+            _ => None,
+        })
+        .collect()
 }
 
 /// `(message number, first, last)` of a DROPREQ.
