@@ -1,4 +1,6 @@
+use srt_proto::crypto::CipherMode;
 use srt_proto::group::GroupPacket;
+use srt_proto::handshake::{GroupExtensionData, GroupType};
 use srt_proto::test_support::wire_checker::check_pair;
 use srt_proto::wire::{ControlPacket, ControlType, SrtPacket};
 use srt_proto::{
@@ -1699,4 +1701,182 @@ fn late_pending_member_waits_for_handshake_before_sequence_alignment() {
     // than attempting sequence alignment against that absent buffer.
     group.add_member(2, 1, pending).unwrap();
     assert_eq!(group.member(2).unwrap().state(), GroupMemberState::Pending);
+}
+
+const LEG_WINDOW: u32 = 32;
+
+/// A leg with a 32-packet window, encrypted with `cipher` (plaintext when
+/// `None`), whose ends carry Backup group metadata when `bonded`, as every
+/// leg of a bonded connection does.
+fn backup_leg(
+    initial_seq: u32,
+    bonded: bool,
+    cipher: Option<CipherMode>,
+) -> (SrtConnection, SrtConnection) {
+    let (mut caller, mut listener) = establish_pair_with_options(ConnectionOptions {
+        initial_seq: Some(initial_seq),
+        flow_window_packets: LEG_WINDOW,
+        receive_buffer_packets: LEG_WINDOW,
+        group_extension: bonded.then_some(GroupExtensionData {
+            group_id: 0x4000_0030,
+            group_type: GroupType::Backup,
+            flags: 0,
+            weight: 1,
+        }),
+        passphrase: cipher.map(|_| "bonded-leg-passphrase".to_string()),
+        cipher_mode: cipher.unwrap_or_default(),
+        ..Default::default()
+    });
+    // An encrypted caller sends DATA only once its initial KMREQ is answered.
+    for _ in 0..4 {
+        if caller.can_send() && listener.can_send() {
+            return (caller, listener);
+        }
+        transfer(&mut caller, &mut listener, ts(0));
+        transfer(&mut listener, &mut caller, ts(0));
+    }
+    panic!("the initial key exchange did not complete");
+}
+
+const GCM: Option<CipherMode> = Some(CipherMode::Gcm);
+
+fn data_packets(connection: &mut SrtConnection) -> Vec<(u32, Vec<u8>)> {
+    packets_from(connection)
+        .into_iter()
+        .filter_map(|packet| match SrtPacket::decode(&packet) {
+            Ok(SrtPacket::Data(data)) => Some((data.sequence_number, packet)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Give up whatever gap TLPKTDROP gives up by `now`, then drain deliveries.
+fn delivered_payloads(peer: &mut SrtConnection, now: Timestamp) -> Vec<Vec<u8>> {
+    peer.handle_timer(TimerId::Ack, now).unwrap();
+    std::iter::from_fn(|| peer.poll_event())
+        .filter_map(|event| match event {
+            srt_proto::ConnectionEvent::DataReceived { payload, .. } => {
+                Some(payload.chunks().flatten().copied().collect())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Issue #212: a Backup takeover with no history gap moves the standby's
+/// send cursor to the group position, which the standby's receiver never
+/// ACKed (srt-rs and libsrt receivers do not ACK a group-advanced prefix).
+/// Here its base, the handshake ISN, lags that position by more than a
+/// window. The receiver must deliver the takeover once instead of dropping
+/// every packet of it while `send` succeeds.
+#[test]
+fn backup_takeover_a_window_past_the_standby_receive_base_is_delivered() {
+    let (primary, mut primary_peer) = backup_leg(1_000, true, GCM);
+    let (standby, mut standby_peer) = backup_leg(0, true, GCM);
+    let mut group = SrtGroup::new(0x4000_0031, GroupMode::Backup).unwrap();
+    group.add_member(1, 100, primary).unwrap();
+    group.add_member(2, 1, standby).unwrap();
+    group.send(b"primary", ts(100_000)).unwrap();
+    let carried = packets_from(group.member_mut(1).unwrap().connection_mut());
+    feed_all(&mut primary_peer, &carried, ts(100_000));
+    primary_peer
+        .handle_timer(TimerId::Ack, ts(105_000))
+        .unwrap();
+    transfer_to_group_member(&mut primary_peer, &mut group, 1, ts(105_000));
+    let _handshake_tail = packets_from(group.member_mut(2).unwrap().connection_mut());
+
+    assert!(group.remove_member(1));
+    group.send(b"backup", ts(110_000)).unwrap();
+    let takeover = data_packets(group.member_mut(2).unwrap().connection_mut());
+    assert_eq!(
+        takeover.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
+        [1_001],
+        "no replay: the primary's flight was acknowledged"
+    );
+    for (_, packet) in &takeover {
+        standby_peer.feed_recv_buf(packet, ts(110_000)).unwrap();
+    }
+    assert_eq!(
+        delivered_payloads(&mut standby_peer, ts(120_000)),
+        [b"backup".to_vec()]
+    );
+}
+
+/// The rebase gives up only positions the sender can no longer send. A
+/// sender whose flight spans its whole window may deliver the oldest
+/// packet after the newest; both arrive, in order.
+#[test]
+fn idle_bonded_leg_rebase_keeps_the_oldest_position_still_in_flight() {
+    let (mut sender, mut receiver) = backup_leg(0, true, GCM);
+    let oldest = 1_000;
+    sender.synchronize_send_sequence(oldest).unwrap();
+    for offset in 0..LEG_WINDOW {
+        sender
+            .send(format!("p{}", oldest + offset).as_bytes(), ts(100_000))
+            .unwrap();
+    }
+    let flight = data_packets(&mut sender);
+    let (newest, last) = flight.last().unwrap();
+    assert_eq!(*newest, oldest + LEG_WINDOW - 1);
+    receiver.feed_recv_buf(last, ts(100_000)).unwrap();
+    receiver.feed_recv_buf(&flight[0].1, ts(100_000)).unwrap();
+    assert_eq!(
+        delivered_payloads(&mut receiver, ts(120_000)),
+        [b"p1000".to_vec(), b"p1031".to_vec()]
+    );
+}
+
+/// A peer outside a group cannot move its send sequence without an ACK, so
+/// its beyond-window DATA is still a protocol violation and is dropped.
+#[test]
+fn beyond_window_data_from_an_unbonded_peer_is_not_rebased() {
+    let (mut sender, mut receiver) = backup_leg(0, false, GCM);
+    sender.synchronize_send_sequence(1_000).unwrap();
+    sender.send(b"jump", ts(100_000)).unwrap();
+    for (_, packet) in data_packets(&mut sender) {
+        receiver.feed_recv_buf(&packet, ts(100_000)).unwrap();
+    }
+    assert!(delivered_payloads(&mut receiver, ts(120_000)).is_empty());
+}
+
+/// Only authenticated DATA may move the base. Under CTR (no tag) or
+/// plaintext a forged beyond-window packet would rebase the leg and the
+/// group would skip to it, so those legs drop it as before (#212 stays open
+/// for them).
+#[test]
+fn beyond_window_data_on_an_unauthenticated_bonded_leg_is_not_rebased() {
+    for cipher in [None, Some(CipherMode::Ctr)] {
+        let (mut sender, mut receiver) = backup_leg(0, true, cipher);
+        sender.synchronize_send_sequence(1_000).unwrap();
+        sender.send(b"jump", ts(100_000)).unwrap();
+        for (_, packet) in data_packets(&mut sender) {
+            receiver.feed_recv_buf(&packet, ts(100_000)).unwrap();
+        }
+        assert!(
+            delivered_payloads(&mut receiver, ts(120_000)).is_empty(),
+            "{cipher:?} leg rebased on unauthenticated DATA"
+        );
+    }
+}
+
+/// A GCM packet whose header was moved beyond the window fails its tag
+/// check before it can rebase the leg: genuine DATA still lands.
+#[test]
+fn tampered_gcm_data_beyond_the_window_is_not_rebased() {
+    let (mut sender, mut receiver) = backup_leg(0, true, GCM);
+    sender.send(b"genuine", ts(100_000)).unwrap();
+    sender.send(b"second", ts(100_000)).unwrap();
+    let flight = data_packets(&mut sender);
+    let SrtPacket::Data(mut tampered) = SrtPacket::decode(&flight[1].1).unwrap() else {
+        panic!("expected DATA");
+    };
+    tampered.sequence_number = flight[1].0 + LEG_WINDOW + 8;
+    let mut wire = Vec::new();
+    tampered.encode(&mut wire).unwrap();
+    assert!(receiver.feed_recv_buf(&wire, ts(100_000)).is_err());
+    receiver.feed_recv_buf(&flight[0].1, ts(100_000)).unwrap();
+    assert_eq!(
+        delivered_payloads(&mut receiver, ts(120_000)),
+        [b"genuine".to_vec()]
+    );
 }

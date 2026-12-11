@@ -1317,6 +1317,19 @@ impl ReceiverBuffer {
         self.release_retired_packets();
     }
 
+    /// The base this receiver must move to for `seq` to fit its window, if
+    /// it retains no packet (libsrt's `m_pRcvBuffer->empty()`). Unresolved
+    /// losses do not count: a DROPREQ starting beyond the frontier records
+    /// losses with nothing retained after them, and the advance clears those
+    /// below the new base like any other skipped position. `None` when `seq`
+    /// already fits, lies behind, or a packet is retained.
+    pub(crate) fn idle_rebase_for(&self, seq: u32) -> Option<u32> {
+        (self.oldest_retained_seq.is_none()
+            && sequence_greater_than(seq, self.expected_seq)
+            && !self.sequence_fits_live_span(seq))
+        .then(|| seq.wrapping_sub(self.max_buffer_size - 1) & SEQUENCE_MASK)
+    }
+
     /// Receive a packet.
     ///
     /// Returns the newly exposed loss range, if any.
@@ -3309,6 +3322,29 @@ mod tests {
         assert_eq!(buf.stats().total_received, u64::from(WINDOW));
         assert_eq!(buf.packets.len(), WINDOW as usize);
         assert_eq!(buf.loss_detection_frontier, WINDOW - 1);
+    }
+
+    /// An idle receiver moves its base just far enough to hold a
+    /// beyond-window packet, even with DROPREQ losses and nothing retained
+    /// after them; one retaining a packet does not move.
+    #[test]
+    fn idle_rebase_moves_only_a_receiver_retaining_nothing() {
+        const WINDOW: u32 = 32;
+        let now = Timestamp::from_micros(1);
+        let mut buf = ReceiverBuffer::with_buffer_size(0, 120, Timestamp::default(), 0, WINDOW);
+        assert_eq!(buf.idle_rebase_for(WINDOW - 1), None, "already fits");
+        assert_eq!(buf.idle_rebase_for(WINDOW + 9), Some(10));
+
+        buf.drop_range(5, 5).unwrap();
+        assert!(
+            buf.is_lost(0),
+            "a DROPREQ beyond the frontier leaves losses"
+        );
+        assert_eq!(buf.idle_rebase_for(WINDOW + 9), Some(10));
+
+        let mut holding = ReceiverBuffer::with_buffer_size(0, 120, Timestamp::default(), 0, WINDOW);
+        holding.receive(make_packet(1, 1_000_000_000), now);
+        assert_eq!(holding.idle_rebase_for(WINDOW + 9), None);
     }
 
     #[test]

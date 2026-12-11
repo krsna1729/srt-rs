@@ -388,6 +388,13 @@ impl SrtGroup {
     /// carrier gives up the rest as dropped (count, DROPREQ), as libsrt's
     /// `sendBackupRexmit` skips what it cannot send; that needs a peer that
     /// drops too-late packets, else the takeover is refused.
+    ///
+    /// The standby's receive base is not checked without a gap: no receiver
+    /// ACKs a group-advanced prefix on an idle leg, so the sender only knows
+    /// the handshake ISN, and refusing on that would block ordinary failover.
+    /// The receivers keep the jump within their window instead: libsrt on
+    /// every ACK, srt-rs on AES-GCM legs only (VENDOR.md, "Backup failover";
+    /// `SrtConnection::rebase_idle_group_leg`).
     fn take_over_backup_flight(
         &mut self,
         index: usize,
