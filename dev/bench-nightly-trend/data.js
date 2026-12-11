@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796899605003,
+  "lastUpdate": 1796986003230,
   "repoUrl": "https://github.com/krsna1729/srt-rs",
   "entries": {
     "Benchmark": [
@@ -813,6 +813,43 @@ window.BENCHMARK_DATA = {
           {
             "name": "tokio",
             "value": 64284.8,
+            "unit": "pkt/s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "dependabot[bot]",
+            "username": "dependabot[bot]",
+            "email": "49699333+dependabot[bot]@users.noreply.github.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "9e8277e6ab45c9e6e445878f400fd26e178e3dbd",
+          "message": "chore(deps): bump rustc-hash (#211)\n\nBumps the cargo-minor-patch group with 1 update: [rustc-hash](https://github.com/rust-lang/rustc-hash).\n\n\nUpdates `rustc-hash` from 2.1.3 to 2.1.4\n- [Release notes](https://github.com/rust-lang/rustc-hash/releases)\n- [Changelog](https://github.com/rust-lang/rustc-hash/blob/main/CHANGELOG.md)\n- [Commits](https://github.com/rust-lang/rustc-hash/compare/v2.1.3...v2.1.4)\n\n---\nupdated-dependencies:\n- dependency-name: rustc-hash\n  dependency-version: 2.1.4\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: cargo-minor-patch\n...\n\nSigned-off-by: dependabot[bot] <support@github.com>\nCo-authored-by: dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>",
+          "timestamp": "2026-12-11T10:25:33Z",
+          "url": "https://github.com/krsna1729/srt-rs/commit/9e8277e6ab45c9e6e445878f400fd26e178e3dbd"
+        },
+        "date": 1796986002466,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "compio",
+            "value": 28589.9,
+            "unit": "pkt/s"
+          },
+          {
+            "name": "mio",
+            "value": 74420.5,
+            "unit": "pkt/s"
+          },
+          {
+            "name": "tokio",
+            "value": 47290.2,
             "unit": "pkt/s"
           }
         ]
