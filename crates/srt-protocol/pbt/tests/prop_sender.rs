@@ -455,10 +455,6 @@ proptest! {
         let mut model_oldest_unacked = initial_seq & MASK;
         // Tombstones whose DROPREQ went out.
         let mut model_notified = HashSet::new();
-        let less = |a: u32, b: u32| {
-            let distance = b.wrapping_sub(a) & MASK;
-            distance > 0 && distance < 0x4000_0000
-        };
         let room = |retained: usize, flight: usize, to_end: u32| {
             retained < window_size as usize
                 && flight < window_size as usize
