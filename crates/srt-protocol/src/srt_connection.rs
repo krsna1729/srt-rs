@@ -3114,6 +3114,32 @@ impl SrtConnection {
         self.enqueue_ready_data(now);
     }
 
+    /// Rebase an idle bonded leg whose first DATA lands beyond its window.
+    ///
+    /// A bonded sender moves a leg's send sequence to the group position
+    /// without this receiver's ACK: a Backup takeover or a late member's
+    /// alignment (libsrt `overrideSndSeqNo`). Neither libsrt nor srt-rs
+    /// receivers ACK a group-advanced prefix (libsrt breaks a link whose ACK
+    /// exceeds what it sent, `processCtrlAck`), so the sender cannot prove
+    /// this leg's base, and a base lagging by a window would drop the whole
+    /// takeover. A conforming sender keeps its flight within one advertised
+    /// window of its oldest unacknowledged packet, so a packet at `seq`
+    /// proves no DATA below `seq - window + 1` will come on this leg: an
+    /// idle leg advances just far enough to hold `seq`, as group playout
+    /// does. libsrt breaks the connection here instead (`SEQUENCE
+    /// DISCREPANCY`). A peer outside a group cannot skip, so beyond-window
+    /// DATA from it is still dropped.
+    fn rebase_idle_group_leg(&mut self, seq: u32, now: Timestamp) {
+        if self.peer_group_extension.is_none()
+            || !(self.tsbpd_enabled() && self.tlpktdrop_enabled())
+        {
+            return;
+        }
+        if let Some(base) = self.receiver.as_ref().and_then(|r| r.idle_rebase_for(seq)) {
+            self.advance_receive_sequence(base, now);
+        }
+    }
+
     /// Align this connection's next send sequence number with
     /// `sequence_number`. Fails if packets are already in flight, since
     /// their sequence numbers cannot be retroactively renumbered.
@@ -3807,6 +3833,7 @@ impl SrtConnection {
         }
 
         self.decrypt_data_packet(&mut pkt)?;
+        self.rebase_idle_group_leg(pkt.sequence_number, now);
 
         // Receive before delivery. Ready packets are moved into the bounded
         // application queue below, so unread application data remains part of

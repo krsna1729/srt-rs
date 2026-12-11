@@ -1317,6 +1317,17 @@ impl ReceiverBuffer {
         self.release_retired_packets();
     }
 
+    /// The base this receiver must move to for `seq` to fit its window, if
+    /// it retains no packet (libsrt's empty receive buffer; a loss always
+    /// has a retained successor). `None` when `seq` already fits, lies
+    /// behind, or anything is retained.
+    pub(crate) fn idle_rebase_for(&self, seq: u32) -> Option<u32> {
+        (self.oldest_retained_seq.is_none()
+            && sequence_greater_than(seq, self.expected_seq)
+            && !self.sequence_fits_live_span(seq))
+        .then(|| seq.wrapping_sub(self.max_buffer_size - 1) & SEQUENCE_MASK)
+    }
+
     /// Receive a packet.
     ///
     /// Returns the newly exposed loss range, if any.
