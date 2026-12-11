@@ -1,3 +1,4 @@
+use srt_proto::crypto::CipherMode;
 use srt_proto::group::GroupPacket;
 use srt_proto::handshake::{GroupExtensionData, GroupType};
 use srt_proto::test_support::wire_checker::check_pair;
@@ -1704,10 +1705,15 @@ fn late_pending_member_waits_for_handshake_before_sequence_alignment() {
 
 const LEG_WINDOW: u32 = 32;
 
-/// A leg with a 32-packet window whose ends carry Backup group metadata when
-/// `bonded`, as every leg of a bonded connection does.
-fn backup_leg(initial_seq: u32, bonded: bool) -> (SrtConnection, SrtConnection) {
-    establish_pair_with_options(ConnectionOptions {
+/// A leg with a 32-packet window, encrypted with `cipher` (plaintext when
+/// `None`), whose ends carry Backup group metadata when `bonded`, as every
+/// leg of a bonded connection does.
+fn backup_leg(
+    initial_seq: u32,
+    bonded: bool,
+    cipher: Option<CipherMode>,
+) -> (SrtConnection, SrtConnection) {
+    let (mut caller, mut listener) = establish_pair_with_options(ConnectionOptions {
         initial_seq: Some(initial_seq),
         flow_window_packets: LEG_WINDOW,
         receive_buffer_packets: LEG_WINDOW,
@@ -1717,9 +1723,22 @@ fn backup_leg(initial_seq: u32, bonded: bool) -> (SrtConnection, SrtConnection) 
             flags: 0,
             weight: 1,
         }),
+        passphrase: cipher.map(|_| "bonded-leg-passphrase".to_string()),
+        cipher_mode: cipher.unwrap_or_default(),
         ..Default::default()
-    })
+    });
+    // An encrypted caller sends DATA only once its initial KMREQ is answered.
+    for _ in 0..4 {
+        if caller.can_send() && listener.can_send() {
+            return (caller, listener);
+        }
+        transfer(&mut caller, &mut listener, ts(0));
+        transfer(&mut listener, &mut caller, ts(0));
+    }
+    panic!("the initial key exchange did not complete");
 }
+
+const GCM: Option<CipherMode> = Some(CipherMode::Gcm);
 
 fn data_packets(connection: &mut SrtConnection) -> Vec<(u32, Vec<u8>)> {
     packets_from(connection)
@@ -1752,8 +1771,8 @@ fn delivered_payloads(peer: &mut SrtConnection, now: Timestamp) -> Vec<Vec<u8>> 
 /// every packet of it while `send` succeeds.
 #[test]
 fn backup_takeover_a_window_past_the_standby_receive_base_is_delivered() {
-    let (primary, mut primary_peer) = backup_leg(1_000, true);
-    let (standby, mut standby_peer) = backup_leg(0, true);
+    let (primary, mut primary_peer) = backup_leg(1_000, true, GCM);
+    let (standby, mut standby_peer) = backup_leg(0, true, GCM);
     let mut group = SrtGroup::new(0x4000_0031, GroupMode::Backup).unwrap();
     group.add_member(1, 100, primary).unwrap();
     group.add_member(2, 1, standby).unwrap();
@@ -1788,7 +1807,7 @@ fn backup_takeover_a_window_past_the_standby_receive_base_is_delivered() {
 /// packet after the newest; both arrive, in order.
 #[test]
 fn idle_bonded_leg_rebase_keeps_the_oldest_position_still_in_flight() {
-    let (mut sender, mut receiver) = backup_leg(0, true);
+    let (mut sender, mut receiver) = backup_leg(0, true, GCM);
     let oldest = 1_000;
     sender.synchronize_send_sequence(oldest).unwrap();
     for offset in 0..LEG_WINDOW {
@@ -1811,7 +1830,7 @@ fn idle_bonded_leg_rebase_keeps_the_oldest_position_still_in_flight() {
 /// its beyond-window DATA is still a protocol violation and is dropped.
 #[test]
 fn beyond_window_data_from_an_unbonded_peer_is_not_rebased() {
-    let (mut sender, mut receiver) = backup_leg(0, false);
+    let (mut sender, mut receiver) = backup_leg(0, false, GCM);
     sender.synchronize_send_sequence(1_000).unwrap();
     sender.send(b"jump", ts(100_000)).unwrap();
     for (_, packet) in data_packets(&mut sender) {
@@ -1820,26 +1839,44 @@ fn beyond_window_data_from_an_unbonded_peer_is_not_rebased() {
     assert!(delivered_payloads(&mut receiver, ts(120_000)).is_empty());
 }
 
-/// Only an idle leg rebases: one still holding DATA behind a loss keeps it,
-/// and beyond-window DATA is dropped as before.
+/// Only authenticated DATA may move the base. Under CTR (no tag) or
+/// plaintext a forged beyond-window packet would rebase the leg and the
+/// group would skip to it, so those legs drop it as before (#212 stays open
+/// for them).
 #[test]
-fn bonded_leg_holding_data_is_not_rebased() {
-    let (mut sender, mut receiver) = backup_leg(0, true);
-    sender.send(b"lost", ts(100_000)).unwrap();
-    sender.send(b"held", ts(100_000)).unwrap();
+fn beyond_window_data_on_an_unauthenticated_bonded_leg_is_not_rebased() {
+    for cipher in [None, Some(CipherMode::Ctr)] {
+        let (mut sender, mut receiver) = backup_leg(0, true, cipher);
+        sender.synchronize_send_sequence(1_000).unwrap();
+        sender.send(b"jump", ts(100_000)).unwrap();
+        for (_, packet) in data_packets(&mut sender) {
+            receiver.feed_recv_buf(&packet, ts(100_000)).unwrap();
+        }
+        assert!(
+            delivered_payloads(&mut receiver, ts(120_000)).is_empty(),
+            "{cipher:?} leg rebased on unauthenticated DATA"
+        );
+    }
+}
+
+/// A GCM packet whose header was moved beyond the window fails its tag
+/// check before it can rebase the leg: genuine DATA still lands.
+#[test]
+fn tampered_gcm_data_beyond_the_window_is_not_rebased() {
+    let (mut sender, mut receiver) = backup_leg(0, true, GCM);
+    sender.send(b"genuine", ts(100_000)).unwrap();
+    sender.send(b"second", ts(100_000)).unwrap();
     let flight = data_packets(&mut sender);
-    let (held_seq, held) = &flight[1];
-    receiver.feed_recv_buf(held, ts(100_000)).unwrap();
-    let SrtPacket::Data(mut beyond) = SrtPacket::decode(held).unwrap() else {
+    let SrtPacket::Data(mut tampered) = SrtPacket::decode(&flight[1].1).unwrap() else {
         panic!("expected DATA");
     };
-    beyond.sequence_number = held_seq + LEG_WINDOW + 8;
-    beyond.payload = srt_proto::Bytes::from_static(b"beyond");
+    tampered.sequence_number = flight[1].0 + LEG_WINDOW + 8;
     let mut wire = Vec::new();
-    beyond.encode(&mut wire).unwrap();
-    receiver.feed_recv_buf(&wire, ts(100_000)).unwrap();
+    tampered.encode(&mut wire).unwrap();
+    assert!(receiver.feed_recv_buf(&wire, ts(100_000)).is_err());
+    receiver.feed_recv_buf(&flight[0].1, ts(100_000)).unwrap();
     assert_eq!(
         delivered_payloads(&mut receiver, ts(120_000)),
-        [b"held".to_vec()]
+        [b"genuine".to_vec()]
     );
 }

@@ -3129,8 +3129,20 @@ impl SrtConnection {
     /// does. libsrt breaks the connection here instead (`SEQUENCE
     /// DISCREPANCY`). A peer outside a group cannot skip, so beyond-window
     /// DATA from it is still dropped.
+    ///
+    /// Only an authenticated packet may move the base: on an AES-GCM leg
+    /// every DATA that reached here passed its tag check. Under CTR or
+    /// plaintext one forged packet would rebase the leg, TLPKTDROP would give
+    /// up the gap, the group would skip to the forged position and then
+    /// discard every genuine packet as behind it. Those legs keep dropping
+    /// beyond-window DATA, so #212 stays open for them.
     fn rebase_idle_group_leg(&mut self, seq: u32, now: Timestamp) {
-        if self.peer_group_extension.is_none()
+        let authenticated = self
+            .crypto
+            .as_deref()
+            .is_some_and(|crypto| crypto.cipher_mode() == CipherMode::Gcm);
+        if !authenticated
+            || self.peer_group_extension.is_none()
             || !(self.tsbpd_enabled() && self.tlpktdrop_enabled())
         {
             return;
