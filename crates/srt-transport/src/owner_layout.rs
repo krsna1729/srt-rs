@@ -930,16 +930,6 @@ mod tests {
         cases
     }
 
-    /// A port with the next one free too (shared pools bind `P..P+K`).
-    fn two_free_ports() -> u16 {
-        loop {
-            let port = relocation_test_support::free_port();
-            if port < u16::MAX && UdpSocket::bind(("127.0.0.1", port + 1)).is_ok() {
-                return port;
-            }
-        }
-    }
-
     /// Attach every plan to a fresh Owner of `flavor`, all alive at once.
     #[cfg(all(feature = "mio", feature = "tokio", feature = "compio"))]
     fn attach_all(
@@ -947,16 +937,13 @@ mod tests {
         plans: &[OwnerListenerPlan],
         tokio: &tokio::runtime::Runtime,
         compio: &compio::runtime::Runtime,
-    ) -> Result<(), String> {
+    ) -> Result<(), RuntimeBuildError> {
         match flavor {
             crate::RuntimeFlavor::Mio => {
                 let mut owners = Vec::new();
                 for plan in plans {
-                    let mut owner =
-                        crate::mio_transport::Owner::new().map_err(|e| e.to_string())?;
-                    owner
-                        .listen_planned(plan, None)
-                        .map_err(|e| e.to_string())?;
+                    let mut owner = crate::mio_transport::Owner::new()?;
+                    owner.listen_planned(plan, None)?;
                     owners.push(owner);
                 }
                 Ok(())
@@ -966,9 +953,7 @@ mod tests {
                 let mut owners = Vec::new();
                 for plan in plans {
                     let mut owner = crate::tokio_transport::Owner::new();
-                    owner
-                        .listen_planned(plan, None)
-                        .map_err(|e| e.to_string())?;
+                    owner.listen_planned(plan, None)?;
                     owners.push(owner);
                 }
                 Ok(())
@@ -977,15 +962,38 @@ mod tests {
                 let mut owners = Vec::new();
                 for plan in plans {
                     let mut owner = crate::compio_transport::Owner::new(64);
-                    owner
-                        .listen_planned(plan, None)
-                        .map_err(|e| e.to_string())?;
+                    owner.listen_planned(plan, None)?;
                     owners.push(owner);
                 }
                 Ok(())
             }),
             crate::RuntimeFlavor::Custom(_) => unreachable!("layout_cases uses the three Owners"),
         }
+    }
+
+    /// Plan `config` on a fresh base port and attach every plan (see
+    /// [`attach_all`]). A probe proves a port was free only a moment ago, and
+    /// a shared pool also binds `P+1..P+K`, which any other process may take
+    /// first; only the bind proves the range free. So an `AddrInUse` on attach
+    /// replans on a fresh base, and any other refusal is returned.
+    #[cfg(all(feature = "mio", feature = "tokio", feature = "compio"))]
+    fn attach_on_free_ports(
+        flavor: crate::RuntimeFlavor,
+        config: &mut crate::ListenerConfig,
+        tokio: &tokio::runtime::Runtime,
+        compio: &compio::runtime::Runtime,
+    ) -> Result<(), RuntimeBuildError> {
+        const ATTEMPTS: usize = 32;
+        for _ in 0..ATTEMPTS {
+            config.bind.set_port(relocation_test_support::free_port());
+            let plans = owner_plans(config, flavor)?;
+            match attach_all(flavor, &plans, tokio, compio) {
+                Err(RuntimeBuildError::Io(error))
+                    if error.kind() == std::io::ErrorKind::AddrInUse => {}
+                attached => return attached,
+            }
+        }
+        panic!("no free listener port range in {ATTEMPTS} attempts");
     }
 
     /// The layouts the Owners document as unsupported (owner-contract.md):
@@ -1012,7 +1020,7 @@ mod tests {
         let compio = compio::runtime::Runtime::new().expect("compio runtime");
         for (flavor, topology, ownership, promotion, cookie) in layout_cases() {
             let case = format!("{flavor:?} {topology:?} {ownership:?} {promotion:?} {cookie:?}");
-            let mut config = config(two_free_ports(), topology, promotion);
+            let mut config = config(relocation_test_support::free_port(), topology, promotion);
             config.transport.ownership = ownership;
             config.admission.cookie_routing = cookie;
             let prepared = config.prepare(flavor);
@@ -1020,7 +1028,7 @@ mod tests {
                 (Ok(plans), Ok(prepared)) => {
                     let sockets = prepared.transport.topology.listener_socket_count().get();
                     assert_eq!(plans.len(), sockets, "{case}: one plan per socket");
-                    if let Err(error) = attach_all(flavor, &plans, &tokio, &compio) {
+                    if let Err(error) = attach_on_free_ports(flavor, &mut config, &tokio, &compio) {
                         panic!("{case}: a plan was refused on attach: {error}");
                     }
                 }

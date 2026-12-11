@@ -168,20 +168,45 @@ fn conclusions_rehashed_to_another_member_are_forwarded_and_connect() {
     });
 }
 
-#[test]
-fn shared_pool_owners_each_serve_their_own_port() {
-    let runtime = compio::runtime::Runtime::new().expect("compio runtime builds");
-    runtime.block_on(async {
-        let base = free_port();
+/// Attach a shared pool of `listeners` Owners on ports `base..base+K`. A
+/// probe proves only `base` was free a moment ago; any other process may
+/// take `base + 1` before the Owner binds it. Only the bind itself proves the
+/// range free, so an `AddrInUse` from an attach retries on a fresh base
+/// (every Owner of the failed attempt is dropped, releasing its port); any
+/// other refusal still fails the test.
+fn attach_shared_pool(listeners: usize) -> (Vec<OwnerListenerPlan>, Vec<Owner>) {
+    const ATTEMPTS: usize = 32;
+    for _ in 0..ATTEMPTS {
         let plans = owner_plans(&config(
-            base,
+            free_port(),
             crate::ListenerTopology::SharedPool {
-                listeners: count(2),
+                listeners: count(listeners),
             },
             crate::PromotionPolicy::Never,
         ))
         .expect("shared-pool plans");
-        let mut owners: Vec<_> = plans.iter().map(attach).collect();
+        let owners: Result<Vec<Owner>, _> = plans
+            .iter()
+            .map(|plan| {
+                let mut owner = Owner::new(64);
+                owner.listen_planned(plan, None).map(|()| owner)
+            })
+            .collect();
+        match owners {
+            Ok(owners) => return (plans, owners),
+            Err(crate::RuntimeBuildError::Io(error))
+                if error.kind() == std::io::ErrorKind::AddrInUse => {}
+            Err(error) => panic!("listen_planned: {error}"),
+        }
+    }
+    panic!("no free shared-pool port range in {ATTEMPTS} attempts");
+}
+
+#[test]
+fn shared_pool_owners_each_serve_their_own_port() {
+    let runtime = compio::runtime::Runtime::new().expect("compio runtime builds");
+    runtime.block_on(async {
+        let (plans, mut owners) = attach_shared_pool(2);
         let mut callers: Vec<_> = plans.iter().map(|plan| caller(plan.bind())).collect();
         let mut forwarded = 0;
         let mut now = 1_000;
