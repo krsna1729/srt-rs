@@ -1355,6 +1355,10 @@ pub struct Owner {
     listener: Option<OwnerListenerSide>,
     caller: Option<OwnerCallerSide>,
     caller_pool_capacity: Option<std::num::NonZeroUsize>,
+    /// `None`: `CallerPool::new`'s finite queue derived from
+    /// `max_in_flight`, as on the Mio and Compio Owners. Only [`Facade`]
+    /// sets `Some(0)` (see `Facade::spawn_inner`).
+    caller_queue_capacity: Option<usize>,
     expired_callers: VecDeque<crate::LogicalCallerId>,
     socket_memory_budget: Option<std::num::NonZeroUsize>,
 }
@@ -1372,6 +1376,7 @@ impl Owner {
             listener: None,
             caller: None,
             caller_pool_capacity: None,
+            caller_queue_capacity: None,
             expired_callers: VecDeque::new(),
             socket_memory_budget: None,
         }
@@ -1596,21 +1601,11 @@ impl Owner {
             let max_in_flight = prepared.connect.max_in_flight;
             self.caller = Some(OwnerCallerSide {
                 socket,
-                // A zero queue capacity, not `CallerPool::new`'s default
-                // finite queue: `Facade::connect` documents that it "does
-                // not wait for a queued permit" and answers a full pool
-                // with `FacadeError::PoolFull` immediately, dropping the
-                // request on the `Facade` side. If the pool itself queued
-                // that same request, it would later admit it with no
-                // `Session`/inbox/control anywhere to claim the resulting
-                // connection -- an orphaned session (Opus review finding
-                // 3). `Owner::connect` used directly (not through
-                // `Facade`) has no such mismatch since its caller already
-                // tracks `PoolOutcome::Queued` through the pool's own
-                // outcome stream; that path is `mio::Owner`'s, which keeps
-                // a real queue.
-                callers: crate::CallerPool::with_queue_capacity(max_in_flight, 0)
-                    .with_automatic_key_refresh(),
+                callers: match self.caller_queue_capacity {
+                    Some(queue) => crate::CallerPool::with_queue_capacity(max_in_flight, queue),
+                    None => crate::CallerPool::new(max_in_flight),
+                }
+                .with_automatic_key_refresh(),
                 recv_batch: RecvBatch::with_capacity(
                     prepared.transport.recv_batch_capacity(),
                     RecvBatch::DEFAULT_BUF_LEN,
@@ -3685,6 +3680,14 @@ impl Facade {
         resolver: Option<crate::ListenerAdmissionResolver>,
     ) -> Result<(Self, tokio::task::JoinHandle<()>), crate::RuntimeBuildError> {
         let mut owner = Owner::new();
+        // No connect queue: `Facade::connect` does not wait for a queued
+        // permit and answers a full pool with `FacadeError::PoolFull`,
+        // dropping the request. A pool that queued it anyway would later
+        // admit it with no `Session`/inbox/control anywhere to claim the
+        // connection -- an orphaned session. `Owner::connect` used directly
+        // keeps the default queue: its caller tracks `PoolOutcome::Queued`
+        // through `Owner::poll_caller_pool_events`.
+        owner.caller_queue_capacity = Some(0);
         if let Some(config) = listener_config {
             match resolver {
                 Some(resolver) => owner.listen_with_resolver(config, resolver)?,
@@ -3750,12 +3753,13 @@ impl Facade {
     /// anywhere.
     ///
     /// Returns [`FacadeError::PoolFull`], not an async wait, if the caller
-    /// pool is at `max_in_flight` (see [`Owner::set_caller_pool_capacity`])
-    /// or its queue is already full, and [`FacadeError::QueueFull`] if the
+    /// pool is at `max_in_flight` (a `Facade` keeps no connect queue: a
+    /// queued request would have no `Session` to hand back), and
+    /// [`FacadeError::QueueFull`] if the
     /// shared command channel itself is momentarily full: checkpoint 2
     /// asks that no application call await behind another session's
     /// queue, and a request genuinely has no session to hand back until a
-    /// permit or queue slot frees up, so retrying is left to the caller
+    /// permit frees up, so retrying is left to the caller
     /// rather than this method blocking for an unbounded, uncancellable
     /// amount of time.
     pub async fn connect(&self, config: &crate::CallerConfig) -> Result<Session, FacadeError> {
@@ -4105,6 +4109,33 @@ mod owner_tests {
             })
             .await;
             assert!(closed, "listener must observe the caller's orderly close");
+        });
+    }
+
+    /// `Owner::connect` used directly queues requests beyond `max_in_flight`
+    /// up to the pool's queue (`CallerPool::new`, as on the Mio and Compio
+    /// Owners: as many as `max_in_flight`) and refuses only beyond it; the
+    /// `Facade`'s zero queue is its own, not the Owner's.
+    #[test]
+    fn owner_connect_queues_beyond_max_in_flight_up_to_the_queue_capacity() {
+        test_runtime().block_on(async {
+            let mut owner = Owner::new();
+            owner
+                .set_caller_pool_capacity(std::num::NonZeroUsize::new(2).unwrap())
+                .expect("capacity set before any connect() call");
+            let config = shared_caller_config("127.0.0.1:9".parse().unwrap());
+            let now = Timestamp::from_micros(0);
+            let mut outcome = || owner.connect(&config, now).expect("connect");
+            assert!(matches!(outcome(), PoolOutcome::Admitted(_)));
+            assert!(matches!(outcome(), PoolOutcome::Admitted(_)));
+            assert!(matches!(outcome(), PoolOutcome::Queued(_)));
+            assert!(matches!(outcome(), PoolOutcome::Queued(_)));
+            assert!(
+                matches!(outcome(), PoolOutcome::Full),
+                "a request beyond the queue capacity is refused"
+            );
+            let stats = owner.caller_pool_stats().expect("pool exists");
+            assert_eq!((stats.in_flight, stats.queued), (2, 2));
         });
     }
 
@@ -4842,6 +4873,36 @@ mod facade_tests {
                 result.is_err(),
                 "a handshake that never gets a reply must resolve as an error, not Ok"
             );
+            drop(black_hole);
+        });
+    }
+
+    /// A `Facade` refuses a connect beyond `max_in_flight` with `PoolFull`
+    /// and must not also queue it: a queued request admitted once the first
+    /// attempt expires would be a live session with no `Session` handle.
+    #[test]
+    fn facade_connect_beyond_the_pool_is_refused_not_orphaned() {
+        test_runtime().block_on(async {
+            let (facade, _handle) = Facade::spawn(None).expect("spawn");
+            let black_hole = std::net::UdpSocket::bind("127.0.0.1:0").expect("black hole binds");
+            let remote = black_hole.local_addr().expect("address");
+            let mut first = shared_caller_config(remote);
+            first.connect.attempt_deadline = Duration::from_millis(100);
+            let mut second = shared_caller_config(remote);
+            second.connect.attempt_deadline = Duration::from_secs(30);
+            // `join!` polls in order, so the first request reaches the
+            // driver first and takes the pool's one permit.
+            let (first, second) = tokio::join!(facade.connect(&first), facade.connect(&second));
+            assert!(matches!(second, Err(FacadeError::PoolFull)));
+            assert!(first.is_err(), "the first attempt expires unanswered");
+            for _ in 0..10 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                assert_eq!(
+                    facade.caller_count().await,
+                    Some(0),
+                    "the refused request was admitted after the first expired"
+                );
+            }
             drop(black_hole);
         });
     }
