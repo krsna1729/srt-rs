@@ -3996,6 +3996,9 @@ impl SrtConnection {
             ControlType::AckAck => self.handle_ackack(pkt, now),
             ControlType::UserDefined => self.handle_user_defined(pkt, now),
             ControlType::DropReq => self.handle_drop_req(pkt, now),
+            // Deliberate live-only no-ops (VENDOR.md, "Explicit live-only
+            // scope"): libsrt sends PEERERROR only from `recvfile` and never
+            // sends CGWARNING.
             ControlType::CongestionWarning | ControlType::PeerError => Ok(()),
         }
         .map(|()| true)

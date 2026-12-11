@@ -670,6 +670,48 @@ fn test_data_transfer_caller_to_listener() {
     assert_eq!(received[0], test_data);
 }
 
+/// PEERERROR and CGWARNING are deliberate live-mode no-ops (VENDOR.md,
+/// "Explicit live-only scope"): libsrt 1.5 sends PEERERROR only from
+/// `recvfile` and never sends CGWARNING. Either one, as libsrt encodes it,
+/// is valid peer activity that neither surfaces an event nor stalls or
+/// tears down the live session.
+#[test]
+fn peer_error_and_congestion_warning_leave_a_live_session_unchanged() {
+    let mut caller = SrtConnection::new_caller(test_options());
+    let mut listener = SrtConnection::new_listener(test_options());
+    establish_connection(&mut caller, &mut listener).expect("connection should be established");
+    while caller.poll_event().is_some() {}
+    while listener.poll_event().is_some() {}
+
+    let now = ts(100_000);
+    // libsrt `CPacket::pack`: PEERERROR carries its error code (EFILE,
+    // 4000) in the type-specific field; both carry one zero pad word.
+    for (control_type, type_specific_info) in [
+        (ControlType::PeerError, 4000),
+        (ControlType::CongestionWarning, 0),
+    ] {
+        let packet = ControlPacket {
+            control_type,
+            subtype: 0,
+            type_specific_info,
+            timestamp: 0,
+            dest_socket_id: caller.socket_id(),
+            control_info: vec![0; 4],
+        };
+        let mut buf = Vec::new();
+        packet.encode(&mut buf).expect("control encodes");
+        caller.feed_recv_buf(&buf, now).expect("accepted");
+    }
+    assert_eq!(caller.state(), ConnectionState::Connected);
+    assert!(caller.poll_event().is_none(), "no event surfaces");
+
+    assert!(caller.can_send(), "the sender is not stalled");
+    caller.send(b"after", now).expect("send");
+    transfer_caller_to_listener(&mut caller, &mut listener, now);
+    listener.handle_timer(TimerId::Ack, now).expect("ack timer");
+    assert_eq!(collect_received_data(&mut listener), [b"after".to_vec()]);
+}
+
 #[test]
 fn test_data_transfer_with_encryption() {
     let passphrase = "encryption-test".to_string();
