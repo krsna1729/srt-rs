@@ -3135,7 +3135,7 @@ impl SrtConnection {
         sequence_number: u32,
         now: Timestamp,
     ) -> Result<(), Error> {
-        self.move_send_sequence(Some((wire_from, newly_dropped)), sequence_number)?;
+        self.move_send_sequence(Some(newly_dropped), sequence_number)?;
         let last = sequence_number.wrapping_sub(1) & 0x7FFF_FFFF;
         self.send_drop_req(0, wire_from & 0x7FFF_FFFF, last, now);
         Ok(())
@@ -3143,17 +3143,15 @@ impl SrtConnection {
 
     fn move_send_sequence(
         &mut self,
-        drop: Option<(u32, u32)>,
+        newly_dropped: Option<u32>,
         sequence_number: u32,
     ) -> Result<(), Error> {
         let Some(sender) = self.sender.as_mut() else {
             return Err(Error::invalid_state("sender buffer not initialized"));
         };
         let previous = sender.next_sequence_number();
-        let moved = match drop {
-            Some((wire_from, newly_dropped)) => {
-                sender.skip_to_sequence_number(wire_from, newly_dropped, sequence_number)
-            }
+        let moved = match newly_dropped {
+            Some(newly_dropped) => sender.skip_to_sequence_number(newly_dropped, sequence_number),
             None => sender.synchronize_next_sequence_number(sequence_number),
         };
         if !moved {
