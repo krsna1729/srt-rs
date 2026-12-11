@@ -110,22 +110,27 @@ fuzz_target!(|data: &[u8]| {
                     first_seq: first,
                     last_seq: first.wrapping_add(span) & SEQUENCE_MASK,
                 }];
-                // Fuzz-generated ranges are frequently invalid (never sent,
-                // already retired, or beyond the retained span); an invalid
-                // report is now rejected outright rather than answered with
-                // an empty batch, so there is nothing to check against
-                // `tombstones` when it is.
+                // Fuzz-generated ranges are frequently invalid (never sent
+                // or beyond the retained span); an invalid report is
+                // rejected outright rather than answered with an empty
+                // batch, so there is nothing to check when it is.
+                let base = sender.oldest_unacked_sequence();
                 if let Ok(answered) = sender.handle_nak_ranges(&report, now) {
                     assert!(
                         answered.len() <= 16,
                         "one report cannot be amplified into unbounded DROPREQ batches"
                     );
                     for message in answered {
-                        // A repeated DROPREQ always names a position this
-                        // sender had already given up.
+                        // A DROPREQ names a retained position this sender
+                        // gave up or, with message number 0, a range wholly
+                        // below its base (acknowledged, retired or never sent
+                        // here), as libsrt answers a NAK below
+                        // `m_iSndLastAck`.
+                        let below_base =
+                            message.message_number == 0 && behind(message.last_seq, base);
                         assert!(
-                            tombstones.contains(&message.first_seq),
-                            "DROPREQ for a position that was never dropped"
+                            tombstones.contains(&message.first_seq) || below_base,
+                            "DROPREQ for a position that was neither dropped nor below the base"
                         );
                     }
                 }
