@@ -112,11 +112,11 @@ impl MessageAssembler {
         }
     }
 
-    pub fn drop_message(&mut self, message_number: u32) {
+    pub fn discard_incomplete(&mut self, is_retired: impl FnOnce(u32) -> bool) {
         if self
             .pending
             .as_ref()
-            .is_some_and(|p| p.message_number == message_number)
+            .is_some_and(|p| is_retired(p.next_expected_seq))
         {
             self.discard_pending();
         }
@@ -326,35 +326,6 @@ mod tests {
         );
         // Partial should be dropped.
         assert!(asm.pending.is_none());
-    }
-
-    #[test]
-    fn drop_message_purges_partial() {
-        let mut asm = MessageAssembler::new();
-        assert!(
-            asm.feed(
-                data_packet(0, 7, PacketPosition::First, vec![1]),
-                Timestamp::from_micros(0)
-            )
-            .is_none()
-        );
-        assert!(asm.pending.is_some());
-        asm.drop_message(7);
-        assert!(asm.pending.is_none());
-    }
-
-    #[test]
-    fn drop_message_ignores_different_number() {
-        let mut asm = MessageAssembler::new();
-        assert!(
-            asm.feed(
-                data_packet(0, 7, PacketPosition::First, vec![1]),
-                Timestamp::from_micros(0)
-            )
-            .is_none()
-        );
-        asm.drop_message(99);
-        assert!(asm.pending.is_some());
     }
 
     #[test]

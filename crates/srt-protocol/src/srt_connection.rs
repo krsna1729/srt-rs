@@ -3784,6 +3784,13 @@ impl SrtConnection {
                     self.pending_data_packets.saturating_add(msg.packet_count);
             }
         }
+        // A drop request can give up a hole without removing received DATA.
+        // Keep a partial across delivery visits while its next fragment is
+        // still buffered; retire it once the next position is irrecoverable.
+        if let Some(receiver) = &self.receiver {
+            self.assembler
+                .discard_incomplete(|sequence| receiver.is_retired_position(sequence));
+        }
         self.sync_application_backlog();
         popped
     }
@@ -5178,7 +5185,6 @@ impl SrtConnection {
     fn handle_drop_req(&mut self, pkt: ControlPacket, now: Timestamp) -> Result<(), Error> {
         const SEQUENCE_MASK: u32 = 0x7FFF_FFFF;
 
-        let message_number = pkt.type_specific_info & 0x03FF_FFFF;
         // The shape (exactly two 31-bit sequence words) is checked before
         // dispatch; the sequence values themselves are validated before any
         // state changes, so a rejected DROPREQ leaves the receiver untouched.
@@ -5189,19 +5195,11 @@ impl SrtConnection {
             return Err(Error::invalid_data("DROPREQ sequence has high bit set"));
         }
         if let Some(receiver) = self.receiver.as_mut() {
-            // Message number 0 names no message: a sender's answer to a loss
-            // report below its base, which a later ACK may have overtaken,
-            // or a takeover skip. Only a named message's packets are removed.
-            if message_number == 0 {
-                receiver.drop_missing_range(first_seq, last_seq)?;
-            } else {
-                receiver.drop_range(first_seq, last_seq)?;
-            }
+            receiver.drop_missing_range(first_seq, last_seq)?;
             if let Some(crypto) = self.crypto.as_deref_mut() {
                 crypto.advance_rx_sequence(receiver.expected_sequence());
             }
         }
-        self.assembler.drop_message(message_number);
         self.enqueue_ready_data(now);
         Ok(())
     }
@@ -10133,6 +10131,48 @@ mod tests {
         }
         let cap = MAX_DELIVERY_PER_VISIT as u32;
         assert_eq!(delivered, [cap, 2 * cap, 3 * cap, READY]);
+    }
+
+    #[test]
+    fn named_dropreq_keeps_fragments_across_bounded_delivery_visits() {
+        const WINDOW: u32 = 128;
+        let mut conn = SrtConnection::new_listener(ConnectionOptions {
+            tsbpd_delay: 120,
+            flow_window_packets: WINDOW,
+            receive_buffer_packets: WINDOW,
+            delivery_queue_packets: WINDOW,
+            ..ConnectionOptions::default()
+        });
+        conn.peer_srt_flags = Some(srt_flags::TSBPDSND | srt_flags::TLPKTDROP);
+        conn.set_state(ConnectionState::Connected);
+        let _ = conn.poll_event();
+        let arrived = Timestamp::from_micros(0);
+        conn.init_buffers(arrived, 0, 0);
+
+        let last = MAX_DELIVERY_PER_VISIT as u32;
+        for sequence in 0..=last {
+            use crate::srt_packet::PacketPosition::{First, Last, Middle};
+            let mut packet = DataPacket::new(sequence, 7, 0, 0, vec![1].into());
+            packet.position = match sequence {
+                0 => First,
+                n if n == last => Last,
+                _ => Middle,
+            };
+            conn.handle_data_packet(packet, arrived).unwrap();
+        }
+        let due = Timestamp::from_micros(120_000);
+        conn.handle_timer(TimerId::Ack, due).unwrap();
+        assert!(
+            conn.poll_event().is_none(),
+            "the first visit stops inside the message"
+        );
+
+        let mut drop = ControlPacket::new(ControlType::DropReq, 0, conn.socket_id());
+        drop.type_specific_info = 7;
+        write_u32(&mut drop.control_info, 0);
+        write_u32(&mut drop.control_info, last);
+        conn.handle_drop_req(drop, due).unwrap();
+        assert_delivered_payload(&mut conn, &vec![1; last as usize + 1]);
     }
 
     /// Packets a DROPREQ removed are released by ACK ticks alone: an idle
