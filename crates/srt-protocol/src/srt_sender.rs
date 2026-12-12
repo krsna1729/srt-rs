@@ -234,12 +234,14 @@ struct PendingNak {
     tombstones: Vec<DroppedMessage>,
     seen_starts: BTreeSet<u32>,
     known_run: Option<(u32, u32)>,
-    /// `oldest_unacked` on arrival: a position retired since then, by an
-    /// ACK between two visits, was retained when the peer reported it.
+    /// `peer_ack` on arrival: a position before it is skipped silently, as
+    /// the peer has since confirmed it (a loss report a later ACK overtook).
+    acked_end: Option<u32>,
+    /// `oldest_unacked` on arrival: a position before it (and from
+    /// `acked_end` on) is answered with a DROPREQ, as libsrt answers a NAK
+    /// below `m_iSndLastAck`; a position retired since then, by an ACK
+    /// between two visits, was retained when the peer reported it.
     retired_from: u32,
-    /// `peer_ack` on arrival: `[dropped_from, retired_from)` are drops
-    /// retired without a peer ACK, answered with a DROPREQ for the range.
-    dropped_from: u32,
     /// `next_seq` on arrival: no position from here on was sent yet.
     sent_end: u32,
     /// `newest_submitted` on arrival: a position first submitted after the
@@ -367,11 +369,13 @@ pub struct SenderBuffer {
     /// The oldest un-ACKed sequence number.
     oldest_unacked: u32,
 
-    /// The newest cumulative ACK the peer actually sent (or the position a
-    /// local reconciliation discarded to). `[peer_ack, oldest_unacked)` holds
-    /// only dropped messages retired without a peer ACK once their DROPREQs
-    /// were out (libsrt's `sndDropTooLate` fake ACK); a later NAK into that
-    /// range is answered with a DROPREQ for it.
+    /// The newest cumulative ACK the peer actually sent since the sequence
+    /// was last set, or `NO_PEER_ACK` before one (a `u32` outside the
+    /// sequence domain rather than an `Option`, which would grow the
+    /// buffer; read it through `peer_ack()`). Never after `oldest_unacked`:
+    /// `[peer_ack, oldest_unacked)` holds drops retired without a peer ACK
+    /// (libsrt's `sndDropTooLate` fake ACK) and positions a resynchronization
+    /// skipped.
     peer_ack: u32,
 
     /// The next send sequence number.
@@ -636,7 +640,7 @@ impl SenderBuffer {
             loss_list: RetransmitList::default(),
             stale_retransmits: 0,
             oldest_unacked: initial_seq,
-            peer_ack: initial_seq,
+            peer_ack: Self::NO_PEER_ACK,
             next_seq: initial_seq,
             next_msg: 1,
             negotiated_window: flow_window,
@@ -786,7 +790,7 @@ impl SenderBuffer {
         }
         self.next_seq = sequence_number & 0x7FFF_FFFF;
         self.oldest_unacked = self.next_seq;
-        self.peer_ack = self.next_seq;
+        self.peer_ack = Self::NO_PEER_ACK;
         self.expiry_scan_from = self.next_seq;
         self.drop_records.clear();
         self.retained_tx_even = 0;
@@ -803,19 +807,17 @@ impl SenderBuffer {
         true
     }
 
-    /// Rebase an empty sender for Backup takeover. A peer can still NAK
-    /// `[wire_from, sequence_number)` until it ACKs the drop, but only
-    /// `newly_dropped` of those positions have not already been counted.
+    /// Rebase an empty sender for Backup takeover, counting the
+    /// `newly_dropped` skipped positions not already counted. A later NAK
+    /// into the skipped range lies below the new base and gets a DROPREQ.
     pub(crate) fn skip_to_sequence_number(
         &mut self,
-        wire_from: u32,
         newly_dropped: u32,
         sequence_number: u32,
     ) -> bool {
         if !self.synchronize_next_sequence_number(sequence_number) {
             return false;
         }
-        self.peer_ack = wire_from & SEQUENCE_MASK;
         self.total_dropped = self.total_dropped.saturating_add(u64::from(newly_dropped));
         true
     }
@@ -1783,15 +1785,28 @@ impl SenderBuffer {
         self.total_acks_received = self.total_acks_received.saturating_add(1);
         let acked = self.discard_acked(ack_seq);
         self.total_bytes_acked = self.total_bytes_acked.saturating_add(acked);
-        // An ACK into the drops retired without one moves nothing, but it
-        // narrows what a later NAK may still name.
+        // Applied or not, an ACK no later than the base is the peer's word
+        // that it holds everything before it: a NAK into that is stale. Only
+        // one within a window of the base is credible; one further behind
+        // (stale or spoofed) would, once the base moves on, wrap to read as
+        // ahead of it.
         if ack_seq & !SEQUENCE_MASK == 0
-            && sequence_less_than(self.peer_ack, ack_seq)
-            && !sequence_less_than(self.oldest_unacked, ack_seq)
+            && self.oldest_unacked.wrapping_sub(ack_seq) & SEQUENCE_MASK <= self.negotiated_window
+            && self
+                .peer_ack()
+                .is_none_or(|acked| sequence_less_than(acked, ack_seq))
         {
             self.peer_ack = ack_seq;
         }
         self.update_pacing_period();
+    }
+
+    /// `peer_ack` before the peer sent an ACK since the sequence was set.
+    const NO_PEER_ACK: u32 = u32::MAX;
+
+    /// The newest cumulative ACK the peer sent since the sequence was set.
+    fn peer_ack(&self) -> Option<u32> {
+        (self.peer_ack != Self::NO_PEER_ACK).then_some(self.peer_ack)
     }
 
     /// Discard as `discard_acked(seq)` would for every `seq` of
@@ -1862,7 +1877,6 @@ impl SenderBuffer {
         }
 
         self.oldest_unacked = ack_seq;
-        self.peer_ack = ack_seq;
         // Records the ACK retired entirely leave in one step: they are the
         // front of the sequence-ordered list.
         let retired_records = self.drop_records_before(ack_seq);
@@ -2059,8 +2073,8 @@ impl SenderBuffer {
             tombstones: Vec::new(),
             seen_starts: BTreeSet::new(),
             known_run: None,
+            acked_end: self.peer_ack(),
             retired_from: self.oldest_unacked,
-            dropped_from: self.peer_ack,
             sent_end: self.next_seq,
             newest_submitted: self.newest_submitted,
             arrived_at: now,
@@ -2182,14 +2196,14 @@ impl SenderBuffer {
 
     /// Validate `sequence`, one position of a range ending at `last_seq`;
     /// returns the last position the check covered (a whole known tombstone
-    /// run or retired range is stepped over), `None` if no peer could have
-    /// reported it.
+    /// run, acknowledged or below-base range is stepped over), `None` if no
+    /// peer could have reported it.
     ///
-    /// Credible means retained when the report arrived, and either a
-    /// tombstone or submitted by then, or a drop retired without a peer ACK
-    /// by then. A position missing now was never sent, already acknowledged
-    /// when the report arrived, or outside the retained span, unless an ACK
-    /// retired it since the report arrived.
+    /// Credible means below the base when the report arrived (skipped if the
+    /// peer had acknowledged it, else answered with a DROPREQ), or retained
+    /// then and either a tombstone or submitted by then. A position missing
+    /// now at or after the base was never sent or is outside the retained
+    /// span, unless an ACK retired it since the report arrived.
     fn validate_nak_position(
         &self,
         report: &mut PendingNak,
@@ -2208,9 +2222,10 @@ impl SenderBuffer {
             });
         }
         report.known_run = None;
-        if !sequence_less_than(sequence, report.dropped_from)
-            && sequence_less_than(sequence, report.retired_from)
-        {
+        if let Some(last) = Self::skip_nak_acked(report, sequence, last_seq, budget) {
+            return Some(last);
+        }
+        if sequence_less_than(sequence, report.retired_from) {
             return Some(Self::record_nak_retired(report, sequence, last_seq, budget));
         }
         // Retained and sent when the report arrived: anything else is a
@@ -2236,10 +2251,13 @@ impl SenderBuffer {
     }
 
     /// Record the part of a range from `sequence` (up to `last_seq`) that
-    /// lies in drops retired without a peer ACK, for one DROPREQ with message
-    /// number 0, as libsrt answers a NAK below its fake ACK
-    /// (core.cpp:9150-9200). Charges the part's span to `budget`; returns
-    /// its last position.
+    /// lies below the sender's base for one DROPREQ with message number 0,
+    /// as libsrt answers a NAK below `m_iSndLastAck`, its peer or fake ACK
+    /// (`processCtrlLossReport`, core.cpp:9150-9200): retired as dropped,
+    /// skipped by a resynchronization, or never sent here, it can no longer
+    /// be sent. A range reaching the base is split; its retained part is
+    /// retransmitted. Charges the part's span to `budget`; returns its last
+    /// position.
     fn record_nak_retired(
         report: &mut PendingNak,
         sequence: u32,
@@ -2262,6 +2280,35 @@ impl SenderBuffer {
         }
         report.known_run = Some((sequence, last));
         last
+    }
+
+    /// Step over the part of a range from `sequence` (up to `last_seq`) that
+    /// the peer had acknowledged when the report arrived, answering nothing:
+    /// the report is stale (a later ACK overtook it), and a DROPREQ for a
+    /// packet the peer holds could make a receiver discard it. Only a part
+    /// below the base is ever skipped, so no floor can hide a live position.
+    /// Charges the part's span to `budget`; `None` if `sequence` is not
+    /// acknowledged.
+    fn skip_nak_acked(
+        report: &PendingNak,
+        sequence: u32,
+        last_seq: u32,
+        budget: &mut u32,
+    ) -> Option<u32> {
+        let acked_end = report.acked_end?;
+        // Both bounds are measured forward from `sequence`, so neither can
+        // wrap into a skip past the other.
+        if !sequence_less_than(sequence, acked_end)
+            || !sequence_less_than(sequence, report.retired_from)
+        {
+            return None;
+        }
+        let to_acked = acked_end.wrapping_sub(sequence) & SEQUENCE_MASK;
+        let to_base = report.retired_from.wrapping_sub(sequence) & SEQUENCE_MASK;
+        let to_last = last_seq.wrapping_sub(sequence) & SEQUENCE_MASK;
+        let span = (to_acked.min(to_base) - 1).min(to_last);
+        *budget = budget.saturating_sub(span);
+        Some(sequence.wrapping_add(span) & SEQUENCE_MASK)
     }
 
     /// Record the tombstone run holding `sequence` for DROPREQ, once per
@@ -2488,8 +2535,8 @@ impl SenderBuffer {
     /// does (core.cpp:6806-6870): their window storage returns, and the
     /// flow credit moves on by the positions retired, as if the peer had
     /// acknowledged them. A peer that stops acknowledging after drops cannot
-    /// wedge the sender. `peer_ack` stays where the peer left it, so a later
-    /// NAK into them is answered with a DROPREQ for the range. Each position
+    /// wedge the sender. A later NAK into them lies below the base and is
+    /// answered with a DROPREQ for the range. Each position
     /// is walked once, when it retires; the walk stops at the first one that
     /// cannot.
     fn retire_notified_drops(&mut self) {
@@ -2509,9 +2556,7 @@ impl SenderBuffer {
         if retired == 0 {
             return;
         }
-        let peer_ack = self.peer_ack;
         self.discard_acked(end);
-        self.peer_ack = peer_ack;
         self.peer_window_end = self.peer_window_end.wrapping_add(retired) & SEQUENCE_MASK;
     }
 
@@ -4869,7 +4914,7 @@ mod tests {
     /// A NAK into drops retired without a peer ACK is answered with one
     /// DROPREQ per range, message number 0, as libsrt answers a NAK below its
     /// fake ACK (core.cpp:9150-9200). A peer ACK below them moves nothing but
-    /// narrows what a NAK may still name.
+    /// narrows the answer: what the peer acknowledged is skipped silently.
     #[test]
     fn a_nak_into_retired_drops_is_answered_with_a_dropreq_for_the_range() {
         const WINDOW: u32 = 32;
@@ -4911,7 +4956,7 @@ mod tests {
         assert_eq!(buf.oldest_unacked_sequence(), WINDOW);
         assert_eq!(
             nak(&mut buf, 0, 0),
-            Err(InvalidNak),
+            Ok(Vec::new()),
             "the peer acknowledged it"
         );
         assert_eq!(
@@ -4919,6 +4964,177 @@ mod tests {
             Ok(vec![retired(WINDOW / 2, WINDOW - 1)])
         );
         assert_eq!(buf.stats().packets_in_loss_list, 1, "the live position");
+    }
+
+    /// A loss report a later ACK overtook names packets the peer has since
+    /// confirmed. That part is skipped, with no retransmission and no
+    /// DROPREQ, which could make a receiver discard the packet it recovered;
+    /// the retained rest of the range is still retransmitted.
+    #[test]
+    fn a_nak_an_ack_overtook_is_skipped_without_a_dropreq() {
+        let now = Timestamp::default();
+        let mut buf = SenderBuffer::new(0, 32, 120);
+        for _ in 0..3 {
+            buf.push_submitted(vec![1], 1, 1, now).expect("admitted");
+        }
+        buf.handle_ack(3);
+        let nak = |buf: &mut SenderBuffer, first_seq, last_seq| {
+            buf.handle_nak_ranges(
+                &[LossRange {
+                    first_seq,
+                    last_seq,
+                }],
+                now,
+            )
+        };
+        assert_eq!(nak(&mut buf, 1, 1), Ok(Vec::new()));
+        assert_eq!(buf.stats().packets_in_loss_list, 0);
+
+        for _ in 0..2 {
+            buf.push_submitted(vec![1], 1, 1, now).expect("admitted");
+        }
+        assert_eq!(nak(&mut buf, 1, 4), Ok(Vec::new()));
+        let resent: Vec<u32> = std::iter::from_fn(|| buf.pop_retransmit(1, now))
+            .map(|(header, _)| header.sequence_number)
+            .collect();
+        assert_eq!(resent, [3, 4]);
+    }
+
+    /// An ACK as far behind a base of 0 as still reads as behind it.
+    const FAR_BEHIND_ZERO: u32 = 0x4000_0001;
+
+    /// A stale or spoofed ACK almost half the sequence space behind the base
+    /// must not become the NAK floor: once the base moved on, it would read
+    /// as ahead of it and no real ACK could replace it. Every position a NAK
+    /// named after the base would then be stepped over unchecked: a retained
+    /// dropped message would get no DROPREQ (its receiver keeps reporting it
+    /// until its own expiry), and a report naming a position never sent
+    /// would pass as credible peer activity.
+    #[test]
+    fn a_stale_ack_far_behind_the_base_cannot_hide_positions_after_it() {
+        let now = Timestamp::default();
+        let mut buf = SenderBuffer::new(0, 32, 10);
+        buf.handle_ack(FAR_BEHIND_ZERO);
+        for _ in 0..3 {
+            buf.push_submitted(vec![1], 1, 1, now).expect("admitted");
+        }
+        buf.handle_ack(3);
+        for _ in 0..3 {
+            buf.push_submitted(vec![1], 1, 1, now).expect("admitted");
+        }
+        let dropped = buf.drop_expired(Timestamp::from_micros(1_000_001));
+        assert_eq!(dropped_seqs(&dropped), [3, 4, 5]);
+
+        let nak = |buf: &mut SenderBuffer, first_seq, last_seq| {
+            buf.handle_nak_ranges(
+                &[LossRange {
+                    first_seq,
+                    last_seq,
+                }],
+                now,
+            )
+        };
+        assert_eq!(nak(&mut buf, 3, 5), Ok(dropped));
+        assert_eq!(nak(&mut buf, 6, 6), Err(InvalidNak), "never sent");
+    }
+
+    /// Only an ACK within a window of the base is a peer ACK: one further
+    /// behind leaves drops later retired without a peer ACK answerable with
+    /// a DROPREQ.
+    #[test]
+    fn an_ack_beyond_a_window_behind_the_base_is_not_a_peer_ack() {
+        const WINDOW: u32 = 32;
+        let now = Timestamp::default();
+        let mut buf = SenderBuffer::new(0, WINDOW, 10);
+        buf.handle_ack(FAR_BEHIND_ZERO);
+        for _ in 0..WINDOW {
+            buf.push_submitted(vec![1; 64], 1, 1, now)
+                .expect("admitted");
+        }
+        for message in buf.drop_expired(Timestamp::from_micros(1_000_001)) {
+            buf.note_dropreq_submitted(message.first_seq, message.last_seq);
+        }
+        assert!(
+            buf.drop_expired(Timestamp::from_micros(1_000_002))
+                .is_empty()
+        );
+        assert_eq!(buf.oldest_unacked_sequence(), WINDOW);
+
+        // From 2 on, the far ACK reads as ahead of the position.
+        let report = [LossRange {
+            first_seq: 2,
+            last_seq: WINDOW - 1,
+        }];
+        assert_eq!(
+            buf.handle_nak_ranges(&report, now),
+            Ok(vec![DroppedMessage {
+                message_number: 0,
+                first_seq: 2,
+                last_seq: WINDOW - 1,
+            }])
+        );
+    }
+
+    /// Whatever the floor holds, a NAK position at or after the base is
+    /// never stepped over: a floor read as ahead of the base (as one left
+    /// behind by retirements without a peer ACK could after a wrap) still
+    /// leaves retained drops answered and never-sent positions rejected.
+    #[test]
+    fn a_floor_ahead_of_the_base_never_hides_a_position_after_it() {
+        let now = Timestamp::default();
+        let mut buf = SenderBuffer::new(0, 32, 10);
+        for _ in 0..3 {
+            buf.push_submitted(vec![1], 1, 1, now).expect("admitted");
+        }
+        let dropped = buf.drop_expired(Timestamp::from_micros(1_000_001));
+        buf.peer_ack = 5;
+
+        let nak = |buf: &mut SenderBuffer, first_seq, last_seq| {
+            buf.handle_nak_ranges(
+                &[LossRange {
+                    first_seq,
+                    last_seq,
+                }],
+                now,
+            )
+        };
+        assert_eq!(nak(&mut buf, 0, 2), Ok(dropped));
+        assert_eq!(nak(&mut buf, 3, 3), Err(InvalidNak), "never sent");
+    }
+
+    /// A NAK range reaching below the sender's base, as one from a receiver
+    /// that had not seen the old carrier's last packets before a no-gap
+    /// Backup takeover, is split as libsrt's `processCtrlLossReport` splits
+    /// it: one DROPREQ (message number 0) for the part below
+    /// `m_iSndLastAck`, retransmission for the retained rest. The report was
+    /// rejected whole before, so 1000 and 1001 were never resent.
+    #[test]
+    fn a_nak_reaching_below_the_base_gets_a_dropreq_and_retransmits_the_rest() {
+        let now = Timestamp::default();
+        let mut buf = SenderBuffer::new(0, 32, 120);
+        assert!(buf.synchronize_next_sequence_number(1000));
+        for _ in 0..2 {
+            buf.push_submitted(vec![1], 1, 1, now).expect("admitted");
+        }
+
+        assert_eq!(
+            buf.handle_nak_ranges(
+                &[LossRange {
+                    first_seq: 990,
+                    last_seq: 1001,
+                }],
+                now,
+            ),
+            Ok(vec![DroppedMessage {
+                message_number: 0,
+                first_seq: 990,
+                last_seq: 999,
+            }])
+        );
+        let resent: Vec<u32> = std::iter::from_fn(|| buf.pop_retransmit(1, now))
+            .map(|(header, _)| header.sequence_number)
+            .collect();
+        assert_eq!(resent, [1000, 1001]);
     }
 
     /// A NAK range spanning more tombstoned messages than

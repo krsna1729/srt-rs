@@ -455,7 +455,7 @@ proptest! {
         let mut model_oldest_unacked = initial_seq & MASK;
         // The newest real cumulative ACK; `[model_peer_ack,
         // model_oldest_unacked)` are drops retired without one.
-        let mut model_peer_ack = initial_seq & MASK;
+        let mut model_peer_ack: Option<u32> = None;
         // Tombstones whose DROPREQ went out.
         let mut model_notified = HashSet::new();
         let less = |a: u32, b: u32| {
@@ -541,7 +541,7 @@ proptest! {
                             cur = cur.wrapping_add(1) & MASK;
                         }
                         model_oldest_unacked = ack_seq;
-                        model_peer_ack = ack_seq;
+                        model_peer_ack = Some(ack_seq);
                     }
                 }
                 2 => {
@@ -552,13 +552,12 @@ proptest! {
                         model_oldest_unacked | 0x8000_0000
                     };
                     buf.handle_ack(stale_ack);
-                    // An ACK into the retired drops narrows what a NAK may
-                    // name, and moves nothing else.
+                    // A stale ACK moves nothing, but one into the retired
+                    // drops narrows what a NAK is answered with.
                     if stale_ack & !MASK == 0
-                        && less(model_peer_ack, stale_ack)
-                        && !less(model_oldest_unacked, stale_ack)
+                        && model_peer_ack.is_none_or(|acked| less(acked, stale_ack))
                     {
-                        model_peer_ack = stale_ack;
+                        model_peer_ack = Some(stale_ack);
                     }
                 }
                 3 => {
@@ -670,20 +669,29 @@ proptest! {
                     }
                 }
             }
-            // A NAK into the retired drops (at most a window of them, the
-            // most a report may name) is answered with one DROPREQ for the
-            // range, and queues nothing.
-            if model_peer_ack != model_oldest_unacked {
-                let retired_span = model_oldest_unacked.wrapping_sub(model_peer_ack) & MASK;
-                let first_seq = model_oldest_unacked.wrapping_sub(retired_span.min(window_size)) & MASK;
-                let last_seq = model_oldest_unacked.wrapping_sub(1) & MASK;
-                let queued_before = buf.stats().packets_in_loss_list;
-                prop_assert_eq!(
-                    buf.handle_nak_ranges(&[LossRange { first_seq, last_seq }], now),
-                    Ok(vec![DroppedMessage { message_number: 0, first_seq, last_seq }])
-                );
-                prop_assert_eq!(buf.stats().packets_in_loss_list, queued_before);
-            }
+            // A NAK below the base (at most a window, the most a report may
+            // name) queues nothing. The part the peer acknowledged is
+            // skipped; the rest, retired as dropped or never sent, is
+            // answered with one DROPREQ, as libsrt answers a NAK below
+            // `m_iSndLastAck`.
+            let below_span = 1 + step as u32 % window_size;
+            let first_seq = model_oldest_unacked.wrapping_sub(below_span) & MASK;
+            let last_seq = model_oldest_unacked.wrapping_sub(1) & MASK;
+            let answered_from = match model_peer_ack {
+                Some(acked) if less(first_seq, acked) => acked,
+                _ => first_seq,
+            };
+            let expected = if answered_from == model_oldest_unacked {
+                Vec::new()
+            } else {
+                vec![DroppedMessage { message_number: 0, first_seq: answered_from, last_seq }]
+            };
+            let queued_before = buf.stats().packets_in_loss_list;
+            prop_assert_eq!(
+                buf.handle_nak_ranges(&[LossRange { first_seq, last_seq }], now),
+                Ok(expected)
+            );
+            prop_assert_eq!(buf.stats().packets_in_loss_list, queued_before);
 
             // Assert invariants after each operation
             prop_assert_eq!(buf.oldest_unacked_sequence(), model_oldest_unacked);

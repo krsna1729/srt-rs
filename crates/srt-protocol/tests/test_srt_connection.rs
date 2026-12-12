@@ -1976,6 +1976,123 @@ fn dropreq_rejects_range_larger_than_receive_window() {
     assert_eq!(listener.state(), ConnectionState::Connected);
 }
 
+/// A live pair whose receiver holds DATA for 120 ms before delivery, so a
+/// recovered packet is still buffered when a late control arrives.
+fn buffered_live_pair() -> (SrtConnection, SrtConnection) {
+    let options = || ConnectionOptions {
+        tsbpd_delay: 120,
+        ..Default::default()
+    };
+    let mut caller = SrtConnection::new_caller(options());
+    let mut listener = SrtConnection::new_listener(options());
+    establish_connection(&mut caller, &mut listener).expect("connected");
+    (caller, listener)
+}
+
+/// Send three payloads from the caller; returns their DATA datagrams.
+fn send_three(caller: &mut SrtConnection, now: Timestamp) -> Vec<Vec<u8>> {
+    for payload in [b"zero", b"one!", b"two!"] {
+        caller.send(payload, now).expect("send");
+    }
+    let datagrams: Vec<Vec<u8>> = drain_data_datagrams(caller)
+        .into_iter()
+        .map(|(_, _, _, wire)| wire)
+        .collect();
+    assert_eq!(datagrams.len(), 3);
+    datagrams
+}
+
+/// Run the listener's ACK ticks past the TSBPD delay, collecting delivery.
+fn deliver_until(listener: &mut SrtConnection, from_us: u64, until_us: u64) -> Vec<Vec<u8>> {
+    let mut received = Vec::new();
+    let mut now_us = from_us;
+    while now_us <= until_us {
+        listener
+            .handle_timer(TimerId::Ack, ts(now_us))
+            .expect("ACK tick");
+        received.extend(collect_received_data(listener));
+        now_us += 10_000;
+    }
+    received
+}
+
+fn three_payloads() -> Vec<Vec<u8>> {
+    vec![b"zero".to_vec(), b"one!".to_vec(), b"two!".to_vec()]
+}
+
+/// A loss report that a later ACK overtook: the receiver reports DATA 1
+/// lost, recovers it, and acknowledges past it, and the ACK reaches the
+/// sender before the report. The sender must not answer the stale report
+/// in a way that costs the receiver the packet it recovered.
+#[test]
+fn a_loss_report_an_ack_overtook_keeps_the_recovered_packet() {
+    let (mut caller, mut listener) = buffered_live_pair();
+    let datagrams = send_three(&mut caller, ts(1_000));
+
+    listener.feed_recv_buf(&datagrams[0], ts(1_000)).unwrap();
+    listener.feed_recv_buf(&datagrams[2], ts(1_000)).unwrap();
+    let mut delayed = Vec::new();
+    while let Some(output) = listener.poll_output().unwrap() {
+        if let ConnectionOutput::SendPacket(data) = output {
+            delayed.push(data);
+        }
+    }
+    assert!(
+        delayed.iter().any(|data| matches!(
+            SrtPacket::decode(data),
+            Ok(SrtPacket::Control(packet)) if packet.control_type == ControlType::Nak
+        )),
+        "the gap is reported"
+    );
+
+    listener.feed_recv_buf(&datagrams[1], ts(2_000)).unwrap();
+    listener
+        .handle_timer(TimerId::Ack, ts(11_000))
+        .expect("ACK tick");
+    transfer_listener_to_caller(&mut listener, &mut caller, ts(12_000));
+    for data in &delayed {
+        let _ = caller.feed_recv_buf(data, ts(13_000));
+    }
+    transfer_caller_to_listener(&mut caller, &mut listener, ts(14_000));
+
+    assert_eq!(
+        deliver_until(&mut listener, 20_000, 300_000),
+        three_payloads()
+    );
+}
+
+/// A DROPREQ naming no message (message number 0) gives up only what is
+/// missing: libsrt sends one for any loss report below its last ACK, so it
+/// can name a packet the receiver recovered since, and libsrt's own
+/// receiver keeps received packets (`processCtrlDropReq`).
+#[test]
+fn an_unnamed_dropreq_keeps_packets_already_received() {
+    let (mut caller, mut listener) = buffered_live_pair();
+    let datagrams = send_three(&mut caller, ts(1_000));
+    for data in &datagrams {
+        listener.feed_recv_buf(data, ts(1_000)).unwrap();
+    }
+    let first_seq = decoded_data(&datagrams[1]).sequence_number;
+
+    let mut dropreq = ControlPacket::new(ControlType::DropReq, 100, listener.socket_id());
+    let mut cif = Vec::with_capacity(8);
+    srt_proto::write_u32(&mut cif, first_seq);
+    srt_proto::write_u32(&mut cif, first_seq);
+    dropreq.control_info = cif;
+    let mut encoded = Vec::new();
+    dropreq
+        .encode(&mut encoded)
+        .expect("packet fits configured datagram bound");
+    listener
+        .feed_recv_buf(&encoded, ts(2_000))
+        .expect("feed DROPREQ");
+
+    assert_eq!(
+        deliver_until(&mut listener, 10_000, 300_000),
+        three_payloads()
+    );
+}
+
 // ============================================================================
 // V01: deterministic simulation of scenarios not previously covered at the
 // full-connection level (key rotation over the wire, sequence-number wrap
