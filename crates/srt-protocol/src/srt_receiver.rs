@@ -1277,6 +1277,12 @@ impl ReceiverBuffer {
         self.expected_seq
     }
 
+    /// A missing position the receiver has already given up on. Received
+    /// packets may still be buffered behind the cumulative ACK for playout.
+    pub(crate) fn is_retired_position(&self, sequence: u32) -> bool {
+        sequence_less_than(sequence, self.expected_seq) && !self.packets.contains_key(sequence)
+    }
+
     /// Forcibly advance the next expected sequence number to at least
     /// `sequence_number`, discarding buffered packets and loss-list entries
     /// that fall below it. A no-op if `sequence_number` is not ahead of the
@@ -2250,8 +2256,8 @@ impl ReceiverBuffer {
     }
 
     /// Drop all packets in the 31-bit sequence range `[first_seq, last_seq]`
-    /// from both the packet buffer and the loss list (DROPREQ path for a
-    /// named message).
+    /// from both the packet buffer and the loss list. Wire DROPREQ uses
+    /// [`Self::drop_missing_range`] instead.
     ///
     /// The inclusive range must fit within the negotiated receive window so
     /// this method cannot be used to force unbounded iteration or allocation.
@@ -2265,12 +2271,8 @@ impl ReceiverBuffer {
     }
 
     /// Give up the missing positions of `[first_seq, last_seq]`, keeping
-    /// every packet already received there: the path for a DROPREQ naming
-    /// no message (message number 0). Such a request may answer a loss
-    /// report that a later ACK overtook, so it can name a packet recovered
-    /// since. libsrt never drops a received packet for a DROPREQ: with TSBPD
-    /// and TLPKTDROP it only clears the loss lists, otherwise it drops with
-    /// `KEEP_EXISTING` (`processCtrlDropReq`). Same bounds and cost as
+    /// all DATA that has already arrived. Used for wire DROPREQ regardless
+    /// of the message number, as in libsrt. Same bounds and cost as
     /// [`Self::drop_range`].
     pub fn drop_missing_range(
         &mut self,

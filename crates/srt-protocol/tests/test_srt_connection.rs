@@ -1847,7 +1847,7 @@ fn multiple_messages_reassemble_independently() {
 }
 
 #[test]
-fn dropreq_drops_receiver_message() {
+fn named_dropreq_discards_a_missing_fragment_without_blocking_the_next_message() {
     let mut caller = SrtConnection::new_caller(test_options());
     let mut listener = SrtConnection::new_listener(test_options());
     establish_connection(&mut caller, &mut listener).expect("connected");
@@ -1910,14 +1910,14 @@ fn dropreq_drops_receiver_message() {
         .encode(&mut buf)
         .expect("packet fits configured datagram bound");
 
+    // An already-buffered suffix cannot complete a message with a hole.
+    listener
+        .feed_recv_buf(packets.last().unwrap(), now)
+        .unwrap();
     listener.feed_recv_buf(&buf, now).expect("feed dropreq");
-
-    // After DROPREQ, remaining fragments should not produce a message.
-    for pkt in &packets[1..] {
-        let _ = listener.feed_recv_buf(pkt, now);
-    }
-    let received = collect_received_data(&mut listener);
-    assert!(received.is_empty(), "dropped message should not reassemble");
+    caller.send(b"next", now).unwrap();
+    transfer_caller_to_listener(&mut caller, &mut listener, now);
+    assert_eq!(collect_received_data(&mut listener), [b"next".to_vec()]);
 }
 
 #[test]
