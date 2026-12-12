@@ -2237,7 +2237,8 @@ impl ReceiverBuffer {
     }
 
     /// Drop all packets in the 31-bit sequence range `[first_seq, last_seq]`
-    /// from both the packet buffer and the loss list (DROPREQ path).
+    /// from both the packet buffer and the loss list (DROPREQ path for a
+    /// named message).
     ///
     /// The inclusive range must fit within the negotiated receive window so
     /// this method cannot be used to force unbounded iteration or allocation.
@@ -2247,6 +2248,31 @@ impl ReceiverBuffer {
     /// storage is released at most one visit's budget at a time; see
     /// [`Self::release_retired_packets`].
     pub fn drop_range(&mut self, first_seq: u32, last_seq: u32) -> Result<DropRangeSummary, Error> {
+        self.apply_drop_range(first_seq, last_seq, true)
+    }
+
+    /// Give up the missing positions of `[first_seq, last_seq]`, keeping
+    /// every packet already received there: the path for a DROPREQ naming
+    /// no message (message number 0). Such a request may answer a loss
+    /// report that a later ACK overtook, so it can name a packet recovered
+    /// since. libsrt never drops a received packet for a DROPREQ: with TSBPD
+    /// and TLPKTDROP it only clears the loss lists, otherwise it drops with
+    /// `KEEP_EXISTING` (`processCtrlDropReq`). Same bounds and cost as
+    /// [`Self::drop_range`].
+    pub fn drop_missing_range(
+        &mut self,
+        first_seq: u32,
+        last_seq: u32,
+    ) -> Result<DropRangeSummary, Error> {
+        self.apply_drop_range(first_seq, last_seq, false)
+    }
+
+    fn apply_drop_range(
+        &mut self,
+        first_seq: u32,
+        last_seq: u32,
+        remove_received: bool,
+    ) -> Result<DropRangeSummary, Error> {
         let distance = self.validate_drop_range(first_seq, last_seq)?;
         self.record_ack_evidence(last_seq);
         let sequence_count = distance + 1;
@@ -2261,7 +2287,11 @@ impl ReceiverBuffer {
         // Remove only packets in the requested circular interval. Those
         // become unreachable at once; their storage is released in bounded
         // visits, independent of the interval width.
-        let packets_removed = self.remove_drop_packets(first_seq, last_seq);
+        let packets_removed = if remove_received {
+            self.remove_drop_packets(first_seq, last_seq)
+        } else {
+            0
+        };
         let losses_removed = self.loss_list.remove_range(first_seq, sequence_count);
 
         // Older positions count only if they were still buffered or missing.

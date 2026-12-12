@@ -453,8 +453,15 @@ proptest! {
         let mut model_queue = std::collections::VecDeque::new();
         let mut model_retransmit_set = std::collections::HashSet::new();
         let mut model_oldest_unacked = initial_seq & MASK;
+        // The newest real cumulative ACK; `[model_peer_ack,
+        // model_oldest_unacked)` are drops retired without one.
+        let mut model_peer_ack: Option<u32> = None;
         // Tombstones whose DROPREQ went out.
         let mut model_notified = HashSet::new();
+        let less = |a: u32, b: u32| {
+            let distance = b.wrapping_sub(a) & MASK;
+            distance > 0 && distance < 0x4000_0000
+        };
         let room = |retained: usize, flight: usize, to_end: u32| {
             retained < window_size as usize
                 && flight < window_size as usize
@@ -534,6 +541,7 @@ proptest! {
                             cur = cur.wrapping_add(1) & MASK;
                         }
                         model_oldest_unacked = ack_seq;
+                        model_peer_ack = Some(ack_seq);
                     }
                 }
                 2 => {
@@ -544,7 +552,13 @@ proptest! {
                         model_oldest_unacked | 0x8000_0000
                     };
                     buf.handle_ack(stale_ack);
-                    // A stale ACK moves nothing.
+                    // A stale ACK moves nothing, but one into the retired
+                    // drops narrows what a NAK is answered with.
+                    if stale_ack & !MASK == 0
+                        && model_peer_ack.is_none_or(|acked| less(acked, stale_ack))
+                    {
+                        model_peer_ack = Some(stale_ack);
+                    }
                 }
                 3 => {
                     // Future / out-of-window ACK (strictly ahead of next_seq)
@@ -656,17 +670,26 @@ proptest! {
                 }
             }
             // A NAK below the base (at most a window, the most a report may
-            // name) is answered with one DROPREQ for the range, whether the
-            // peer acknowledged it, it retired as dropped, or it was never
-            // sent, and queues nothing, as libsrt answers a NAK below
+            // name) queues nothing. The part the peer acknowledged is
+            // skipped; the rest, retired as dropped or never sent, is
+            // answered with one DROPREQ, as libsrt answers a NAK below
             // `m_iSndLastAck`.
             let below_span = 1 + step as u32 % window_size;
             let first_seq = model_oldest_unacked.wrapping_sub(below_span) & MASK;
             let last_seq = model_oldest_unacked.wrapping_sub(1) & MASK;
+            let answered_from = match model_peer_ack {
+                Some(acked) if less(first_seq, acked) => acked,
+                _ => first_seq,
+            };
+            let expected = if answered_from == model_oldest_unacked {
+                Vec::new()
+            } else {
+                vec![DroppedMessage { message_number: 0, first_seq: answered_from, last_seq }]
+            };
             let queued_before = buf.stats().packets_in_loss_list;
             prop_assert_eq!(
                 buf.handle_nak_ranges(&[LossRange { first_seq, last_seq }], now),
-                Ok(vec![DroppedMessage { message_number: 0, first_seq, last_seq }])
+                Ok(expected)
             );
             prop_assert_eq!(buf.stats().packets_in_loss_list, queued_before);
 

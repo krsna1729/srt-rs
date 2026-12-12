@@ -5150,7 +5150,14 @@ impl SrtConnection {
             return Err(Error::invalid_data("DROPREQ sequence has high bit set"));
         }
         if let Some(receiver) = self.receiver.as_mut() {
-            receiver.drop_range(first_seq, last_seq)?;
+            // Message number 0 names no message: a sender's answer to a loss
+            // report below its base, which a later ACK may have overtaken,
+            // or a takeover skip. Only a named message's packets are removed.
+            if message_number == 0 {
+                receiver.drop_missing_range(first_seq, last_seq)?;
+            } else {
+                receiver.drop_range(first_seq, last_seq)?;
+            }
             if let Some(crypto) = self.crypto.as_deref_mut() {
                 crypto.advance_rx_sequence(receiver.expected_sequence());
             }
