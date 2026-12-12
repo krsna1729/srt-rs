@@ -1786,9 +1786,12 @@ impl SenderBuffer {
         let acked = self.discard_acked(ack_seq);
         self.total_bytes_acked = self.total_bytes_acked.saturating_add(acked);
         // Applied or not, an ACK no later than the base is the peer's word
-        // that it holds everything before it: a NAK into that is stale.
+        // that it holds everything before it: a NAK into that is stale. Only
+        // one within a window of the base is credible; one further behind
+        // (stale or spoofed) would, once the base moves on, wrap to read as
+        // ahead of it.
         if ack_seq & !SEQUENCE_MASK == 0
-            && !sequence_less_than(self.oldest_unacked, ack_seq)
+            && self.oldest_unacked.wrapping_sub(ack_seq) & SEQUENCE_MASK <= self.negotiated_window
             && self
                 .peer_ack()
                 .is_none_or(|acked| sequence_less_than(acked, ack_seq))
@@ -2282,8 +2285,10 @@ impl SenderBuffer {
     /// Step over the part of a range from `sequence` (up to `last_seq`) that
     /// the peer had acknowledged when the report arrived, answering nothing:
     /// the report is stale (a later ACK overtook it), and a DROPREQ for a
-    /// packet the peer holds could make a receiver discard it. Charges the
-    /// part's span to `budget`; `None` if `sequence` is not acknowledged.
+    /// packet the peer holds could make a receiver discard it. Only a part
+    /// below the base is ever skipped, so no floor can hide a live position.
+    /// Charges the part's span to `budget`; `None` if `sequence` is not
+    /// acknowledged.
     fn skip_nak_acked(
         report: &PendingNak,
         sequence: u32,
@@ -2291,17 +2296,19 @@ impl SenderBuffer {
         budget: &mut u32,
     ) -> Option<u32> {
         let acked_end = report.acked_end?;
-        if !sequence_less_than(sequence, acked_end) {
+        // Both bounds are measured forward from `sequence`, so neither can
+        // wrap into a skip past the other.
+        if !sequence_less_than(sequence, acked_end)
+            || !sequence_less_than(sequence, report.retired_from)
+        {
             return None;
         }
-        let acked_last = acked_end.wrapping_sub(1) & SEQUENCE_MASK;
-        let last = if sequence_less_than(acked_last, last_seq) {
-            acked_last
-        } else {
-            last_seq
-        };
-        *budget = budget.saturating_sub(last.wrapping_sub(sequence) & SEQUENCE_MASK);
-        Some(last)
+        let to_acked = acked_end.wrapping_sub(sequence) & SEQUENCE_MASK;
+        let to_base = report.retired_from.wrapping_sub(sequence) & SEQUENCE_MASK;
+        let to_last = last_seq.wrapping_sub(sequence) & SEQUENCE_MASK;
+        let span = (to_acked.min(to_base) - 1).min(to_last);
+        *budget = budget.saturating_sub(span);
+        Some(sequence.wrapping_add(span) & SEQUENCE_MASK)
     }
 
     /// Record the tombstone run holding `sequence` for DROPREQ, once per
@@ -4991,6 +4998,108 @@ mod tests {
             .map(|(header, _)| header.sequence_number)
             .collect();
         assert_eq!(resent, [3, 4]);
+    }
+
+    /// An ACK as far behind a base of 0 as still reads as behind it.
+    const FAR_BEHIND_ZERO: u32 = 0x4000_0001;
+
+    /// A stale or spoofed ACK almost half the sequence space behind the base
+    /// must not become the NAK floor: once the base moved on, it would read
+    /// as ahead of it and no real ACK could replace it. Every position a NAK
+    /// named after the base would then be stepped over unchecked: a retained
+    /// dropped message would get no DROPREQ (its receiver keeps reporting it
+    /// until its own expiry), and a report naming a position never sent
+    /// would pass as credible peer activity.
+    #[test]
+    fn a_stale_ack_far_behind_the_base_cannot_hide_positions_after_it() {
+        let now = Timestamp::default();
+        let mut buf = SenderBuffer::new(0, 32, 10);
+        buf.handle_ack(FAR_BEHIND_ZERO);
+        for _ in 0..3 {
+            buf.push_submitted(vec![1], 1, 1, now).expect("admitted");
+        }
+        buf.handle_ack(3);
+        for _ in 0..3 {
+            buf.push_submitted(vec![1], 1, 1, now).expect("admitted");
+        }
+        let dropped = buf.drop_expired(Timestamp::from_micros(1_000_001));
+        assert_eq!(dropped_seqs(&dropped), [3, 4, 5]);
+
+        let nak = |buf: &mut SenderBuffer, first_seq, last_seq| {
+            buf.handle_nak_ranges(
+                &[LossRange {
+                    first_seq,
+                    last_seq,
+                }],
+                now,
+            )
+        };
+        assert_eq!(nak(&mut buf, 3, 5), Ok(dropped));
+        assert_eq!(nak(&mut buf, 6, 6), Err(InvalidNak), "never sent");
+    }
+
+    /// Only an ACK within a window of the base is a peer ACK: one further
+    /// behind leaves drops later retired without a peer ACK answerable with
+    /// a DROPREQ.
+    #[test]
+    fn an_ack_beyond_a_window_behind_the_base_is_not_a_peer_ack() {
+        const WINDOW: u32 = 32;
+        let now = Timestamp::default();
+        let mut buf = SenderBuffer::new(0, WINDOW, 10);
+        buf.handle_ack(FAR_BEHIND_ZERO);
+        for _ in 0..WINDOW {
+            buf.push_submitted(vec![1; 64], 1, 1, now)
+                .expect("admitted");
+        }
+        for message in buf.drop_expired(Timestamp::from_micros(1_000_001)) {
+            buf.note_dropreq_submitted(message.first_seq, message.last_seq);
+        }
+        assert!(
+            buf.drop_expired(Timestamp::from_micros(1_000_002))
+                .is_empty()
+        );
+        assert_eq!(buf.oldest_unacked_sequence(), WINDOW);
+
+        // From 2 on, the far ACK reads as ahead of the position.
+        let report = [LossRange {
+            first_seq: 2,
+            last_seq: WINDOW - 1,
+        }];
+        assert_eq!(
+            buf.handle_nak_ranges(&report, now),
+            Ok(vec![DroppedMessage {
+                message_number: 0,
+                first_seq: 2,
+                last_seq: WINDOW - 1,
+            }])
+        );
+    }
+
+    /// Whatever the floor holds, a NAK position at or after the base is
+    /// never stepped over: a floor read as ahead of the base (as one left
+    /// behind by retirements without a peer ACK could after a wrap) still
+    /// leaves retained drops answered and never-sent positions rejected.
+    #[test]
+    fn a_floor_ahead_of_the_base_never_hides_a_position_after_it() {
+        let now = Timestamp::default();
+        let mut buf = SenderBuffer::new(0, 32, 10);
+        for _ in 0..3 {
+            buf.push_submitted(vec![1], 1, 1, now).expect("admitted");
+        }
+        let dropped = buf.drop_expired(Timestamp::from_micros(1_000_001));
+        buf.peer_ack = 5;
+
+        let nak = |buf: &mut SenderBuffer, first_seq, last_seq| {
+            buf.handle_nak_ranges(
+                &[LossRange {
+                    first_seq,
+                    last_seq,
+                }],
+                now,
+            )
+        };
+        assert_eq!(nak(&mut buf, 0, 2), Ok(dropped));
+        assert_eq!(nak(&mut buf, 3, 3), Err(InvalidNak), "never sent");
     }
 
     /// A NAK range reaching below the sender's base, as one from a receiver
