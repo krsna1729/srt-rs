@@ -1815,77 +1815,80 @@ fn backup_takeover_a_window_past_the_standby_receive_base_is_delivered() {
 
 #[test]
 fn legacy_backup_accepts_takeover_before_acked_primary_media_plays() {
-    for cipher in [None, Some(CipherMode::Ctr)] {
-        for start in [0, 0x7fff_fff0] {
-            let (primary_tx, primary_rx) = backup_leg_with_delay(start, true, cipher, 500);
-            let (standby_tx, standby_rx) = backup_leg_with_delay(start, true, cipher, 120);
-            let mut sender = SrtGroup::new(0x4000_0031, GroupMode::Backup).unwrap();
-            let mut receiver = SrtGroup::new(0x4000_0032, GroupMode::Backup).unwrap();
-            sender.add_member(1, 100, primary_tx).unwrap();
-            sender.add_member(2, 1, standby_tx).unwrap();
-            receiver.add_member(1, 100, primary_rx).unwrap();
-            receiver.add_member(2, 1, standby_rx).unwrap();
-            let mut expected = Vec::new();
-            for i in 0..LEG_WINDOW {
-                let payload = format!("primary-{i}").into_bytes();
-                sender.send(&payload, ts(100_000)).unwrap();
-                expected.push(payload);
-            }
-            transfer_to_group_member(
-                sender.member_mut(1).unwrap().connection_mut(),
-                &mut receiver,
-                1,
-                ts(100_000),
-            );
-            assert!(receiver.poll_data(ts(101_000)).is_none());
-            let old = receiver.member_mut(1).unwrap().connection_mut();
-            old.handle_timer(TimerId::Ack, ts(120_000)).unwrap();
-            transfer_to_group_member(old, &mut sender, 1, ts(120_000));
-
-            // Standby admission must not send an ACK for primary DATA.
-            assert!(
-                member_ack_tick(&mut receiver, 2, ts(120_000))
-                    .iter()
-                    .all(|ack| ack_position(ack) == start)
-            );
-            assert!(sender.remove_member(1));
-            sender.send(b"takeover", ts(130_000)).unwrap();
-            let packets = data_packets(sender.member_mut(2).unwrap().connection_mut());
-            let takeover_seq = (start + LEG_WINDOW) & 0x7fff_ffff;
-            assert_eq!(
-                packets.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
-                [takeover_seq],
-                "the old flight was ACKed, so no replay"
-            );
-            receiver
-                .member_mut(2)
-                .unwrap()
-                .connection_mut()
-                .feed_recv_buf(&packets[0].1, ts(130_000))
-                .unwrap();
-            assert!(
-                member_ack_tick(&mut receiver, 2, ts(150_000))
-                    .iter()
-                    .any(|ack| ack_position(ack) == takeover_seq + 1)
-            );
-            assert!(receiver.poll_data(ts(150_000)).is_none());
-
-            // The standby is due at 250 ms; the acknowledged primary prefix
-            // is retained until 600 ms. Do not skip it to deliver the standby.
-            assert!(receiver.poll_data(ts(300_000)).is_none());
-            assert_eq!(receiver.skipped_receive_packets(), 0);
-
-            expected.push(b"takeover".to_vec());
-            for payload in expected {
-                let packet = receiver.poll_data(ts(650_000)).expect("in-order media");
-                assert!(
-                    packet.payload.eq(payload.as_slice()),
-                    "{cipher:?} initial sequence {start}"
-                );
-            }
-            assert!(receiver.poll_data(ts(650_000)).is_none());
-            assert_eq!(receiver.skipped_receive_packets(), 0);
+    for (cipher, start) in [
+        (None, 0),
+        (None, 0x7fff_fff0),
+        (Some(CipherMode::Ctr), 0),
+        (Some(CipherMode::Ctr), 0x7fff_fff0),
+    ] {
+        let (primary_tx, primary_rx) = backup_leg_with_delay(start, true, cipher, 500);
+        let (standby_tx, standby_rx) = backup_leg_with_delay(start, true, cipher, 120);
+        let mut sender = SrtGroup::new(0x4000_0031, GroupMode::Backup).unwrap();
+        let mut receiver = SrtGroup::new(0x4000_0032, GroupMode::Backup).unwrap();
+        sender.add_member(1, 100, primary_tx).unwrap();
+        sender.add_member(2, 1, standby_tx).unwrap();
+        receiver.add_member(1, 100, primary_rx).unwrap();
+        receiver.add_member(2, 1, standby_rx).unwrap();
+        let mut expected = Vec::new();
+        for i in 0..LEG_WINDOW {
+            let payload = format!("primary-{i}").into_bytes();
+            sender.send(&payload, ts(100_000)).unwrap();
+            expected.push(payload);
         }
+        transfer_to_group_member(
+            sender.member_mut(1).unwrap().connection_mut(),
+            &mut receiver,
+            1,
+            ts(100_000),
+        );
+        assert!(receiver.poll_data(ts(101_000)).is_none());
+        let old = receiver.member_mut(1).unwrap().connection_mut();
+        old.handle_timer(TimerId::Ack, ts(120_000)).unwrap();
+        transfer_to_group_member(old, &mut sender, 1, ts(120_000));
+
+        // Standby admission must not send an ACK for primary DATA.
+        assert!(
+            member_ack_tick(&mut receiver, 2, ts(120_000))
+                .iter()
+                .all(|ack| ack_position(ack) == start)
+        );
+        assert!(sender.remove_member(1));
+        sender.send(b"takeover", ts(130_000)).unwrap();
+        let packets = data_packets(sender.member_mut(2).unwrap().connection_mut());
+        let takeover_seq = (start + LEG_WINDOW) & 0x7fff_ffff;
+        assert_eq!(
+            packets.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
+            [takeover_seq],
+            "the old flight was ACKed, so no replay"
+        );
+        receiver
+            .member_mut(2)
+            .unwrap()
+            .connection_mut()
+            .feed_recv_buf(&packets[0].1, ts(130_000))
+            .unwrap();
+        assert!(
+            member_ack_tick(&mut receiver, 2, ts(150_000))
+                .iter()
+                .any(|ack| ack_position(ack) == takeover_seq + 1)
+        );
+        assert!(receiver.poll_data(ts(150_000)).is_none());
+
+        // The standby is due at 250 ms; the acknowledged primary prefix
+        // is retained until 600 ms. Do not skip it to deliver the standby.
+        assert!(receiver.poll_data(ts(300_000)).is_none());
+        assert_eq!(receiver.skipped_receive_packets(), 0);
+
+        expected.push(b"takeover".to_vec());
+        for payload in expected {
+            let packet = receiver.poll_data(ts(650_000)).expect("in-order media");
+            assert!(
+                packet.payload.eq(payload.as_slice()),
+                "{cipher:?} initial sequence {start}"
+            );
+        }
+        assert!(receiver.poll_data(ts(650_000)).is_none());
+        assert_eq!(receiver.skipped_receive_packets(), 0);
     }
 }
 
