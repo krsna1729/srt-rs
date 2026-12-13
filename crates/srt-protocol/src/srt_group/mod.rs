@@ -740,6 +740,15 @@ impl SrtGroup {
         if self.receive_continuation {
             return Continue(next);
         }
+        // A later packet on the standby may be due before the old leg's
+        // playout timer releases the prefix that made standby admission safe.
+        if self.mode == GroupMode::Backup
+            && self.members.iter().any(|member| {
+                member.peer_group_admitted && member.connection.retains_receive_data(next)
+            })
+        {
+            return Continue(next);
+        }
         match self.oldest_pending() {
             Some(oldest) if !self.pending.contains_key(&next) => {
                 let skipped = oldest.wrapping_sub(next) & 0x7FFF_FFFF;
@@ -800,6 +809,7 @@ impl SrtGroup {
     pub fn poll_event(&mut self, now: Timestamp) -> Option<GroupEvent> {
         self.receive_continuation = false;
         self.refresh_pending_states();
+        self.advance_legacy_backup_floors(now);
         let mut delivery_budget = MAX_DELIVERY_PER_VISIT;
         for visit in 0..MAX_GROUP_MEMBERS {
             if let Some(event) = self.events.pop_front() {
@@ -840,6 +850,30 @@ impl SrtGroup {
         );
         self.advance_member_receive_prefix(following, now);
         Some(GroupEvent::DataReceived(packet))
+    }
+
+    fn advance_legacy_backup_floors(&mut self, now: Timestamp) {
+        if self.mode != GroupMode::Backup || self.members.len() < 2 {
+            return;
+        }
+        let Some(next) = self.next_receive_sequence else {
+            return;
+        };
+        let floor = self
+            .members
+            .iter()
+            .filter(|member| member.peer_group_admitted)
+            .filter_map(|member| member.connection.retained_receive_prefix_end(next))
+            .max_by_key(|&end| end.wrapping_sub(next) & SEQUENCE_MASK);
+        if let Some(floor) = floor {
+            for member in &mut self.members {
+                if member.peer_group_admitted {
+                    member
+                        .connection
+                        .advance_idle_legacy_receive_floor(floor, now);
+                }
+            }
+        }
     }
 
     fn advance_member_receive_prefix(&mut self, following: u32, now: Timestamp) {

@@ -1323,6 +1323,23 @@ impl ReceiverBuffer {
         self.release_retired_packets();
     }
 
+    /// A contiguous prefix still backed by DATA in this receive buffer.
+    /// An ACK alone cannot prove this: it also covers dropped positions.
+    pub(crate) fn retained_prefix_end(&self, start: u32) -> Option<u32> {
+        let end = self.loss_detection_frontier.wrapping_add(1) & SEQUENCE_MASK;
+        let span = end.wrapping_sub(start) & SEQUENCE_MASK;
+        (self.oldest_retained_seq == Some(start) && self.packets.len() == span as usize)
+            .then_some(end)
+    }
+
+    pub(crate) fn retains_data(&self, sequence: u32) -> bool {
+        self.packets.contains_key(sequence)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.receive_occupancy() == 0
+    }
+
     /// The base this receiver must move to for `seq` to fit its window, if
     /// it retains no packet (libsrt's `m_pRcvBuffer->empty()`). Unresolved
     /// losses do not count: a DROPREQ starting beyond the frontier records

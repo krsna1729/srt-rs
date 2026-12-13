@@ -3114,6 +3114,37 @@ impl SrtConnection {
         self.enqueue_ready_data(now);
     }
 
+    pub(crate) fn retained_receive_prefix_end(&self, start: u32) -> Option<u32> {
+        self.peer_group_extension.as_ref()?;
+        self.receiver.as_ref()?.retained_prefix_end(start)
+    }
+
+    pub(crate) fn retains_receive_data(&self, sequence: u32) -> bool {
+        self.receiver
+            .as_ref()
+            .is_some_and(|r| r.retains_data(sequence))
+    }
+
+    /// Use the sibling's retained DATA as a local admission floor only.
+    /// Do not ACK unsent DATA or displace any media already received here.
+    pub(crate) fn advance_idle_legacy_receive_floor(&mut self, floor: u32, now: Timestamp) {
+        if self.state == ConnectionState::Connected
+            && self.peer_group_extension.is_some()
+            && self.tsbpd_enabled()
+            && self.tlpktdrop_enabled()
+            && !self
+                .crypto
+                .as_deref()
+                .is_some_and(|crypto| crypto.cipher_mode() == CipherMode::Gcm)
+            && self
+                .receiver
+                .as_ref()
+                .is_some_and(|r| r.is_empty() && sequence_less_than(r.expected_sequence(), floor))
+        {
+            self.advance_receive_sequence(floor, now);
+        }
+    }
+
     /// Rebase an idle bonded leg whose first DATA lands beyond its window.
     ///
     /// A bonded sender moves a leg's send sequence to the group position
@@ -3133,9 +3164,8 @@ impl SrtConnection {
     /// Only an authenticated packet may move the base: on an AES-GCM leg
     /// every DATA that reached here passed its tag check. Under CTR or
     /// plaintext one forged packet would rebase the leg, TLPKTDROP would give
-    /// up the gap, the group would skip to the forged position and then
-    /// discard every genuine packet as behind it. Those legs keep dropping
-    /// beyond-window DATA, so #212 stays open for them.
+    /// up the gap, and the group would discard genuine packets as behind it.
+    /// A legacy leg can instead use a floor proved by DATA on a sibling.
     fn rebase_idle_group_leg(&mut self, seq: u32, now: Timestamp) {
         let authenticated = self
             .crypto
