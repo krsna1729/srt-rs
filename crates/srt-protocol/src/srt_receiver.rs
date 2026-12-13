@@ -1323,6 +1323,28 @@ impl ReceiverBuffer {
         self.release_retired_packets();
     }
 
+    /// A contiguous prefix still backed by DATA in this receive buffer.
+    /// An ACK alone cannot prove this: it also covers dropped positions.
+    pub(crate) fn retained_prefix_end(&self, start: u32) -> Option<u32> {
+        if self.oldest_retained_seq != Some(start) {
+            return None;
+        }
+        let end = self.loss_detection_frontier.wrapping_add(1) & SEQUENCE_MASK;
+        let span = end.wrapping_sub(start) & SEQUENCE_MASK;
+        if self.packets.len() == span as usize {
+            return Some(end);
+        }
+        Some(start.wrapping_add(self.packets.retained_prefix_len(start)) & SEQUENCE_MASK)
+    }
+
+    pub(crate) fn retains_data(&self, sequence: u32) -> bool {
+        self.packets.contains_key(sequence)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.receive_occupancy() == 0
+    }
+
     /// The base this receiver must move to for `seq` to fit its window, if
     /// it retains no packet (libsrt's `m_pRcvBuffer->empty()`). Unresolved
     /// losses do not count: a DROPREQ starting beyond the frontier records
@@ -3354,6 +3376,24 @@ mod tests {
         assert_eq!(buf.stats().total_received, u64::from(WINDOW));
         assert_eq!(buf.packets.len(), WINDOW as usize);
         assert_eq!(buf.loss_detection_frontier, WINDOW - 1);
+    }
+
+    #[test]
+    fn retained_prefix_stops_at_a_drop_even_when_the_ack_passes_it() {
+        let start = SEQUENCE_MASK - 1;
+        let hole = 4096;
+        let now = Timestamp::from_micros(1);
+        let mut buf = ReceiverBuffer::with_buffer_size(start, 120, Timestamp::default(), 0, 8192);
+        for seq in [start, SEQUENCE_MASK].into_iter().chain(0..hole) {
+            buf.receive(make_packet(seq, 1_000_000_000), now);
+        }
+        buf.receive(make_packet(hole + 1, 1_000_000_000), now);
+        buf.drop_range(hole, hole).unwrap();
+        assert_eq!(buf.ack_sequence(), hole + 2);
+
+        let (end, work) = WorkCounters::measure(|| buf.retained_prefix_end(start));
+        assert_eq!(end, Some(hole));
+        assert!(work.packet_slot_probes <= 4, "{work:?}");
     }
 
     /// An idle receiver moves its base just far enough to hold a
