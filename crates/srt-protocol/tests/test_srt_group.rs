@@ -1723,10 +1723,20 @@ fn backup_leg_with_delay(
     cipher: Option<CipherMode>,
     tsbpd_delay: u16,
 ) -> (SrtConnection, SrtConnection) {
+    backup_leg_with_window(initial_seq, bonded, cipher, tsbpd_delay, LEG_WINDOW)
+}
+
+fn backup_leg_with_window(
+    initial_seq: u32,
+    bonded: bool,
+    cipher: Option<CipherMode>,
+    tsbpd_delay: u16,
+    window: u32,
+) -> (SrtConnection, SrtConnection) {
     let (mut caller, mut listener) = establish_timed_pair(ConnectionOptions {
         initial_seq: Some(initial_seq),
-        flow_window_packets: LEG_WINDOW,
-        receive_buffer_packets: LEG_WINDOW,
+        flow_window_packets: window,
+        receive_buffer_packets: window,
         tsbpd_delay,
         group_extension: bonded.then_some(GroupExtensionData {
             group_id: 0x4000_0030,
@@ -1890,6 +1900,58 @@ fn legacy_backup_accepts_takeover_before_acked_primary_media_plays() {
         assert!(receiver.poll_data(ts(650_000)).is_none());
         assert_eq!(receiver.skipped_receive_packets(), 0);
     }
+}
+
+#[test]
+fn legacy_backup_replays_from_the_first_hole_after_a_retained_prefix() {
+    let (primary_tx, primary_rx) = backup_leg_with_window(0, true, None, 500, 64);
+    let (standby_tx, standby_rx) = backup_leg_with_delay(0, true, None, 120);
+    let mut sender = SrtGroup::new(0x4000_0031, GroupMode::Backup).unwrap();
+    let mut receiver = SrtGroup::new(0x4000_0032, GroupMode::Backup).unwrap();
+    sender.add_member(1, 100, primary_tx).unwrap();
+    sender.add_member(2, 1, standby_tx).unwrap();
+    receiver.add_member(1, 100, primary_rx).unwrap();
+    receiver.add_member(2, 1, standby_rx).unwrap();
+    for i in 0..LEG_WINDOW + 2 {
+        sender.send(&i.to_be_bytes(), ts(100_000)).unwrap();
+    }
+    let flight = data_packets(sender.member_mut(1).unwrap().connection_mut());
+    let old = receiver.member_mut(1).unwrap().connection_mut();
+    for (seq, bytes) in flight {
+        if seq != LEG_WINDOW {
+            old.feed_recv_buf(&bytes, ts(100_000)).unwrap();
+        }
+    }
+    old.handle_timer(TimerId::Ack, ts(120_000)).unwrap();
+    transfer_to_group_member(old, &mut sender, 1, ts(120_000));
+    assert!(receiver.poll_data(ts(121_000)).is_none());
+
+    assert!(sender.remove_member(1));
+    sender.send(b"takeover", ts(130_000)).unwrap();
+    let replay = data_packets(sender.member_mut(2).unwrap().connection_mut());
+    assert_eq!(
+        replay.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
+        [LEG_WINDOW, LEG_WINDOW + 1, LEG_WINDOW + 2],
+    );
+    let standby = receiver.member_mut(2).unwrap().connection_mut();
+    for (_, bytes) in replay {
+        standby.feed_recv_buf(&bytes, ts(130_000)).unwrap();
+    }
+    assert!(
+        member_ack_tick(&mut receiver, 2, ts(150_000))
+            .iter()
+            .any(|ack| ack_position(ack) == LEG_WINDOW + 3)
+    );
+    assert!(receiver.poll_data(ts(300_000)).is_none());
+
+    for i in 0..LEG_WINDOW + 2 {
+        let packet = receiver.poll_data(ts(650_000)).expect("in-order media");
+        assert!(packet.payload.eq(i.to_be_bytes().as_slice()));
+    }
+    let packet = receiver.poll_data(ts(650_000)).expect("takeover media");
+    assert!(packet.payload.eq(&b"takeover"[..]));
+    assert!(receiver.poll_data(ts(650_000)).is_none());
+    assert_eq!(receiver.skipped_receive_packets(), 0);
 }
 
 /// The rebase gives up only positions the sender can no longer send. A

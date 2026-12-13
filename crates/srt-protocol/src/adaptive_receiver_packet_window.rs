@@ -342,6 +342,36 @@ impl<T, const N: usize> AdaptiveReceiverPacketWindow<T, N> {
         self.len == 0
     }
 
+    /// Count consecutive live slots from the oldest retained sequence.
+    /// The live span cannot alias itself. Check a full aligned block by its
+    /// live count; only the starting block and the first partial block
+    /// need page masks.
+    pub(crate) fn retained_prefix_len(&self, oldest: u32) -> u32 {
+        const BLOCK_SLOTS: u32 = (64 * PAGE_SLOTS) as u32;
+        let mut length = 0;
+        while length < self.len {
+            let (page, slot) = self.indices(oldest.wrapping_add(length));
+            count_work!(PacketSlotProbes);
+            if slot == 0
+                && page.is_multiple_of(64)
+                && self.page_masks[Self::live_slot(page / 64)] == u64::from(BLOCK_SLOTS)
+            {
+                length += BLOCK_SLOTS;
+                continue;
+            }
+            let occupied = self.pages[page]
+                .as_ref()
+                .filter(|_| self.reachable(page))
+                .map_or(0, Page::occupied);
+            let run = (occupied >> slot).trailing_ones();
+            length += run;
+            if run < (PAGE_SLOTS - slot) as u32 {
+                break;
+            }
+        }
+        length
+    }
+
     /// Whether removed values still await [`Self::release_retired`].
     pub fn has_retired(&self) -> bool {
         self.retired_held != 0
