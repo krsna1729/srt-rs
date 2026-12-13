@@ -1817,7 +1817,7 @@ fn backup_takeover_a_window_past_the_standby_receive_base_is_delivered() {
 fn legacy_backup_accepts_takeover_before_acked_primary_media_plays() {
     for cipher in [None, Some(CipherMode::Ctr)] {
         for start in [0, 0x7fff_fff0] {
-            let (primary_tx, primary_rx) = backup_leg_with_delay(start, true, cipher, 120);
+            let (primary_tx, primary_rx) = backup_leg_with_delay(start, true, cipher, 500);
             let (standby_tx, standby_rx) = backup_leg_with_delay(start, true, cipher, 120);
             let mut sender = SrtGroup::new(0x4000_0031, GroupMode::Backup).unwrap();
             let mut receiver = SrtGroup::new(0x4000_0032, GroupMode::Backup).unwrap();
@@ -1870,15 +1870,20 @@ fn legacy_backup_accepts_takeover_before_acked_primary_media_plays() {
             );
             assert!(receiver.poll_data(ts(150_000)).is_none());
 
+            // The standby is due at 250 ms; the acknowledged primary prefix
+            // is retained until 600 ms. Do not skip it to deliver the standby.
+            assert!(receiver.poll_data(ts(300_000)).is_none());
+            assert_eq!(receiver.skipped_receive_packets(), 0);
+
             expected.push(b"takeover".to_vec());
             for payload in expected {
-                let packet = receiver.poll_data(ts(260_000)).expect("in-order media");
+                let packet = receiver.poll_data(ts(650_000)).expect("in-order media");
                 assert!(
                     packet.payload.eq(payload.as_slice()),
                     "{cipher:?} initial sequence {start}"
                 );
             }
-            assert!(receiver.poll_data(ts(260_000)).is_none());
+            assert!(receiver.poll_data(ts(650_000)).is_none());
             assert_eq!(receiver.skipped_receive_packets(), 0);
         }
     }
