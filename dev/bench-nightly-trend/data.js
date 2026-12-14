@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797158758646,
+  "lastUpdate": 1797245251175,
   "repoUrl": "https://github.com/krsna1729/srt-rs",
   "entries": {
     "Benchmark": [
@@ -924,6 +924,43 @@ window.BENCHMARK_DATA = {
           {
             "name": "tokio",
             "value": 52365.7,
+            "unit": "pkt/s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Saikrishna Edupuganti",
+            "username": "krsna1729",
+            "email": "6157640+krsna1729@users.noreply.github.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "9fffbdf54eba68379817a20a6f07ac9247f3d610",
+          "message": "Admit legacy Backup takeover using retained receive data (#218)\n\n* Use retained Backup receive data to admit legacy takeover\n\n- Avoid dropping a no-gap takeover while the old leg has ACKed a contiguous prefix that still awaits group playout. Use only that locally retained prefix to advance an empty, legacy standby receive window; never advance group playout or standby ACK evidence.\n- Do not skip over the old leg’s retained DATA just because the standby has a later packet ready. Keep rejecting unauthenticated beyond-window DATA without a sibling proof.\n- 65 focused protocol cases passed, including plaintext and CTR takeover before playout with 31-bit wrap coverage, and all 34 libsrt interop cases passed with SRT_REQUIRE_BONDING=1 at Haivision 899348d8.\n\n* Exercise Backup skip guard with unequal playout delays\n\n- Make standby DATA due while the old leg still retains the acknowledged prefix. Require no skip before that prefix plays.\n- Disabling the guard fails at the 300 ms poll. Restoring it passes 65 focused protocol cases and all 34 bonding-enabled libsrt interop cases.\n\n* Flatten the legacy Backup regression matrix\n\n- Keep the same four cipher/sequence cases without nested loops that exceeded the test complexity limit. Targeted Clippy with -D warnings and the timed regression both pass.\n\n* Prove the retained Backup prefix independently of its suffix\n\n- Stop the proof at the first missing packet even if a later DATA arrives or a DROPREQ advances the ACK. Preserve the constant-time fully contiguous case and skip full indexed blocks when searching for a hole.\n- Cover a 64-packet primary and 32-packet standby with a reordered tail, and a dropped position across sequence wrap. Both regressions fail with the old all-or-nothing proof. Scoped Clippy, 67 protocol tests, and 34 bonding-enabled real-libsrt interop tests pass.",
+          "timestamp": "2026-12-13T05:40:26Z",
+          "url": "https://github.com/krsna1729/srt-rs/commit/9fffbdf54eba68379817a20a6f07ac9247f3d610"
+        },
+        "date": 1797245250373,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "compio",
+            "value": 41042.5,
+            "unit": "pkt/s"
+          },
+          {
+            "name": "mio",
+            "value": 99584.7,
+            "unit": "pkt/s"
+          },
+          {
+            "name": "tokio",
+            "value": 63116.9,
             "unit": "pkt/s"
           }
         ]
