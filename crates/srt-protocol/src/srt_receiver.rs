@@ -878,6 +878,54 @@ impl LossRange {
     }
 }
 
+/// What one accepted or rejected DATA insertion changed in the receiver's
+/// progression state.
+///
+/// This is the transition result of [`ReceiverBuffer::receive_with_transition`]:
+/// callers that only need a newly exposed loss keep using
+/// [`ReceiverBuffer::receive`]. The boolean fields describe protocol-native
+/// transitions a semantic scheduler can consume without re-deriving them by
+/// scanning the buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReceiveTransition {
+    /// Whether the packet was newly retained. Duplicates, retired positions,
+    /// and packets rejected by the live span or receive window leave every
+    /// other field at its default (`false` / `None`).
+    pub accepted: bool,
+    /// Newly classified missing range exposed by this packet, if any.
+    pub new_loss: Option<LossRange>,
+    /// Whether insertion changed the earliest pending TSBPD delivery deadline
+    /// of the retained packets. False when the packet was not retained, when
+    /// it did not become the delivery head and did not open the timestamp
+    /// wrap period, or when the deadline value is unchanged.
+    pub earliest_delivery_changed: bool,
+    /// Whether insertion filled the oldest known missing position (the head
+    /// of the loss list), advancing the first missing position. A consecutive
+    /// gap behind that position may still remain open.
+    pub closed_initial_gap: bool,
+}
+
+impl ReceiveTransition {
+    const fn unchanged() -> Self {
+        Self {
+            accepted: false,
+            new_loss: None,
+            earliest_delivery_changed: false,
+            closed_initial_gap: false,
+        }
+    }
+}
+
+/// Pre-mutation delivery/transition facts captured before a retained packet
+/// is inserted.
+struct PreReceiveTransition {
+    previous_oldest: Option<u32>,
+    first_missing_before: Option<u32>,
+    becomes_oldest: bool,
+    activates_wrap: bool,
+    previous_earliest: Option<Timestamp>,
+}
+
 /// Compact result of applying an inclusive DROPREQ sequence range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DropRangeSummary {
@@ -903,6 +951,42 @@ impl GroupReceiveTime {
     pub(crate) fn phase(self) -> (u64, bool) {
         (self.wrap_generation, self.wrapping)
     }
+}
+
+/// Cumulative receiver timing decomposition, boxed to keep the inline
+/// `ReceiverBuffer` footprint within its resource budget.
+#[derive(Debug, Default)]
+struct ReceiverTiming {
+    data_arrived_before_tsbpd_deadline: u64,
+    data_arrived_after_tsbpd_deadline: u64,
+    arrival_slack_total_micros: u64,
+    arrival_slack_max_micros: u64,
+    arrival_lateness_total_micros: u64,
+    arrival_lateness_max_micros: u64,
+    packets_delivered: u64,
+    delivery_lateness_total_micros: u64,
+    delivery_lateness_max_micros: u64,
+    application_backlog_peak_packets: u32,
+    application_backlog_age_peak_micros: u64,
+    application_backlog_since: Option<Timestamp>,
+    packets_dropped_by_tlpktdrop: u64,
+    packets_dropped_by_peer_dropreq: u64,
+    duplicates_after_delivery: u64,
+}
+
+/// Cheap state snapshot used to tell whether a timer visit changed receiver
+/// progress. All fields are authority or O(1) indexes; no buffer walk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReceiverProgress {
+    packets_in_buffer: usize,
+    packets_in_loss_list: u32,
+    packets_delivered: u64,
+    packets_dropped_by_tlpktdrop: u64,
+    packets_dropped_by_peer_dropreq: u64,
+    group_time_base: i64,
+    wrap_generation: u64,
+    wrapping_period_active: bool,
+    drift_us: i64,
 }
 
 /// Receive buffer.
@@ -976,8 +1060,8 @@ pub struct ReceiverBuffer {
     /// window; see [`Self::receive_window_reopened`].
     window_reopen_armed: bool,
 
-    /// TSBPD delay (microseconds).
-    tsbpd_delay_us: u64,
+    /// TSBPD delay (microseconds). Fits `u32` because it comes from `u16` ms.
+    tsbpd_delay_us: u32,
 
     /// Whether TSBPD is enabled.
     tsbpd_enabled: bool,
@@ -1013,6 +1097,10 @@ pub struct ReceiverBuffer {
     /// bounded delivery queue. They remain part of advertised receive-window
     /// occupancy.
     application_backlog_packets: u32,
+
+    /// Causal timing/backlog counters, kept behind one pointer so adding them
+    /// does not grow the inline hot receiver footprint.
+    timing: Box<ReceiverTiming>,
 
     /// Total packets received (for statistics).
     total_received: u64,
@@ -1060,8 +1148,9 @@ pub struct ReceiverBuffer {
     /// Tracks ACK send times (for RTT calculation).
     ack_timestamps: AckTimestampTracker,
 
-    /// Receiving rate estimator.
-    rate_estimator: ReceivingRateEstimator,
+    /// Receiving rate estimator. Boxed so the timing telemetry pointer does
+    /// not grow the inline receiver footprint past its resource budget.
+    rate_estimator: Box<ReceivingRateEstimator>,
 
     /// Link capacity estimator.
     link_capacity_estimator: LinkCapacityEstimator,
@@ -1118,7 +1207,7 @@ impl ReceiverBuffer {
             // The first Full ACK increments this to one, as required by the
             // wire specification.
             full_acks_sent: 0,
-            tsbpd_delay_us: tsbpd_delay_ms as u64 * 1000,
+            tsbpd_delay_us: u32::from(tsbpd_delay_ms) * 1000,
             tsbpd_enabled: true,
             tsbpd_time_base,
             first_rtt_sample: None,
@@ -1129,6 +1218,7 @@ impl ReceiverBuffer {
             rtt_var: 50_000,
             max_buffer_size,
             application_backlog_packets: 0,
+            timing: Box::default(),
             total_received: 0,
             total_data_packets_received: 0,
             total_lost: 0,
@@ -1144,7 +1234,7 @@ impl ReceiverBuffer {
             jitter: 0,
             last_transit: None,
             ack_timestamps: AckTimestampTracker::new(),
-            rate_estimator: ReceivingRateEstimator::new(start_time),
+            rate_estimator: Box::new(ReceivingRateEstimator::new(start_time)),
             link_capacity_estimator: LinkCapacityEstimator::new(),
         }
     }
@@ -1277,6 +1367,131 @@ impl ReceiverBuffer {
         self.expected_seq
     }
 
+    /// The exclusive end of the initial contiguous received region.
+    ///
+    /// The region starts at [`Self::oldest_retained_sequence`] and consists of
+    /// consecutive retained DATA positions in 31-bit circular sequence order.
+    /// Returns `None` when no packet is retained. The returned position may
+    /// wrap (for example `0` after `0x7fff_ffff`). Derived from the packet
+    /// window's existing occupancy masks, without a second copy of packet
+    /// membership.
+    #[must_use]
+    pub fn contiguous_received_end(&self) -> Option<u32> {
+        let oldest = self.oldest_retained_seq?;
+        Some(oldest.wrapping_add(self.packets.retained_prefix_len(oldest)) & SEQUENCE_MASK)
+    }
+
+    /// The oldest sequence position currently recorded as missing, if any.
+    ///
+    /// This is the head of the loss bitmap (the first unfulfilled position in
+    /// circular sequence order relative to [`Self::expected_sequence`]), not a
+    /// merely unclassified future position.
+    #[must_use]
+    pub fn first_missing_sequence(&self) -> Option<u32> {
+        self.loss_list.first()
+    }
+
+    /// The first retained DATA sequence strictly after the first missing
+    /// position, in 31-bit circular sequence order.
+    ///
+    /// Returns `None` when there is no missing position or no retained packet
+    /// lies ahead of the first gap.
+    #[must_use]
+    pub fn first_present_sequence_after_first_gap(&self) -> Option<u32> {
+        let gap = self.loss_list.first()?;
+        self.packets
+            .successor_after(gap)
+            .filter(|&present| sequence_greater_than(present, gap))
+    }
+
+    /// The next sequence at the head of delivery order that can become
+    /// deliverable.
+    ///
+    /// This is [`Self::oldest_retained_sequence`] when no unresolved loss
+    /// precedes it in circular sequence order; `None` when the buffer is
+    /// empty or an older missing position blocks delivery. It does not
+    /// evaluate the TSBPD deadline (`pop_ready` does).
+    #[must_use]
+    pub fn next_deliverable_sequence(&self) -> Option<u32> {
+        let sequence = self.oldest_retained_seq?;
+        if self
+            .loss_list
+            .first()
+            .is_some_and(|loss| sequence_less_than(loss, sequence))
+        {
+            return None;
+        }
+        Some(sequence)
+    }
+
+    /// The circularly oldest DATA sequence still retained for delivery.
+    ///
+    /// Unlike [`Self::expected_sequence`], this moves only when packets are
+    /// delivered or dropped; packets already acknowledged or retired for ACK
+    /// purposes remain here until their delivery position retires.
+    #[must_use]
+    pub fn oldest_retained_sequence(&self) -> Option<u32> {
+        self.oldest_retained_seq
+    }
+
+    /// The oldest contiguous run of missing positions, if any.
+    ///
+    /// The run starts at [`Self::first_missing_sequence`] and ends before the
+    /// next present or non-missing position in 31-bit circular sequence
+    /// order. Returned ranges are inclusive and wrap-aware.
+    #[must_use]
+    pub fn next_loss_run(&self) -> Option<LossRange> {
+        let first = self.loss_list.first()?;
+        let mut segments = [(0u32, 0u32); 2];
+        let mut count = 0usize;
+        let _ =
+            self.loss_list
+                .try_for_each_run_in_sequence_from(Some(first), |first_seq, last_seq| {
+                    segments[count] = (first_seq, last_seq);
+                    count += 1;
+                    if count == segments.len() {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                });
+        let (first_seq, mut last_seq) = segments[0];
+        // The sequence-run walk is split at the 31-bit numeric wrap; rejoin
+        // two numeric pieces that are one circular loss run.
+        if count == 2 && last_seq == SEQUENCE_MASK && segments[1].0 == 0 {
+            last_seq = segments[1].1;
+        }
+        Some(LossRange {
+            first_seq,
+            last_seq,
+        })
+    }
+
+    /// The exclusive contiguous ACK frontier: the next sequence position this
+    /// receiver can advertise in an ACK.
+    ///
+    /// Equal to the `ack_seq` of [`Self::generate_ack`], and never ahead of
+    /// [`Self::expected_sequence`]. Group delivery may retire positions on
+    /// another leg without giving this leg ACK evidence, in which case the
+    /// frontier stays clamped behind `expected_sequence` until DATA or a
+    /// DROPREQ supplies evidence.
+    #[must_use]
+    pub fn contiguous_ack_frontier(&self) -> u32 {
+        self.ack_sequence()
+    }
+
+    /// The inclusive highest sequence position whose receive/loss/drop state
+    /// has been classified.
+    ///
+    /// Positions through this frontier form one contiguous classified
+    /// interval; anything beyond it is still unclassified future sequence
+    /// space. Exposed for state-machine tests and diagnostics without
+    /// changing progression.
+    #[must_use]
+    pub fn classification_frontier(&self) -> u32 {
+        self.loss_detection_frontier
+    }
+
     /// A missing position the receiver has already given up on. Received
     /// packets may still be buffered behind the cumulative ACK for playout.
     pub(crate) fn is_retired_position(&self, sequence: u32) -> bool {
@@ -1362,8 +1577,78 @@ impl ReceiverBuffer {
     ///
     /// Returns the newly exposed loss range, if any.
     pub fn receive(&mut self, packet: DataPacket, now: Timestamp) -> Option<LossRange> {
+        self.receive_inner::<false>(packet, now).new_loss
+    }
+
+    /// Receive a packet and report the transition it caused.
+    ///
+    /// This is the same insertion path as [`Self::receive`] (which simply
+    /// returns [`ReceiveTransition::new_loss`]), with the transition facts
+    /// captured locally from state already authority in this receiver: no
+    /// buffer scan or cached duplicate coordinate is added to the healthy
+    /// in-order path. See [`ReceiveTransition`] for the reported fields.
+    pub fn receive_with_transition(
+        &mut self,
+        packet: DataPacket,
+        now: Timestamp,
+    ) -> ReceiveTransition {
+        self.receive_inner::<true>(packet, now)
+    }
+
+    fn receive_inner<const TRANSITION: bool>(
+        &mut self,
+        packet: DataPacket,
+        now: Timestamp,
+    ) -> ReceiveTransition {
         let seq = packet.sequence_number;
         let was_expected = seq == self.expected_seq;
+        let Some(recovering_loss) = self.admit_receive(&packet) else {
+            return ReceiveTransition::unchanged();
+        };
+        let pre =
+            TRANSITION.then(|| self.capture_pre_receive(seq, packet.timestamp, recovering_loss));
+        let packet_size = packet.payload.len() + usize::from(self.data_overhead);
+
+        self.record_ack_evidence(seq);
+        self.total_received += 1;
+        self.packets_since_ack += 1;
+        self.record_arrival(now, packet_size);
+        self.update_jitter(now, packet.timestamp);
+        self.check_tsbpd_wrap(packet.timestamp);
+        let new_loss_range = self.detect_losses(seq);
+
+        let entry = ReceivedPacket {
+            position: packet.position,
+            order_flag: packet.order_flag,
+            message_number: packet.message_number,
+            timestamp: packet.timestamp,
+            payload: packet.payload,
+            recv_time: now,
+        };
+        self.record_tsbpd_arrival_timing(&entry, now);
+        self.insert_retained_packet(seq, entry);
+        if recovering_loss {
+            self.loss_list.remove(seq);
+        }
+        self.advance_expected_seq(was_expected, recovering_loss);
+        self.release_retired_packets();
+        if let Some(pre) = pre.as_ref() {
+            self.finish_receive_transition(seq, recovering_loss, new_loss_range, pre)
+        } else {
+            ReceiveTransition {
+                accepted: true,
+                new_loss: new_loss_range,
+                earliest_delivery_changed: false,
+                closed_initial_gap: false,
+            }
+        }
+    }
+
+    /// Preflight checks that decide whether a DATA packet is newly retained.
+    /// Returns the loss-recovery flag, or `None` for a duplicate, retired,
+    /// out-of-span or over-capacity packet.
+    fn admit_receive(&mut self, packet: &DataPacket) -> Option<bool> {
+        let seq = packet.sequence_number;
         let packet_size = packet.payload.len() + usize::from(self.data_overhead);
         self.total_data_packets_received = self.total_data_packets_received.saturating_add(1);
         self.total_srt_bytes_received = self
@@ -1372,69 +1657,109 @@ impl ReceiverBuffer {
         if packet.retransmitted {
             self.total_retransmitted = self.total_retransmitted.saturating_add(1);
         }
-
         if self.packets.contains_key(seq) {
             self.total_duplicates += 1;
             return None;
         }
-
         if sequence_less_than(seq, self.expected_seq) {
-            // The group can retire a delivery position before validated DATA
-            // arrives on this leg. It is too late to retain the payload but
-            // still proves receipt, without advancing beyond that packet.
-            if self.ack_evidence_offset < 0 && self.record_ack_evidence(seq) {
-                self.packets_since_ack = self.packets_since_ack.saturating_add(1);
-            }
-            self.total_duplicates = self.total_duplicates.saturating_add(1);
+            self.record_late_duplicate(seq);
             return None;
         }
-
-        // A classified position not buffered and no longer missing was
-        // already retired, even if an earlier hole still holds the ACK back.
         let recovering_loss = !sequence_greater_than(seq, self.loss_detection_frontier);
         if recovering_loss && !self.loss_list.contains(seq) {
-            self.total_duplicates += 1;
+            self.record_retired_duplicate();
             return None;
         }
-
-        // libsrt's circular receiver accepts offsets strictly below its
-        // capacity. Anchor that span at the oldest retained TSBPD packet when
-        // it precedes expected_seq, so progress cannot alias live storage in a
-        // future direct-indexed packet window.
         if !self.sequence_fits_live_span(seq) || !self.has_capacity_for_packet(seq, recovering_loss)
         {
             return None;
         }
+        Some(recovering_loss)
+    }
 
-        self.record_ack_evidence(seq);
-        self.total_received += 1;
-        self.packets_since_ack += 1;
-
-        self.record_arrival(now, packet_size);
-        self.update_jitter(now, packet.timestamp);
-        self.check_tsbpd_wrap(packet.timestamp);
-
-        let new_loss_range = self.detect_losses(seq);
-
-        self.insert_retained_packet(
-            seq,
-            ReceivedPacket {
-                position: packet.position,
-                order_flag: packet.order_flag,
-                message_number: packet.message_number,
-                timestamp: packet.timestamp,
-                payload: packet.payload,
-                recv_time: now,
-            },
-        );
-
-        if recovering_loss {
-            self.loss_list.remove(seq);
+    fn record_late_duplicate(&mut self, seq: u32) {
+        // The group can retire a delivery position before validated DATA
+        // arrives on this leg. It is too late to retain the payload but still
+        // proves receipt, without advancing beyond that packet.
+        if self.ack_evidence_offset < 0 && self.record_ack_evidence(seq) {
+            self.packets_since_ack = self.packets_since_ack.saturating_add(1);
         }
-        self.advance_expected_seq(was_expected, recovering_loss);
-        self.release_retired_packets();
+        self.record_retired_duplicate();
+    }
 
-        new_loss_range
+    fn record_retired_duplicate(&mut self) {
+        self.total_duplicates = self.total_duplicates.saturating_add(1);
+        self.timing.duplicates_after_delivery =
+            self.timing.duplicates_after_delivery.saturating_add(1);
+    }
+
+    fn capture_pre_receive(
+        &self,
+        seq: u32,
+        timestamp: u32,
+        recovering_loss: bool,
+    ) -> PreReceiveTransition {
+        let previous_oldest = self.oldest_retained_seq;
+        let first_missing_before = recovering_loss.then(|| self.loss_list.first()).flatten();
+        let becomes_oldest = previous_oldest.is_none_or(|oldest| sequence_less_than(seq, oldest));
+        let activates_wrap = self.tsbpd_enabled
+            && !self.wrapping_period_active
+            && u64::from(timestamp) >= WRAPPING_PERIOD_START;
+        let previous_earliest = (previous_oldest.is_some() && (becomes_oldest || activates_wrap))
+            .then(|| self.earliest_pending_deadline())
+            .flatten();
+        PreReceiveTransition {
+            previous_oldest,
+            first_missing_before,
+            becomes_oldest,
+            activates_wrap,
+            previous_earliest,
+        }
+    }
+
+    fn record_tsbpd_arrival_timing(&mut self, entry: &ReceivedPacket, now: Timestamp) {
+        if !self.tsbpd_enabled {
+            return;
+        }
+        let deadline_micros = self.delivery_time(entry).as_micros();
+        let arrival_micros = now.as_micros();
+        let timing = &mut *self.timing;
+        if arrival_micros <= deadline_micros {
+            let slack = deadline_micros - arrival_micros;
+            timing.data_arrived_before_tsbpd_deadline += 1;
+            timing.arrival_slack_total_micros =
+                timing.arrival_slack_total_micros.saturating_add(slack);
+            timing.arrival_slack_max_micros = timing.arrival_slack_max_micros.max(slack);
+        } else {
+            let lateness = arrival_micros - deadline_micros;
+            timing.data_arrived_after_tsbpd_deadline += 1;
+            timing.arrival_lateness_total_micros = timing
+                .arrival_lateness_total_micros
+                .saturating_add(lateness);
+            timing.arrival_lateness_max_micros = timing.arrival_lateness_max_micros.max(lateness);
+        }
+    }
+
+    fn finish_receive_transition(
+        &self,
+        seq: u32,
+        recovering_loss: bool,
+        new_loss: Option<LossRange>,
+        pre: &PreReceiveTransition,
+    ) -> ReceiveTransition {
+        let earliest_delivery_changed = if pre.previous_oldest.is_none() {
+            true
+        } else if pre.becomes_oldest || pre.activates_wrap {
+            self.earliest_pending_deadline() != pre.previous_earliest
+        } else {
+            false
+        };
+        ReceiveTransition {
+            accepted: true,
+            new_loss,
+            earliest_delivery_changed,
+            closed_initial_gap: recovering_loss && pre.first_missing_before == Some(seq),
+        }
     }
 
     fn record_arrival(&mut self, now: Timestamp, packet_size: usize) {
@@ -1653,8 +1978,7 @@ impl ReceiverBuffer {
                 0
             };
         self.tsbpd_time_base
-            .saturating_add(i64::from(timestamp))
-            .saturating_add(carry)
+            .saturating_add(i64::from(timestamp) + carry)
     }
 
     /// A receiver-clock moment as a `Timestamp`; one before the epoch has
@@ -1663,38 +1987,25 @@ impl ReceiverBuffer {
         Timestamp::from_micros(u64::try_from(micros).unwrap_or(0))
     }
 
+    /// Source time and TSBPD deadline from one base-time conversion.
+    fn tsbpd_times(&self, timestamp: u32) -> (Timestamp, Timestamp) {
+        let base = self.packet_base_time(timestamp);
+        let drift = self.drift_tracer.drift_us();
+        let source = Self::local_time(base.saturating_add(drift));
+        let deadline = Self::local_time(
+            base.saturating_add(i64::from(self.tsbpd_delay_us))
+                .saturating_add(drift),
+        );
+        (source, deadline)
+    }
+
     fn delivery_time(&self, entry: &ReceivedPacket) -> Timestamp {
         count_work!(DeadlineProbes);
         if !self.tsbpd_enabled {
             return entry.recv_time;
         }
 
-        Self::local_time(
-            self.packet_base_time(entry.timestamp)
-                .saturating_add_unsigned(self.tsbpd_delay_us)
-                .saturating_add(self.drift_tracer.drift_us()),
-        )
-    }
-
-    /// The connection-clock-domain moment the sender originally queued this
-    /// packet (F01): `packet_base_time` plus the same sender/receiver
-    /// clock-drift correction `delivery_time` applies, but WITHOUT TSBPD's
-    /// deliberate release delay (`tsbpd_delay_us`) -- that delay is a
-    /// buffering policy, not part of the clock-domain conversion this is
-    /// for. This keeps the identity `delivery_time == source_time +
-    /// tsbpd_delay_us` exactly, and keeps `age()` accurate to within the
-    /// receiver's own RTT-sample jitter rather than a further constant
-    /// bias of up to `TSBPD_DRIFT_MAX_US`. When TSBPD is disabled there is
-    /// no established time base to convert against, so this falls back to
-    /// `recv_time`, mirroring `delivery_time`'s own fallback.
-    fn source_time(&self, entry: &ReceivedPacket) -> Timestamp {
-        if !self.tsbpd_enabled {
-            return entry.recv_time;
-        }
-        Self::local_time(
-            self.packet_base_time(entry.timestamp)
-                .saturating_add(self.drift_tracer.drift_us()),
-        )
+        self.tsbpd_times(entry.timestamp).1
     }
 
     /// Get a deliverable packet (TSBPD).
@@ -1717,21 +2028,30 @@ impl ReceiverBuffer {
         &mut self,
         now: Timestamp,
     ) -> Option<(DataPacket, Timestamp)> {
-        // Find a deliverable sequence number.
-        let delivery_seq = self.find_deliverable_seq(now)?;
+        // Find a deliverable sequence number and reuse the deadline it was
+        // tested against for delivery-lateness telemetry.
+        let (delivery_seq, source_time, deadline) = self.find_deliverable_with_times(now)?;
 
         let entry = self.remove_retained_packet(delivery_seq)?;
+        let timing = &mut *self.timing;
+        timing.packets_delivered += 1;
+        if self.tsbpd_enabled {
+            let deadline_micros = deadline.as_micros();
+            let delivery_lateness = now.as_micros().saturating_sub(deadline_micros);
+            timing.delivery_lateness_total_micros = timing
+                .delivery_lateness_total_micros
+                .saturating_add(delivery_lateness);
+            timing.delivery_lateness_max_micros =
+                timing.delivery_lateness_max_micros.max(delivery_lateness);
+        }
 
-        // Computed before the wraparound-period mutation below purely as
-        // documentation of intent (this entry's source time logically
-        // belongs to "before" the mutation the entry itself triggers), not
-        // because the two orderings actually differ: the mutation folds
+        // `source_time` was computed alongside the deliverable deadline
+        // before the wraparound-period mutation below. The mutation folds
         // exactly the `MAX_TIMESTAMP + 1` the pre-mutation branch of
         // `packet_base_time` would otherwise add on the fly into the base
         // itself, so for the one packet that triggers it (and every other
         // packet, which the mutation never touches) `source_time` is
-        // provably identical whichever side of the mutation it's read on.
-        let source_time = self.source_time(&entry);
+        // identical on either side of the mutation.
 
         // Detect the end of the TSBPD wraparound period. The spec
         // (draft-sharabayko-srt.md, #tsbpd-time-base) and libsrt end it on a
@@ -1766,6 +2086,12 @@ impl ReceiverBuffer {
     /// A future head blocks later packets; searching for another due packet
     /// both reorders the stream and lets one DATA force a window-sized scan.
     fn find_deliverable_seq(&self, now: Timestamp) -> Option<u32> {
+        self.find_deliverable_with_times(now)
+            .map(|(sequence, _, _)| sequence)
+    }
+
+    fn find_deliverable_with_times(&self, now: Timestamp) -> Option<(u32, Timestamp, Timestamp)> {
+        count_work!(DeadlineProbes);
         let sequence = self.oldest_retained_seq?;
         if self
             .loss_list
@@ -1775,7 +2101,14 @@ impl ReceiverBuffer {
             return None;
         }
         let entry = self.packets.get(sequence)?;
-        (!self.tsbpd_enabled || self.delivery_time(entry) <= now).then_some(sequence)
+        if !self.tsbpd_enabled {
+            return Some((sequence, entry.recv_time, entry.recv_time));
+        }
+        let (source, deadline) = self.tsbpd_times(entry.timestamp);
+        if deadline > now {
+            return None;
+        }
+        Some((sequence, source, deadline))
     }
 
     /// Whether the unread sequence head can be delivered without advancing it.
@@ -2005,6 +2338,33 @@ impl ReceiverBuffer {
             "application backlog must transfer occupied packet positions from the receiver"
         );
         self.application_backlog_packets = packets.min(self.max_buffer_size);
+        self.timing.application_backlog_peak_packets = self
+            .timing
+            .application_backlog_peak_packets
+            .max(self.application_backlog_packets);
+    }
+
+    /// Observe the bounded application backlog at a protocol clock event to
+    /// track how long the oldest observed backlog has waited.
+    pub(crate) fn observe_application_backlog(&mut self, now: Timestamp) {
+        let packets = self.application_backlog_packets;
+        if packets != 0 {
+            self.timing.application_backlog_peak_packets =
+                self.timing.application_backlog_peak_packets.max(packets);
+        }
+        if let Some(since) = self.timing.application_backlog_since {
+            let age = now.as_micros().saturating_sub(since.as_micros());
+            self.timing.application_backlog_age_peak_micros =
+                self.timing.application_backlog_age_peak_micros.max(age);
+            if packets == 0 {
+                self.timing.application_backlog_since = None;
+                return;
+            }
+        }
+        if packets == 0 {
+            return;
+        }
+        self.timing.application_backlog_since.get_or_insert(now);
     }
 
     fn available_buffer_packets(&self) -> u32 {
@@ -2116,7 +2476,7 @@ impl ReceiverBuffer {
     /// How long past its TSBPD deadline a missing packet with nothing received
     /// after it is still awaited before TLPKTDROP gives up on it.
     fn tlpktdrop_threshold_us(&self) -> u64 {
-        ((self.tsbpd_delay_us as u128 * 125 / 100) as u64).max(1_000_000) // Minimum 1 second.
+        ((u128::from(self.tsbpd_delay_us) * 125 / 100) as u64).max(1_000_000) // Minimum 1 second.
     }
 
     /// When a group stops waiting for the gap ahead of a packet this member
@@ -2127,7 +2487,11 @@ impl ReceiverBuffer {
     /// receiver's own gaps (see `drop_too_late`). `None` without TSBPD.
     pub(crate) fn gives_up_at(&self, source_time: Timestamp) -> Option<Timestamp> {
         self.tsbpd_enabled.then(|| {
-            Timestamp::from_micros(source_time.as_micros().saturating_add(self.tsbpd_delay_us))
+            Timestamp::from_micros(
+                source_time
+                    .as_micros()
+                    .saturating_add(u64::from(self.tsbpd_delay_us)),
+            )
         })
     }
 
@@ -2158,6 +2522,10 @@ impl ReceiverBuffer {
             .loss_list
             .remove_range(gap.first_seq, gap.sequence_count());
         self.total_dropped = self.total_dropped.saturating_add(u64::from(removed));
+        self.timing.packets_dropped_by_tlpktdrop = self
+            .timing
+            .packets_dropped_by_tlpktdrop
+            .saturating_add(u64::from(removed));
         self.record_ack_evidence(gap.last_seq);
         self.set_expected_seq(self.first_unresolved_seq());
         Some(gap)
@@ -2212,7 +2580,7 @@ impl ReceiverBuffer {
         };
         let estimated_delivery = self
             .tsbpd_time_base
-            .saturating_add_unsigned(self.tsbpd_delay_us)
+            .saturating_add(i64::from(self.tsbpd_delay_us))
             .saturating_add(carry);
         Self::local_time(estimated_delivery)
             .as_micros()
@@ -2336,6 +2704,10 @@ impl ReceiverBuffer {
         // that has kept the cumulative ACK from advancing.
         let dropped = newly_classified + packets_removed + losses_removed;
         self.total_dropped = self.total_dropped.saturating_add(u64::from(dropped));
+        self.timing.packets_dropped_by_peer_dropreq = self
+            .timing
+            .packets_dropped_by_peer_dropreq
+            .saturating_add(u64::from(dropped));
         self.set_expected_seq(self.first_unresolved_seq());
         Ok(DropRangeSummary {
             sequence_count,
@@ -2469,6 +2841,21 @@ impl ReceiverBuffer {
         }
     }
 
+    /// O(1) progress marker for timer productivity classification.
+    pub(crate) fn progress(&self) -> ReceiverProgress {
+        ReceiverProgress {
+            packets_in_buffer: self.packets.len(),
+            packets_in_loss_list: self.loss_list.len(),
+            packets_delivered: self.timing.packets_delivered,
+            packets_dropped_by_tlpktdrop: self.timing.packets_dropped_by_tlpktdrop,
+            packets_dropped_by_peer_dropreq: self.timing.packets_dropped_by_peer_dropreq,
+            group_time_base: self.tsbpd_time_base,
+            wrap_generation: self.wrap_generation,
+            wrapping_period_active: self.wrapping_period_active,
+            drift_us: self.drift_tracer.drift_us(),
+        }
+    }
+
     /// Get statistics.
     pub fn stats(&self) -> ReceiverStats {
         // Calculate the packet loss rate (percent * 100).
@@ -2512,9 +2899,24 @@ impl ReceiverBuffer {
             total_data_packets_received: self.total_data_packets_received,
             total_lost: self.total_lost,
             total_duplicates: self.total_duplicates,
+            duplicates_after_delivery: self.timing.duplicates_after_delivery,
             total_retransmitted: self.total_retransmitted,
             total_dropped: self.total_dropped,
+            packets_dropped_by_tlpktdrop: self.timing.packets_dropped_by_tlpktdrop,
+            packets_dropped_by_peer_dropreq: self.timing.packets_dropped_by_peer_dropreq,
             total_undecryptable: self.total_undecryptable,
+            data_arrived_before_tsbpd_deadline: self.timing.data_arrived_before_tsbpd_deadline,
+            data_arrived_after_tsbpd_deadline: self.timing.data_arrived_after_tsbpd_deadline,
+            arrival_slack_total_micros: self.timing.arrival_slack_total_micros,
+            arrival_slack_max_micros: self.timing.arrival_slack_max_micros,
+            arrival_lateness_total_micros: self.timing.arrival_lateness_total_micros,
+            arrival_lateness_max_micros: self.timing.arrival_lateness_max_micros,
+            packets_delivered: self.timing.packets_delivered,
+            delivery_lateness_total_micros: self.timing.delivery_lateness_total_micros,
+            delivery_lateness_max_micros: self.timing.delivery_lateness_max_micros,
+            application_backlog_packets: self.application_backlog_packets,
+            application_backlog_peak_packets: self.timing.application_backlog_peak_packets,
+            application_backlog_age_peak_micros: self.timing.application_backlog_age_peak_micros,
             total_acks_sent: self.total_acks_sent,
             total_naks_sent: self.total_naks_sent,
             rtt: self.rtt,
@@ -2534,7 +2936,7 @@ impl ReceiverBuffer {
                         / packet_rate
                 })
             },
-            tsbpd_delay_micros: self.tsbpd_delay_us,
+            tsbpd_delay_micros: u64::from(self.tsbpd_delay_us),
         }
     }
 }
@@ -2574,10 +2976,41 @@ pub struct ReceiverStats {
     pub total_lost: u64,
     /// Total duplicate packets.
     pub total_duplicates: u64,
+    /// Duplicate DATA that arrived after its logical position was already
+    /// delivered or retired.
+    pub duplicates_after_delivery: u64,
     /// Accepted packets carrying the retransmission bit.
     pub total_retransmitted: u64,
     /// Unique positions discarded by TLPKTDROP or a peer's DROPREQ.
     pub total_dropped: u64,
+    /// Positions dropped by receiver TLPKTDROP timeout (subset of `total_dropped`).
+    pub packets_dropped_by_tlpktdrop: u64,
+    /// Positions dropped by an explicit/peer DROPREQ range (subset of `total_dropped`).
+    pub packets_dropped_by_peer_dropreq: u64,
+    /// Unique DATA that arrived at or before its TSBPD deadline.
+    pub data_arrived_before_tsbpd_deadline: u64,
+    /// Unique DATA that arrived after its TSBPD deadline.
+    pub data_arrived_after_tsbpd_deadline: u64,
+    /// Sum of arrival slack (deadline minus arrival) for early DATA.
+    pub arrival_slack_total_micros: u64,
+    /// Maximum arrival slack observed in microseconds.
+    pub arrival_slack_max_micros: u64,
+    /// Sum of arrival lateness (arrival minus deadline) for late DATA.
+    pub arrival_lateness_total_micros: u64,
+    /// Maximum arrival lateness observed in microseconds.
+    pub arrival_lateness_max_micros: u64,
+    /// Deliverable DATA popped from the receiver.
+    pub packets_delivered: u64,
+    /// Sum of protocol delivery lateness (pop time minus deadline) in microseconds.
+    pub delivery_lateness_total_micros: u64,
+    /// Maximum protocol delivery lateness observed in microseconds.
+    pub delivery_lateness_max_micros: u64,
+    /// Received packets waiting in the bounded application delivery queue.
+    pub application_backlog_packets: u32,
+    /// High-water application backlog packets.
+    pub application_backlog_peak_packets: u32,
+    /// High-water observed age of the application backlog in microseconds.
+    pub application_backlog_age_peak_micros: u64,
     /// Encrypted packets rejected because they could not be decrypted.
     pub total_undecryptable: u64,
     /// ACK control packets sent.
@@ -5988,6 +6421,118 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+    #[test]
+    #[expect(
+        clippy::cognitive_complexity,
+        reason = "one linear transition scenario checks accepted, earliest-deadline and initial-gap facts"
+    )]
+    fn receiver_transition_reports_earliest_and_initial_gap() {
+        let mut buf = ReceiverBuffer::new(100, 120, Timestamp::default(), 0);
+        let at = Timestamp::from_micros(1_000);
+        let first = buf.receive_with_transition(make_packet(100, 1_000_000), at);
+        assert!(first.accepted);
+        assert_eq!(first.new_loss, None);
+        assert!(first.earliest_delivery_changed);
+        assert!(!first.closed_initial_gap);
+
+        let second = buf.receive_with_transition(make_packet(101, 1_100_000), at);
+        assert!(second.accepted && !second.earliest_delivery_changed && !second.closed_initial_gap);
+
+        let gap = buf.receive_with_transition(make_packet(103, 1_300_000), at);
+        assert_eq!(gap.new_loss, Some(loss_range(102, 102)));
+        assert!(!gap.earliest_delivery_changed);
+        assert!(!gap.closed_initial_gap);
+        assert_eq!(buf.first_missing_sequence(), Some(102));
+
+        let duplicate = buf.receive_with_transition(make_packet(103, 1_300_000), at);
+        assert_eq!(duplicate, ReceiveTransition::unchanged());
+
+        // A duplicate behind expected_seq proves no new retained state here.
+        let closing = buf.receive_with_transition(make_packet(102, 1_200_000), at);
+        assert!(closing.accepted && closing.closed_initial_gap);
+        assert!(!closing.earliest_delivery_changed);
+        assert_eq!(buf.first_missing_sequence(), None);
+        assert_eq!(buf.expected_sequence(), 104);
+
+        // Opening the timestamp wrap period changes the existing head's
+        // delivery deadline because the old post-wrap head needs the carry.
+        let mut wrap = ReceiverBuffer::new(0, 0, Timestamp::default(), 0);
+        wrap.receive(make_packet(0, 1_000_000), Timestamp::default());
+        let opened = wrap.receive_with_transition(
+            make_packet(1, WRAPPING_PERIOD_START as u32),
+            Timestamp::default(),
+        );
+        assert!(opened.accepted && opened.earliest_delivery_changed);
+    }
+
+    #[test]
+    fn in_order_receive_transition_adds_no_work_to_healthy_path() {
+        let at = |seq: u32| Timestamp::from_micros(u64::from(seq) + 1_000);
+        let mut plain = ReceiverBuffer::new(0, 120, Timestamp::default(), 0);
+        let mut transitioned = ReceiverBuffer::new(0, 120, Timestamp::default(), 0);
+        let count = 128u32;
+        let ((), baseline) = WorkCounters::measure(|| {
+            for seq in 0..count {
+                assert_eq!(plain.receive(make_packet(seq, seq * 100), at(seq)), None);
+            }
+        });
+        let (before_oldest, work) = WorkCounters::measure(|| {
+            let mut before_oldest = false;
+            for seq in 0..count {
+                let transition =
+                    transitioned.receive_with_transition(make_packet(seq, seq * 100), at(seq));
+                assert!(transition.accepted);
+                assert_eq!(transition.new_loss, None);
+                assert!(!transition.closed_initial_gap);
+                if transition.earliest_delivery_changed {
+                    assert_eq!(seq, 0, "only the first packet changes the empty head");
+                    before_oldest = true;
+                }
+                let _ = before_oldest;
+            }
+            before_oldest
+        });
+        assert!(before_oldest);
+        assert_eq!(
+            work, baseline,
+            "healthy in-order transition path adds no work"
+        );
+    }
+
+    #[test]
+    fn receiver_gap_queries_do_not_enumerate_loss_entries() {
+        let now = Timestamp::from_micros(1_000);
+        for window in WORK_BOUND_WINDOWS {
+            let mut buf = ReceiverBuffer::with_buffer_size(0, 120, Timestamp::default(), 0, window);
+            buf.set_tsbpd_enabled(false);
+            buf.receive(make_packet(window - 1, 1), now);
+            let ((), work) = WorkCounters::measure(|| {
+                assert_eq!(buf.first_missing_sequence(), Some(0));
+                assert_eq!(
+                    buf.first_present_sequence_after_first_gap(),
+                    Some(window - 1)
+                );
+                assert_eq!(buf.next_loss_run(), Some(loss_range(0, window - 2)));
+                assert_eq!(buf.oldest_retained_sequence(), Some(window - 1));
+                assert_eq!(buf.contiguous_received_end(), Some(window));
+                assert_eq!(
+                    buf.next_deliverable_sequence(),
+                    None,
+                    "the head loss precedes the only retained packet"
+                );
+            });
+            assert_eq!(
+                work.loss_entries_visited, 0,
+                "window {window}: gap queries walked {:?}",
+                work
+            );
+            assert!(
+                work.bitmap_words() <= 64,
+                "window {window}: gap query read too many bitmap words: {:?}",
+                work
+            );
         }
     }
 }

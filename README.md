@@ -247,6 +247,11 @@ cargo bench -p srt-proto       # criterion: core packet loop, loss/tsbpd scans
 cargo bench -p srt-transport     # admission limits and deadline/index tradeoffs
 ```
 
+Receiver progression authority and invariants are documented in
+[`docs/receiver-progression-invariants.md`](docs/receiver-progression-invariants.md),
+and the network/protocol/runtime/application latency decomposition is in
+[`docs/telemetry-decomposition.md`](docs/telemetry-decomposition.md).
+
 Kani proofs (`#[cfg(kani)] mod kani_proofs`, run by the `Kani bounded proofs`
 CI job) check `DenseSlotArena`. Over any 3 allocations and removals: an
 issued Socket ID resolves exactly while its session lives, IDs are distinct,
@@ -268,8 +273,16 @@ running real-libsrt interoperability tests locally (it provides
 `srt-file-transmit` and `srt-live-transmit`):
 
 ```sh
-cargo test -p srt-bench --test libsrt_interop -- --nocapture
+cargo test -p srt-bench --test libsrt_interop -- --test-threads=1 --nocapture
+cargo test -p srt-bench --test libsrt_matrix -- --test-threads=1 --nocapture
 ```
+
+The libsrt interoperability suite and the behavioral/conformance matrix
+require matching libsrt tools and development headers. The matrix manifests
+pinned reference versions and distinguishes SRT specification requirements,
+libsrt quirks, and srt-rs implementation limits in
+[`docs/interop-matrix.md`](docs/interop-matrix.md); recorded live runs are in
+[`docs/live-interop-validation.md`](docs/live-interop-validation.md).
 
 Fuzzing additionally needs nightly Rust and `cargo-fuzz`.
 

@@ -197,6 +197,73 @@ jobs:
           srt-file-transmit -version
       - run: cargo test -p srt-bench --test libsrt_interop
 
+  libsrt-matrix-mandatory:
+    name: libsrt conformance matrix (mandatory, pinned v1.5.7)
+    needs: quality
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: .github/containers/interop-libsrt.Dockerfile
+          load: true
+          tags: local/srt-rs-interop-libsrt:v1.5.7
+          build-args: |
+            LIBSRT_REF=899348d8318eb9a3c5a5b6ec43c4a1114288773a
+            LIBSRT_LABEL=v1.5.7
+          cache-from: type=gha,scope=libsrt-ci-mandatory-v1.5.7
+          cache-to: type=gha,mode=max,scope=libsrt-ci-mandatory-v1.5.7
+      - name: Run mandatory conformance matrix in pinned libsrt container
+        run: >-
+          docker run --rm
+          --security-opt seccomp=unconfined
+          -v "$GITHUB_WORKSPACE:/workspace:ro"
+          -w /workspace
+          -e CARGO_TARGET_DIR=/tmp/target
+          local/srt-rs-interop-libsrt:v1.5.7
+          cargo test -p srt-bench --test libsrt_matrix mandatory_ -- --test-threads=1
+
+  libsrt-matrix-full:
+    name: libsrt conformance matrix (full, pinned ${{ matrix.label }})
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    needs: quality
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: v1.5.4
+            ref: a8c6b65520f814c5bd8f801be48c33ceece7c4a6
+          - label: v1.5.7
+            ref: 899348d8318eb9a3c5a5b6ec43c4a1114288773a
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: .github/containers/interop-libsrt.Dockerfile
+          load: true
+          tags: local/srt-rs-interop-libsrt:${{ matrix.label }}
+          build-args: |
+            LIBSRT_REF=${{ matrix.ref }}
+            LIBSRT_LABEL=${{ matrix.label }}
+          cache-from: type=gha,scope=libsrt-ci-full-${{ matrix.label }}
+          cache-to: type=gha,mode=max,scope=libsrt-ci-full-${{ matrix.label }}
+      - name: Run full conformance matrix in pinned libsrt container
+        run: >-
+          docker run --rm
+          --security-opt seccomp=unconfined
+          -v "$GITHUB_WORKSPACE:/workspace:ro"
+          -w /workspace
+          -e CARGO_TARGET_DIR=/tmp/target
+          local/srt-rs-interop-libsrt:${{ matrix.label }}
+          sh -c 'cargo test -p srt-bench --test libsrt_interop -- --test-threads=1 && cargo test -p srt-bench --test libsrt_matrix -- --test-threads=1'
+
   receiver-differential:
     name: Receiver differential (libsrt 1.5.7)
     runs-on: ubuntu-24.04
@@ -259,6 +326,10 @@ jobs:
         run: cargo +nightly fuzz run fuzz_control_admission -- -max_total_time=20 -timeout=5 -dict=fuzz.dict
       - working-directory: crates/srt-protocol/fuzz
         run: cargo +nightly fuzz run fuzz_sender_window -- -max_total_time=20 -timeout=5 -dict=fuzz.dict
+      - working-directory: crates/srt-protocol/fuzz
+        run: cargo +nightly fuzz run fuzz_group -- -max_total_time=20 -timeout=5 -dict=fuzz.dict
+      - working-directory: crates/srt-protocol/fuzz
+        run: cargo +nightly fuzz run fuzz_backup_group -- -max_total_time=20 -timeout=5 -dict=fuzz.dict
 
   sanitizer:
     name: Address sanitizer

@@ -379,3 +379,35 @@ the buffer head (`buffer_rcv.cpp:677-692`). The receiver now does the same;
 connection service alternates delivery and expiry within the existing
 visit budgets. `unread_head_keeps_a_later_loss_recoverable` pins this
 independently against libsrt.
+
+## Live conformance matrix rerun (2026-12-16)
+
+The behavioral/conformance matrix passed against both pinned references:
+
+- Haivision libsrt 1.5.7 (`899348d8318eb9a3c5a5b6ec43c4a1114288773a`,
+  OpenSSL-EVP + AEAD preview + bonding): `libsrt_interop` 34/34 full suite
+  (including the 18-cell live matrix and 10-cell bonding matrix) and
+  `libsrt_matrix` 13/13 (4 mandatory + 9 extended).
+- Haivision libsrt 1.5.4 (`a8c6b65520f814c5bd8f801be48c33ceece7c4a6`,
+  OpenSSL-EVP + AEAD preview + bonding): `libsrt_matrix` 13/13 (4 mandatory +
+  9 extended).
+- Robotweax v0.3.7 (`9b5d629dd3da6e08508aa8f2cbe460c5e1fc1e69`,
+  `ENABLE_AEAD_API_PREVIEW=ON`): `libsrt_interop` 18/18 live matrix and 10/10
+  bonding matrix.
+
+No test skipped in those runs; all three reference builds supplied AEAD and
+bonding. This rerun covers the issue #66–#70 protocol, telemetry and corpus
+changes and the issue #72 cell manifest described below.
+
+## Conformance matrix manifest
+
+Issue #72 adds a permanent behavioral/conformance matrix on top of this suite:
+pinned live libsrt revisions (v1.5.4 and v1.5.7 source commits), a mandatory
+per-change subset, a scheduled full matrix, semantic assertions for handshake
+fields, state transitions, rejection reasons, sequence/ACK progression,
+ordering, retransmission, TSBPD/TLPKTDROP timing, stats directionality and
+teardown, and explicit classification of SRT spec requirements versus libsrt
+interop quirks versus srt-rs implementation limits (65,536-packet flow window,
+rendezvous unsupported). See
+[`interop-matrix.md`](interop-matrix.md) for the cell manifest and pinned
+container/version strategy.
