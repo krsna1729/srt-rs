@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797331601394,
+  "lastUpdate": 1797417868995,
   "repoUrl": "https://github.com/krsna1729/srt-rs",
   "entries": {
     "Benchmark": [
@@ -998,6 +998,43 @@ window.BENCHMARK_DATA = {
           {
             "name": "tokio",
             "value": 61091.9,
+            "unit": "pkt/s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "dependabot[bot]",
+            "username": "dependabot[bot]",
+            "email": "49699333+dependabot[bot]@users.noreply.github.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "26d4dfc9f01d23dc632e2377369b400ca897c966",
+          "message": "chore(deps): bump the cargo-minor-patch group with 4 updates (#219)\n\nBumps the cargo-minor-patch group with 4 updates: [getrandom](https://github.com/rust-random/getrandom), [socket2](https://github.com/rust-lang/socket2), [mio](https://github.com/tokio-rs/mio) and [tokio](https://github.com/tokio-rs/tokio).\n\n\nUpdates `getrandom` from 0.4.3 to 0.4.4\n- [Changelog](https://github.com/rust-random/getrandom/blob/master/CHANGELOG.md)\n- [Commits](https://github.com/rust-random/getrandom/compare/v0.4.3...v0.4.4)\n\nUpdates `socket2` from 0.6.5 to 0.6.7\n- [Release notes](https://github.com/rust-lang/socket2/releases)\n- [Changelog](https://github.com/rust-lang/socket2/blob/master/CHANGELOG.md)\n- [Commits](https://github.com/rust-lang/socket2/compare/v0.6.5...v0.6.7)\n\nUpdates `mio` from 1.2.5 to 1.2.6\n- [Release notes](https://github.com/tokio-rs/mio/releases)\n- [Changelog](https://github.com/tokio-rs/mio/blob/master/CHANGELOG.md)\n- [Commits](https://github.com/tokio-rs/mio/compare/v1.2.5...v1.2.6)\n\nUpdates `tokio` from 1.54.1 to 1.54.2\n- [Release notes](https://github.com/tokio-rs/tokio/releases)\n- [Commits](https://github.com/tokio-rs/tokio/compare/tokio-1.54.1...tokio-1.54.2)\n\n---\nupdated-dependencies:\n- dependency-name: getrandom\n  dependency-version: 0.4.4\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: cargo-minor-patch\n- dependency-name: socket2\n  dependency-version: 0.6.7\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: cargo-minor-patch\n- dependency-name: mio\n  dependency-version: 1.2.6\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: cargo-minor-patch\n- dependency-name: tokio\n  dependency-version: 1.54.2\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: cargo-minor-patch\n...\n\nSigned-off-by: dependabot[bot] <support@github.com>\nCo-authored-by: dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>",
+          "timestamp": "2026-12-15T11:31:36Z",
+          "url": "https://github.com/krsna1729/srt-rs/commit/26d4dfc9f01d23dc632e2377369b400ca897c966"
+        },
+        "date": 1797417868299,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "compio",
+            "value": 30540.1,
+            "unit": "pkt/s"
+          },
+          {
+            "name": "mio",
+            "value": 76688.5,
+            "unit": "pkt/s"
+          },
+          {
+            "name": "tokio",
+            "value": 46845.8,
             "unit": "pkt/s"
           }
         ]
