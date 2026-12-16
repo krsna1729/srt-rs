@@ -105,7 +105,10 @@ fuzz_target!(|data: &[u8]| {
     }
 
     for (index, chunk) in payload_bytes.chunks(16).take(16).enumerate() {
-        let now = ts(100_000 + index as u64 * 1_000);
+        // Handshake completion offsets the receiver's TSBPD base from the
+        // sender's timestamp origin. Poll past that offset, and keep sends
+        // monotonic across chunks.
+        let now = ts(1_000_000 + index as u64 * 1_000_000);
         if sender.send(chunk, now).is_err() {
             continue;
         }
@@ -124,7 +127,7 @@ fuzz_target!(|data: &[u8]| {
                     .feed_recv_buf(&packet, now);
             }
         }
-        let delivered = receiver.poll_data(now);
+        let delivered = receiver.poll_data(ts(now.as_micros() + 100_000));
         assert!(
             delivered
                 .as_ref()
