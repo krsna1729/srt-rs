@@ -393,19 +393,24 @@ pub struct SenderBuffer {
     /// the sender past it.
     negotiated_window: u32,
 
-    /// Absolute 31-bit-exclusive end of the peer's advertised receive
-    /// window, in sequence space.
+    /// Relative peer flow window, equivalent to libsrt's
+    /// `m_iFlowWindowSize` (`core.cpp` `processCtrlAck`/`sndDropTooLate`),
+    /// measured from [`Self::oldest_unacked`] (the cumulative window anchor,
+    /// libsrt's `m_iSndLastAck` in normal operation).
     ///
-    /// A Full/Small ACK moves it to `ack_seq + advertised_free`; a Lite ACK
-    /// advances the cumulative ACK but *cannot* move it. Keeping the credit
-    /// as a sequence boundary rather than as a reusable count is the whole
-    /// point: when a Lite ACK advances the cumulative ACK, the distance from
-    /// `next_seq` to this fixed end shrinks with it, so the acknowledged
-    /// flight's slots are not handed out a second time. Initialized to the
-    /// handshake window's end so a sender may fill its negotiated window
-    /// before the first ACK advertisement arrives (libsrt starts from the
-    /// peer's flight flag size the same way, `core.cpp` `m_iFlowWindowSize`).
-    peer_window_end: u32,
+    /// Initialized to the handshake-negotiated window. A Full/Small ACK
+    /// replaces it with the advertised free space (clamped to the negotiated
+    /// window); a Lite ACK subtracts the cumulative progress; TLPKTDROP
+    /// fake-ACK retirement adds the retired packet count. It is deliberately
+    /// allowed to exceed the negotiated window after drops: libsrt then caps
+    /// the effective window with the LiveCC congestion window, while later
+    /// cumulative ACK progress subtracts from the relative balance. Keeping
+    /// the unclamped relative value (signed because over-ACKing a closed
+    /// window can make libsrt's value negative) is what lets the effective
+    /// boundary slide with ACKs after a TLPKTDROP credit increase. `i32`
+    /// matches libsrt's field width and keeps [`Self`] within its inline-size
+    /// budget.
+    flow_window: i32,
 
     /// Latency (microseconds).
     latency_us: u64,
@@ -644,7 +649,7 @@ impl SenderBuffer {
             next_seq: initial_seq,
             next_msg: 1,
             negotiated_window: flow_window,
-            peer_window_end: initial_seq.wrapping_add(flow_window) & SEQUENCE_MASK,
+            flow_window: i32::try_from(flow_window).expect("flow window fits i32"),
             latency_us: latency_ms as u64 * 1000,
             packet_send_period: 0,
             packet_send_period_fraction: 0,
@@ -795,7 +800,7 @@ impl SenderBuffer {
         self.drop_records.clear();
         self.retained_tx_even = 0;
         self.retained_tx_odd = 0;
-        self.peer_window_end = self.next_seq.wrapping_add(self.negotiated_window) & SEQUENCE_MASK;
+        self.flow_window = i32::try_from(self.negotiated_window).expect("flow window fits i32");
         self.loss_list.clear();
         self.packets.clear();
         self.stale_retransmits = 0;
@@ -834,26 +839,42 @@ impl SenderBuffer {
         self.next_msg = next;
     }
 
-    /// Remaining new-DATA credit, in packets: the distance from the next
-    /// unset sequence to the peer's advertised window end, capped by what is
-    /// left of the handshake-negotiated window.
+    /// Remaining new-DATA credit, in packets, using libsrt's sender-window
+    /// accounting: `max(0, min(effective_flow_window, congestion_window) -
+    /// flight_span)`, where this sender's LiveCC congestion window is the
+    /// handshake-negotiated window.
     ///
-    /// The two are separate quantities on purpose. The boundary is the
-    /// peer's advertised receive capacity, expressed absolutely so a Lite
-    /// ACK cannot recycle credit; the negotiated window is this sender's
-    /// own ceiling, so a peer advertising an implausibly large free buffer
-    /// cannot push the flight past what was agreed at handshake.
+    /// The relative `Self::flow_window` can exceed the negotiated ceiling
+    /// after TLPKTDROP retirement (libsrt `sndDropTooLate` adds dropped
+    /// packets to `m_iFlowWindowSize`); the effective window caps at the
+    /// negotiated window, and cumulative ACK progress subtracts from the
+    /// relative balance. The distance is from `Self::oldest_unacked` to
+    /// `next_seq`, which includes retained tombstone/unsubmitted span, and
+    /// the negotiated-window-minus-in-flight term preserves the conservative
+    /// cap for direct callers that anchor ahead of retired data.
     pub fn remaining_window_packets(&self) -> u32 {
-        if !sequence_less_than(self.next_seq, self.peer_window_end) {
-            // The flight already reaches (or has passed) the advertised end:
-            // no credit, not a wrapped-around large distance.
+        let effective = self.effective_flow_window();
+        if effective == 0 {
             return 0;
         }
-        let to_end = self.peer_window_end.wrapping_sub(self.next_seq) & SEQUENCE_MASK;
-        to_end.min(
+        let flight = self.next_seq.wrapping_sub(self.oldest_unacked) & SEQUENCE_MASK;
+        let to_boundary = effective.saturating_sub(flight);
+        to_boundary.min(
             self.negotiated_window
                 .saturating_sub(self.packets_in_flight()),
         )
+    }
+
+    /// Effective relative peer window in packets: libsrt's
+    /// `min(m_iFlowWindowSize, m_iCongestionWindow)` with LiveCC's
+    /// congestion window pinned at [`Self::negotiated_window`], clamped to
+    /// zero for a negative flow balance.
+    fn effective_flow_window(&self) -> u32 {
+        let capped = self.flow_window.clamp(
+            0,
+            i32::try_from(self.negotiated_window).expect("flow window fits i32"),
+        );
+        u32::try_from(capped).expect("effective flow window fits u32")
     }
 
     /// Record the cryptographic reservation a packet's first transmission
@@ -900,9 +921,32 @@ impl SenderBuffer {
         }
     }
 
-    /// The peer's advertised receive-window end (31-bit, exclusive).
+    /// The virtual physical send-buffer front: libsrt's `m_iSndLastAck` /
+    /// `m_iSndLastDataAck` immediately after `sndDropTooLate` has advanced
+    /// past all TLPKTDROP tombstones. Here those tombstones remain retained
+    /// until their DROPREQ leaves or a peer ACK retires them, so compose the
+    /// same virtual base from [`Self::oldest_unacked`] plus the retained
+    /// tombstone prefix.
+    pub(crate) fn physical_front_sequence(&self) -> u32 {
+        self.oldest_unacked.wrapping_add(self.dropped_retained) & SEQUENCE_MASK
+    }
+
+    /// Whether `ack_seq` is at or ahead of the virtual physical send-buffer
+    /// front. ACKs below it are stale after a TLPKTDROP: libsrt gates its
+    /// Lite flow-window update and Full/Small advertisement on this virtual
+    /// base, not on the still-retained logical `oldest_unacked`.
+    pub(crate) fn ack_is_current(&self, ack_seq: u32) -> bool {
+        ack_seq & !SEQUENCE_MASK == 0
+            && !sequence_less_than(ack_seq, self.physical_front_sequence())
+    }
+
+    /// The effective peer receive-window end (31-bit, exclusive):
+    /// `Self::oldest_unacked` plus the effective relative flow window
+    /// (`min(max(m_iFlowWindowSize, 0), negotiated_window)`).
     pub fn peer_window_end(&self) -> u32 {
-        self.peer_window_end
+        self.oldest_unacked
+            .wrapping_add(self.effective_flow_window())
+            & SEQUENCE_MASK
     }
 
     /// The handshake-negotiated static flow window, in packets.
@@ -914,7 +958,7 @@ impl SenderBuffer {
     pub fn can_send(&self) -> bool {
         self.retained_span() < self.packets.window_size()
             && self.packets_in_flight() < self.negotiated_window
-            && sequence_less_than(self.next_seq, self.peer_window_end)
+            && sequence_less_than(self.next_seq, self.peer_window_end())
     }
 
     /// Whether an entire multi-packet message fits in the current windows.
@@ -1353,24 +1397,45 @@ impl SenderBuffer {
     ///
     /// `ack_seq` is the ACK's cumulative position (the receiver's next
     /// expected sequence) and `advertised_free` is the free receive-buffer
-    /// size it carries, in packets. The result is an absolute boundary, not
-    /// a reusable balance: `ack_seq + advertised_free`. A later Lite ACK
-    /// advances `ack_seq` without moving this value, so the flight it
-    /// acknowledges consumes credit instead of restoring it.
+    /// size it carries, in packets. This mirrors libsrt `processCtrlAck`:
+    /// the advertised value replaces the relative `Self::flow_window` and
+    /// the cumulative anchor moves to `ack_seq`. The advertised value is
+    /// clamped to the handshake-negotiated window to preserve the sender's
+    /// ceiling against inflated advertisements; the effective boundary is
+    /// still `ack_seq + min(flow_window, negotiated_window)`. A later Lite
+    /// ACK subtracts its cumulative progress from the relative window while
+    /// advancing the anchor, so slot recycling is impossible until a new
+    /// advertisement or TLPKTDROP credit changes the balance.
     ///
-    /// The advertised value is clamped to the handshake-negotiated window:
-    /// libsrt and Robotweax both take a current advertisement verbatim, but
-    /// an inflated or hostile advertisement must not enlarge the sender past
-    /// what was agreed at handshake. Callers must only pass an ACK that
-    /// actually advanced the cumulative position (see
-    /// [`Self::handle_ack`]'s callers); a stale or duplicate ACK must not
-    /// reopen a closed window.
+    /// A stale ACK below the virtual physical front (`oldest_unacked` plus
+    /// pending TLPKTDROP tombstones) is ignored, as libsrt gates this on its
+    /// fake-ACK-advanced `m_iSndLastAck`; a duplicate ACK at the current base
+    /// still applies its advertisement.
     pub fn set_peer_window(&mut self, ack_seq: u32, advertised_free: u32) {
         if ack_seq & !SEQUENCE_MASK != 0 {
             return;
         }
+        // A stale Full/Small ACK below the virtual physical front (the
+        // oldest unacked sequence plus pending TLPKTDROP tombstones) must
+        // not replace the relative flow window, even from a direct caller.
+        if sequence_less_than(ack_seq, self.physical_front_sequence()) {
+            return;
+        }
         let free = advertised_free.min(self.negotiated_window);
-        self.peer_window_end = ack_seq.wrapping_add(free) & SEQUENCE_MASK;
+        // In normal call order `handle_ack` has already moved
+        // `oldest_unacked` to `ack_seq`, so the delta is zero and the
+        // relative window is exactly the advertisement. A direct caller may
+        // anchor the advertisement ahead of (or behind) the current base;
+        // express that boundary relative to `oldest_unacked` so the window
+        // limit and remaining credit keep their previous meaning.
+        let delta = ack_seq.wrapping_sub(self.oldest_unacked) & SEQUENCE_MASK;
+        let signed_delta = if delta <= 0x3FFF_FFFF {
+            i64::from(delta)
+        } else {
+            i64::from(delta) - 0x8000_0000
+        };
+        let relative = i64::from(free) + signed_delta;
+        self.flow_window = relative.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
     }
 
     /// Set the maximum bandwidth (equivalent to `SRTO_MAXBW`, bytes/sec).
@@ -1780,11 +1845,47 @@ impl SenderBuffer {
     /// Process an ACK and release the buffer. This is also LiveCC's ACK
     /// event: the pacing period is recomputed.
     ///
-    /// `ack_seq` is the next expected sequence number (everything below it is ACKed).
+    /// `ack_seq` is the next expected sequence number (everything below it is
+    /// ACKed). ACKs below `Self::physical_front_sequence` are stale after a
+    /// TLPKTDROP: they retire no partial tombstone prefix and do not debit the
+    /// Lite flow balance.
     pub fn handle_ack(&mut self, ack_seq: u32) {
         self.total_acks_received = self.total_acks_received.saturating_add(1);
-        let acked = self.discard_acked(ack_seq);
+        let oldest_before = self.oldest_unacked;
+        let ack_is_current = self.ack_is_current(ack_seq);
+        let (acked, tombstones_retired) = if ack_is_current {
+            self.discard_acked_internal(ack_seq)
+        } else {
+            // Below the virtual physical front (e.g. entering only part of
+            // the pending tombstone prefix): libsrt's updateSndLossListOnACK
+            // sees a non-positive offset from its fake-ACK base and retires
+            // nothing, and its Lite/Full flow formulas skip the ACK as stale.
+            (0, 0)
+        };
         self.total_bytes_acked = self.total_bytes_acked.saturating_add(acked);
+        if ack_is_current && self.oldest_unacked != oldest_before {
+            // libsrt processCtrlAck Lite branch: a cumulative ACK consumes
+            // the relative flow window by its progress as the anchor
+            // (`oldest_unacked`) advances; this also runs before
+            // set_peer_window for a Full/Small ACK, which then overwrites
+            // the relative balance with the advertisement.
+            //
+            // A TLPKTDROP tombstone retired by this ACK may not have been
+            // credited yet: `drop_expired` marks tombstones immediately but
+            // only `retire_notified_drops` (after the DROPREQ leaves) adds
+            // their drop credit. An ACK at or past the virtual physical
+            // front credits those tombstones before subtracting live
+            // progress, matching libsrt's immediate fake-ACK plus peer-ACK
+            // progression; an ACK below that front never reaches this block.
+            let progress = self.oldest_unacked.wrapping_sub(oldest_before) & SEQUENCE_MASK;
+            let progress = i32::try_from(progress).unwrap_or(i32::MAX);
+            let tombstones = i32::try_from(tombstones_retired).unwrap_or(i32::MAX);
+            let live_progress = progress.saturating_sub(tombstones);
+            self.flow_window = self
+                .flow_window
+                .saturating_add(tombstones)
+                .saturating_sub(live_progress);
+        }
         // Applied or not, an ACK no later than the base is the peer's word
         // that it holds everything before it: a NAK into that is stale. Only
         // one within a window of the base is credible; one further behind
@@ -1832,14 +1933,20 @@ impl SenderBuffer {
     /// Returns the payload bytes of the live (not locally dropped) packets it
     /// retired.
     pub(crate) fn discard_acked(&mut self, ack_seq: u32) -> u64 {
+        self.discard_acked_internal(ack_seq).0
+    }
+
+    /// [`Self::discard_acked`] returning both live payload bytes and the
+    /// number of TLPKTDROP tombstones retired by the prefix.
+    fn discard_acked_internal(&mut self, ack_seq: u32) -> (u64, u32) {
         if ack_seq & !SEQUENCE_MASK != 0 {
-            return 0;
+            return (0, 0);
         }
 
         let ack_distance = ack_seq.wrapping_sub(self.oldest_unacked) & SEQUENCE_MASK;
         let in_flight_span = self.next_seq.wrapping_sub(self.oldest_unacked) & SEQUENCE_MASK;
         if ack_distance == 0 || ack_distance > in_flight_span {
-            return 0;
+            return (0, 0);
         }
         let mut live_bytes_discarded = 0u64;
 
@@ -1892,7 +1999,7 @@ impl SenderBuffer {
         self.compact_stale_retransmits(STALE_RETRANSMITS_CHECKED_PER_CALL);
         self.packets
             .release_retired(MAX_ACKED_PAGES_RELEASED_PER_VISIT);
-        live_bytes_discarded
+        (live_bytes_discarded, tombstones_discarded)
     }
 
     /// Drop the next acknowledged packets a large cumulative ACK left for a
@@ -2539,7 +2646,7 @@ impl SenderBuffer {
     /// answered with a DROPREQ for the range. Each position
     /// is walked once, when it retires; the walk stops at the first one that
     /// cannot.
-    fn retire_notified_drops(&mut self) {
+    pub fn retire_notified_drops(&mut self) {
         if self.dropped_retained == 0 {
             return;
         }
@@ -2557,7 +2664,13 @@ impl SenderBuffer {
             return;
         }
         self.discard_acked(end);
-        self.peer_window_end = self.peer_window_end.wrapping_add(retired) & SEQUENCE_MASK;
+        // libsrt sndDropTooLate fake ACK: the dropped packet count is added
+        // to the relative flow window as the cumulative anchor
+        // (`oldest_unacked`) advances to the new base. Using the relative
+        // balance lets the effective boundary slide with later cumulative
+        // ACKs when flow_window exceeds the negotiated/congestion-window cap.
+        let retired = i32::try_from(retired).unwrap_or(i32::MAX);
+        self.flow_window = self.flow_window.saturating_add(retired);
     }
 
     /// Turn one expired message into tombstones, reporting its range.
@@ -2957,11 +3070,13 @@ mod tests {
         }
     }
 
-    /// A cumulative ACK into a dropped message retires its front: a later
-    /// NAK names only the retained rest, and the records of messages the ACK
-    /// passed leave with it.
+    /// A cumulative ACK below the virtual physical front (oldest_unacked 0
+    /// plus the four pending tombstone positions 0..=3) is stale: libsrt's
+    /// sndDropTooLate already advanced its fake-ACK base to 4, so the ACK
+    /// must not retire the first record or trim the second. The current ACK
+    /// at 4 retires both records together.
     #[test]
-    fn a_nak_into_a_partly_acknowledged_dropped_message_names_its_retained_part() {
+    fn stale_ack_below_dropped_virtual_front_leaves_records_intact() {
         let now = Timestamp::default();
         let mut buf = SenderBuffer::new(0, 32, 10);
         buf.push_submitted(vec![1], 1, 1, now).expect("admitted");
@@ -2970,13 +3085,15 @@ mod tests {
         }
         assert_eq!(buf.drop_expired(Timestamp::from_micros(1_000_001)).len(), 2);
         assert_eq!(buf.drop_records.len(), 2);
+        assert_eq!(buf.physical_front_sequence(), 4);
 
         buf.handle_ack(2);
         assert_eq!(
             buf.drop_records.len(),
-            1,
-            "the single-packet record retired"
+            2,
+            "an ACK below the virtual front retires no record"
         );
+        assert_eq!(buf.oldest_unacked_sequence(), 0);
         let answer = buf
             .handle_nak_ranges(
                 &[LossRange {
@@ -2991,10 +3108,11 @@ mod tests {
                 .iter()
                 .map(|message| (message.first_seq, message.last_seq))
                 .collect::<Vec<_>>(),
-            [(2, 3)]
+            [(1, 3)]
         );
         buf.handle_ack(4);
         assert!(buf.drop_records.is_empty());
+        assert_eq!(buf.oldest_unacked_sequence(), 4);
     }
 
     /// The DROPREQ answer and the per-visit work of one peer loss report,
@@ -3318,11 +3436,11 @@ mod tests {
     /// `processCtrlAck`: `m_iFlowWindowSize -= CSeqNo::seqoff(m_iSndLastAck,
     /// ackdata_seqno)`), which is the same contract as Robotweax commit
     /// `09c852b4` ("Preserve receive-window credit across Lite ACKs"). Both
-    /// keep the credit anchored at the cumulative position, i.e. exactly the
-    /// absolute `ack_seq + advertised_free` boundary `peer_window_end`
-    /// tracks. Before this change the stale advertisement was compared
-    /// against a flight that an ACK had just shrunk, so the acknowledged
-    /// slots were handed out a second time.
+    /// keep the credit measured by the relative flow-window balance, whose
+    /// effective `peer_window_end` boundary stays fixed while Lite ACK
+    /// progress subtracts from the balance. Before this change the stale
+    /// advertisement was compared against a flight that an ACK had just
+    /// shrunk, so the acknowledged slots were handed out a second time.
     #[test]
     fn light_ack_cannot_recycle_receive_window_credit() {
         let now = Timestamp::from_micros(0);
@@ -3354,6 +3472,125 @@ mod tests {
         assert_eq!(buf.packets_in_flight(), 2);
         assert_eq!(buf.remaining_window_packets(), 0);
         assert!(!buf.can_send());
+    }
+
+    /// TLPKTDROP adds the retired packets to the relative flow window; a
+    /// later cumulative ACK subtracts progress while the effective window is
+    /// capped at the negotiated window, so the boundary slides like libsrt's
+    /// `min(m_iFlowWindowSize, m_iCongestionWindow)`.
+    #[test]
+    fn tlpktdrop_flow_credit_slides_with_lite_ack_like_libsrt() {
+        let sent_at = Timestamp::from_micros(0);
+        let expired_at = Timestamp::from_micros(1_071_000);
+        let mut buf = SenderBuffer::new(0, 4, 856);
+        for (header, _) in buf.push_message(&[0u8; 9], 8, 1, 1, sent_at) {
+            buf.note_data_submitted(header.sequence_number);
+        }
+        assert_eq!(buf.packets_in_flight(), 2);
+        let dropped = buf.drop_expired(expired_at);
+        assert_eq!(dropped.len(), 1);
+        assert_eq!((dropped[0].first_seq, dropped[0].last_seq), (0, 1));
+        for message in &dropped {
+            buf.note_dropreq_submitted(message.first_seq, message.last_seq);
+        }
+        assert!(buf.drop_expired(expired_at).is_empty());
+        assert_eq!(buf.oldest_unacked_sequence(), 2);
+        assert_eq!(buf.next_sequence_number(), 2);
+        assert_eq!(
+            buf.remaining_window_packets(),
+            4,
+            "relative window 4 + 2 capped at 4"
+        );
+
+        buf.push_submitted(vec![1], 1, 1, expired_at)
+            .expect("dropped credit reopened the window");
+        buf.push_submitted(vec![2], 1, 1, expired_at)
+            .expect("two of four slots remain");
+        assert_eq!(buf.next_sequence_number(), 4);
+        assert_eq!(buf.remaining_window_packets(), 2);
+
+        buf.handle_ack(3);
+        assert_eq!(buf.oldest_unacked_sequence(), 3);
+        assert_eq!(buf.packets_in_flight(), 1);
+        assert_eq!(
+            buf.remaining_window_packets(),
+            3,
+            "relative flow 6 -> 5, effective min(5, 4) - 1 = 3"
+        );
+    }
+
+    /// A zero Free/Small advertisement before TLPKTDROP starts from flow 0;
+    /// the two dropped packets add back to credit 2.
+    #[test]
+    fn tlpktdrop_credit_after_zero_advertisement_is_relative() {
+        let now = Timestamp::from_micros(0);
+        let expired_at = Timestamp::from_micros(1_071_000);
+        let mut buf = SenderBuffer::new(0, 4, 856);
+        for (header, _) in buf.push_message(&[0u8; 9], 8, 1, 1, now) {
+            buf.note_data_submitted(header.sequence_number);
+        }
+        buf.set_peer_window(0, 0);
+        assert_eq!(buf.remaining_window_packets(), 0);
+
+        let dropped = buf.drop_expired(expired_at);
+        assert_eq!(dropped.len(), 1);
+        for message in &dropped {
+            buf.note_dropreq_submitted(message.first_seq, message.last_seq);
+        }
+        assert!(buf.drop_expired(expired_at).is_empty());
+        assert_eq!(buf.oldest_unacked_sequence(), 2);
+        assert_eq!(buf.next_sequence_number(), 2);
+        assert_eq!(
+            buf.remaining_window_packets(),
+            2,
+            "flow 0 + 2 dropped packets = 2 credits"
+        );
+        buf.push_submitted(vec![1], 1, 1, expired_at)
+            .expect("first dropped-credit slot");
+        buf.push_submitted(vec![2], 1, 1, expired_at)
+            .expect("second dropped-credit slot");
+        assert_eq!(buf.remaining_window_packets(), 0);
+    }
+
+    /// An ACK can arrive after drop_expired marked tombstones but before
+    /// the DROPREQ is submitted and `retire_notified_drops` runs. The
+    /// retired tombstones must be credited before subtracting the live ACK
+    /// progress, or the flow balance loses the drop credit.
+    #[test]
+    fn ack_before_dropreq_submission_credits_tombstones_retired_by_ack() {
+        let sent_at = Timestamp::from_micros(0);
+        let expired_at = Timestamp::from_micros(1_071_000);
+        let mut buf = SenderBuffer::new(0, 4, 856);
+        for (header, _) in buf.push_message(&[0u8; 9], 8, 1, 1, sent_at) {
+            buf.note_data_submitted(header.sequence_number);
+        }
+        let dropped = buf.drop_expired(expired_at);
+        assert_eq!(dropped.len(), 1);
+        // Tombstones are retained and not credited yet: oldest stays 0 and
+        // the full window span (two tombstones plus two slots) is still live
+        // for admission, with two credits left.
+        assert_eq!(buf.oldest_unacked_sequence(), 0);
+        assert_eq!(buf.remaining_window_packets(), 2);
+        assert_eq!(buf.packets_in_flight(), 0);
+        assert_eq!(buf.retained_span(), 2);
+
+        buf.push_submitted(vec![1], 1, 1, expired_at)
+            .expect("live position after retained tombstones");
+        buf.push_submitted(vec![2], 1, 1, expired_at)
+            .expect("second live position after retained tombstones");
+        assert_eq!(buf.next_sequence_number(), 4);
+
+        // A Lite ACK at 3 retires both uncredited tombstones and one live
+        // packet before DROPREQ submission/retirement: flow = 4 + 2 - 1 = 5,
+        // effective min(5,4) - one live flight = 3 credits.
+        buf.handle_ack(3);
+        assert_eq!(buf.oldest_unacked_sequence(), 3);
+        assert_eq!(buf.next_sequence_number(), 4);
+        assert_eq!(buf.packets_in_flight(), 1);
+        assert_eq!(buf.remaining_window_packets(), 3);
+        // Retirement has nothing left to credit and must not double-add.
+        buf.retire_notified_drops();
+        assert_eq!(buf.remaining_window_packets(), 3);
     }
 
     #[test]
@@ -4847,14 +5084,24 @@ mod tests {
         assert_eq!(buf.allocated_pages(), allocated_before);
         assert_eq!(buf.sender_window_heap_bytes(), heap_before);
 
-        // The ACK retires every tombstone. It does not by itself grant new
-        // credit -- that is the advertised window's job (see
-        // `light_ack_cannot_recycle_receive_window_credit`).
+        // The ACK retires and credits every tombstone before subtracting
+        // live progress (all retired positions were locally dropped, so
+        // live progress is zero): the fake-ACK drop credit reopens the
+        // negotiated window relative to the new base.
         buf.handle_ack(WINDOW);
-        assert_eq!(buf.retained_span(), 0);
-        assert!(!buf.can_send());
+        assert_eq!(
+            (buf.retained_span(), buf.remaining_window_packets()),
+            (0, WINDOW)
+        );
+        assert!(
+            buf.can_send(),
+            "the retired tombstone credit reopens the flight"
+        );
         buf.set_peer_window(WINDOW, 32);
-        assert!(buf.can_send(), "the advertised window reopens the flight");
+        assert!(
+            buf.can_send(),
+            "the advertised window keeps the flight open"
+        );
     }
 
     /// A sender whose whole `window`-packet flight TLPKTDROP gave up, one
@@ -5799,5 +6046,50 @@ mod tests {
             recovered <= crate::sender_rto::MAX_RTO_MICROS,
             "recovered={recovered} must still be bounded"
         );
+    }
+
+    /// libsrt's `sndDropTooLate` advances the virtual send-buffer front past
+    /// pending TLPKTDROP tombstones immediately. Until those tombstones are
+    /// retired in this model, an ACK that enters only part of their prefix
+    /// (or names the pre-drop logical base) is stale: it must not retire a
+    /// partial tombstone prefix or replace the advertised flow window.
+    #[test]
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "one scenario with state assertions for every stale ACK phase"
+    )]
+    fn pending_tombstone_virtual_front_rejects_partial_and_pre_drop_acks() {
+        let mut buf = SenderBuffer::new(0, 8, 856);
+        for message in 1..=2 {
+            buf.push_submitted(vec![message], 1, 1, Timestamp::from_micros(0))
+                .expect("first two admitted");
+        }
+        for message in 3..=4 {
+            buf.push_submitted(vec![message], 1, 1, Timestamp::from_micros(500_000))
+                .expect("newer two admitted");
+        }
+        let dropped = buf.drop_expired(Timestamp::from_micros(1_071_000));
+        assert_eq!(dropped.len(), 2, "only the older two expire");
+        assert_eq!(buf.oldest_unacked_sequence(), 0);
+        assert_eq!(buf.physical_front_sequence(), 2);
+        assert_eq!(buf.retained_span(), 4);
+        assert_eq!(buf.packets_in_flight(), 2);
+        assert_eq!(buf.remaining_window_packets(), 4);
+
+        // Partial ACK into the pending tombstone prefix is stale.
+        buf.handle_ack(1);
+        assert_eq!(buf.oldest_unacked_sequence(), 0);
+        assert_eq!(buf.physical_front_sequence(), 2);
+        assert_eq!(buf.retained_span(), 4);
+        assert_eq!(buf.packets_in_flight(), 2);
+        assert_eq!(buf.remaining_window_packets(), 4);
+        assert!(!buf.ack_is_current(0));
+        assert!(!buf.ack_is_current(1));
+        assert!(buf.ack_is_current(2));
+
+        // A Full/Small advertisement naming the pre-drop base is stale too.
+        buf.set_peer_window(0, 1);
+        assert_eq!(buf.remaining_window_packets(), 4);
+        assert_eq!(buf.oldest_unacked_sequence(), 0);
     }
 }

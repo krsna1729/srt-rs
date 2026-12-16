@@ -1,9 +1,6 @@
 name: Bench weekly
 
 on:
-  schedule:
-    # 06:00 UTC Sunday.
-    - cron: "0 6 * * 0"
   workflow_dispatch:
 
 permissions:
@@ -36,9 +33,10 @@ jobs:
             echo "::endgroup::"
           done
       # The charted series: the fixed throughput-trend.plan cells with 3 reps,
-      # steadier than nightly's single rep. It has no time box: every point is
-      # the same cells measured to completion, and any non-zero status fails
-      # the job. The full throughput-matrix.plan runs nightly as exploration.
+      # steadier than the nightly workflow's single rep. It has no time box:
+      # every point is the same cells measured to completion, and any non-zero
+      # status fails the job. The full throughput-matrix.plan runs in the
+      # manually dispatched Bench nightly workflow as exploration.
       - name: Run throughput-trend.plan (charted, 3 reps)
         id: trend
         run: ./target/release/srt-bench matrix --plan docs/plans/throughput-trend.plan --reps 3 --out trend.tsv
@@ -47,7 +45,7 @@ jobs:
       # not something any realistic budget finishes in one pass. It gets the
       # job time left, minus 20 minutes for the report/chart/upload steps, as
       # a slowly-rotating exploration instead of a trend series: seed by ISO
-      # week number so consecutive weeks sample different regions
+      # week number so consecutive weekly dispatches sample different regions
       # (`--order interleaved` already rotates the broad axes within one
       # run so even a partial slice stays broadly representative).
       - name: Run full-matrix.plan slice (time-boxed, remaining budget)
@@ -104,11 +102,11 @@ jobs:
               END { if (!n) print src ": (none)" }
             ' "$f"
           done
-      # trend.tsv specifically -- the same plan and reps every week, run to
-      # completion, the one file here meant for week-over-week comparison.
-      # weekly.tsv and full-matrix-slice.tsv don't cover the same cells run to
-      # run (a rotating seed, a time box), so charting them wouldn't be
-      # comparing like with like.
+      # trend.tsv specifically -- the same plan and reps on every weekly
+      # dispatch, run to completion, the one file here meant for
+      # dispatch-over-dispatch comparison. weekly.tsv and full-matrix-slice.tsv
+      # don't cover the same cells run to run (a rotating seed, a time box),
+      # so charting them wouldn't be comparing like with like.
       - name: Convert to benchmark-action JSON
         if: always() && steps.trend.outcome == 'success'
         run: ./target/release/srt-bench report trend.tsv --format github-benchmark --out weekly-benchmark.json

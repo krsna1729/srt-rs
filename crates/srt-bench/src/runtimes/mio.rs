@@ -120,6 +120,9 @@ struct Driver {
     torn_down: bool,
     stream_deadline: Option<Instant>,
     data_events: u64,
+    /// Per-connection diagnostic accounting, created only for a diagnostic
+    /// receiver run.
+    diag: Option<crate::qual_payload::DiagStats>,
     peer: Option<SocketAddr>,
     poisoned: bool,
     /// When this connection was started. Only meaningful while
@@ -198,6 +201,10 @@ fn spawn_driver(
         connected: false,
         stream_deadline: None,
         data_events: 0,
+        diag: (cfg.mode == crate::Mode::Receiver)
+            .then_some(cfg.diag_expected_ticks)
+            .flatten()
+            .map(crate::qual_payload::DiagStats::new),
         peer: None,
         poisoned: refused,
         started_at: Instant::now(),
@@ -390,6 +397,7 @@ fn spawn_driver_a2(
         connected: false,
         stream_deadline: None,
         data_events: 0,
+        diag: None,
         peer: None,
         poisoned: refused,
         started_at: Instant::now(),
@@ -990,7 +998,14 @@ fn handle_driver_event(cfg: &BenchConfig, driver: &mut Driver, event: Connection
                 println!("CONNECTED");
             }
         }
-        ConnectionEvent::DataReceived { .. } => driver.data_events += 1,
+        ConnectionEvent::DataReceived { payload, .. } => {
+            // Canonical path accounting counts every delivered payload event
+            // independently of diagnostic payload classification.
+            driver.data_events += 1;
+            if driver.diag.is_some() {
+                let _ = crate::qual_payload::note_received_payload(&payload, &mut driver.diag);
+            }
+        }
         ConnectionEvent::Disconnected { reason } => {
             let ordered = crate::is_ordered_close(&reason);
             if !ordered {
@@ -1062,7 +1077,7 @@ fn close_drivers(cfg: &BenchConfig, drivers: &mut [Driver], start: Instant) {
     }
 }
 
-fn driver_stats(cfg: &BenchConfig, driver: Driver) -> ConnStats {
+fn driver_stats(cfg: &BenchConfig, mut driver: Driver) -> ConnStats {
     let mut stats = ConnStats {
         connected: driver.connected,
         torn_down: driver.torn_down,
@@ -1089,6 +1104,9 @@ fn driver_stats(cfg: &BenchConfig, driver: Driver) -> ConnStats {
                 stats.rtt_us = protocol.rtt as u64;
             }
         }
+    }
+    if cfg.mode == crate::Mode::Receiver {
+        crate::qual_payload::finish_diag_stats(&mut driver.diag, &mut stats);
     }
     stats
 }
@@ -1253,6 +1271,7 @@ fn run_bonded_shared_pool(cfg: BenchConfig) {
         .expect("register bonded shared-pool socket");
 
     let mut peers = srt_transport::advanced::admission::PeerTable::new();
+    let mut diagnostics = crate::qual_payload::ListenerDiagnostics::new(cfg.diag_expected_ticks);
     let admission = cfg.admission_options(std::process::id(), false);
     let telemetry = srt_transport::advanced::telemetry::IngressTelemetry::new();
     let connect_deadline = Instant::now() + crate::CONNECT_TIMEOUT;
@@ -1296,11 +1315,14 @@ fn run_bonded_shared_pool(cfg: BenchConfig) {
         for (peer, packet) in outbound.drain(..) {
             let _ = socket.send_to(&packet, peer);
         }
-        peers.drain_events(stream_len, &mut connected);
+        peers.drain_events_observed(stream_len, &mut connected, |event| {
+            diagnostics.note_event(event.logical_peer, &event.event);
+        });
+        crate::runtimes::prune_retired_diagnostics(&mut diagnostics, &mut peers);
     }
 
     let mut aggregate = Aggregate::new(cfg);
-    for stats in crate::collect_listener_stats(peers) {
+    for stats in crate::collect_listener_stats_with_diagnostics(peers, &mut diagnostics) {
         aggregate.add(stats);
     }
     aggregate.print(start);
@@ -1321,6 +1343,7 @@ struct SharedPoolConn {
     connected: bool,
     torn_down: bool,
     data_events: u64,
+    diag: Option<crate::qual_payload::DiagStats>,
     peer: SocketAddr,
     socket_idx: usize,
     /// `None` until the first `Connected` event; doubles as "has this
@@ -1346,6 +1369,9 @@ fn new_shared_pool_conn(cfg: &BenchConfig, peer: SocketAddr, socket_idx: usize) 
         timers: srt_transport::advanced::driver::ManualTimerStore::new(),
         connected: false,
         data_events: 0,
+        diag: cfg
+            .diag_expected_ticks
+            .map(crate::qual_payload::DiagStats::new),
         peer,
         socket_idx,
         stream_deadline: None,
@@ -1470,6 +1496,9 @@ fn drive_shared_pool_connections(
                     conn.connected = true;
                     conn.stream_deadline = Some(Instant::now() + stream_len);
                 }
+                ConnectionEvent::DataReceived { payload, .. } if conn.diag.is_some() => {
+                    let _ = crate::qual_payload::note_received_payload(&payload, &mut conn.diag);
+                }
                 ConnectionEvent::Disconnected { reason } => {
                     conn.torn_down |= !crate::is_ordered_close(&reason);
                     conn.connected = false;
@@ -1483,7 +1512,7 @@ fn drive_shared_pool_connections(
 fn shared_pool_stats(conns: HashMap<SocketAddr, SharedPoolConn>) -> Vec<ConnStats> {
     conns
         .into_values()
-        .map(|conn| {
+        .map(|mut conn| {
             let mut stats = ConnStats {
                 // stream_deadline is Some as soon as Connected has fired
                 // (see the struct doc) -- a session that streamed everything
@@ -1501,6 +1530,7 @@ fn shared_pool_stats(conns: HashMap<SocketAddr, SharedPoolConn>) -> Vec<ConnStat
                 stats.secondary_b = receiver_stats.total_duplicates;
                 stats.rtt_us = receiver_stats.rtt as u64;
             }
+            crate::qual_payload::finish_diag_stats(&mut conn.diag, &mut stats);
             stats
         })
         .collect()
@@ -1612,6 +1642,7 @@ struct PoolSlot {
     /// no connections" the moment the live flag flips.
     ever_connected: bool,
     data_events: u64,
+    diag: Option<crate::qual_payload::DiagStats>,
     poisoned: bool,
     /// Wall-clock deadline for this connection's stream, set once at slot
     /// creation (promotion only happens after the handshake completes, so
@@ -1749,18 +1780,29 @@ fn run_pool_receiver(cfg: BenchConfig, k: usize) {
     let (senders, receivers): (Vec<_>, Vec<_>) = (0..worker_count)
         .map(|_| mpsc::channel::<WorkerMessage>())
         .unzip();
+    let handoff_diagnostics = crate::runtimes::new_handoff_diagnostics();
 
     let mut handles = Vec::with_capacity(worker_count);
     for (worker_index, rx) in receivers.into_iter().enumerate() {
         let router = router.clone();
         let telemetry = telemetry.clone();
         let all_senders = senders.clone();
+        let handoff_diagnostics = handoff_diagnostics.clone();
         let cfg = cfg.clone();
         handles.push(
             std::thread::Builder::new()
                 .name(format!("srt-acceptor-{worker_index}"))
                 .spawn(move || {
-                    run_pool_acceptor(cfg, worker_index, start, router, all_senders, rx, telemetry)
+                    run_pool_acceptor(
+                        cfg,
+                        worker_index,
+                        start,
+                        router,
+                        all_senders,
+                        rx,
+                        telemetry,
+                        handoff_diagnostics,
+                    )
                 })
                 .expect("spawn acceptor"),
         );
@@ -1785,6 +1827,7 @@ fn run_pool_receiver(cfg: BenchConfig, k: usize) {
 
 struct PoolAcceptorContext<'a> {
     cfg: &'a BenchConfig,
+    handoff_diag: &'a crate::runtimes::HandoffDiagnostics,
     worker_index: usize,
     start: Instant,
     admission: &'a srt_transport::advanced::admission::AdmissionOptions,
@@ -1820,6 +1863,9 @@ fn drain_pool_handoffs(
             }
             WorkerMessage::Finished { .. } => continue,
         };
+        let peer = handoff.socket.peer_addr().ok();
+        let initial = peer
+            .and_then(|peer| crate::runtimes::take_handoff_diagnostics(context.handoff_diag, peer));
         let mut socket = UdpSocket::from_std(handoff.socket);
         let token = Token(*context.next_token);
         *context.next_token += 1;
@@ -1842,6 +1888,12 @@ fn drain_pool_handoffs(
             connected: true,
             ever_connected: true,
             data_events: 0,
+            diag: initial.map(|peer| peer.stats).or_else(|| {
+                context
+                    .cfg
+                    .diag_expected_ticks
+                    .map(crate::qual_payload::DiagStats::new)
+            }),
             poisoned: false,
             stream_deadline: now + stream_len,
             last_data_at: now,
@@ -1923,13 +1975,16 @@ fn service_pool_events(
 
 fn collect_pool_promotions(
     peers: &mut srt_transport::advanced::admission::PeerTable,
+    diagnostics: &mut crate::qual_payload::ListenerDiagnostics,
     stream_len: Duration,
 ) -> Vec<SocketAddr> {
     let mut newly_connected = Vec::new();
     for (peer, p) in peers.iter_direct_for_bench() {
         let mut just_connected = false;
+        let logical_peer = p.logical_peer_id();
         while let Some(event) = p.conn.poll_event() {
             just_connected |= p.apply_event(&event);
+            diagnostics.note_event(logical_peer, &event);
         }
         if just_connected {
             p.stream_deadline = Some(Instant::now() + stream_len);
@@ -1942,6 +1997,7 @@ fn collect_pool_promotions(
 fn promote_pool_peers(
     context: &mut PoolAcceptorContext<'_>,
     peers: &mut srt_transport::advanced::admission::PeerTable,
+    diagnostics: &mut crate::qual_payload::ListenerDiagnostics,
     newly_connected: Vec<SocketAddr>,
 ) {
     for peer in newly_connected {
@@ -1955,6 +2011,7 @@ fn promote_pool_peers(
                 let Some(p) = peers.remove_direct_for_bench(peer) else {
                     continue;
                 };
+                let initial = diagnostics.remove(&p.logical_peer_id());
                 relocate_to_owner(
                     context.cfg.port,
                     context.cfg.sock_buf_bytes,
@@ -1963,12 +2020,20 @@ fn promote_pool_peers(
                     owner,
                     context.senders,
                     context.telemetry,
+                    initial,
+                    context.handoff_diag,
                 );
             }
             srt_lifecycle::PromotionDecision::PromoteHere => {
                 let Some(p) = peers.remove_direct_for_bench(peer) else {
                     continue;
                 };
+                let initial = diagnostics.remove(&p.logical_peer_id()).or_else(|| {
+                    context
+                        .cfg
+                        .diag_expected_ticks
+                        .map(crate::qual_payload::PeerDiagnostics::new)
+                });
                 promote_locally(
                     context.poll,
                     context.next_token,
@@ -1978,6 +2043,7 @@ fn promote_pool_peers(
                     p.conn,
                     context.start,
                     Duration::from_secs_f64(context.cfg.duration_secs),
+                    initial,
                     context.slots,
                     context.token_index,
                     context.telemetry,
@@ -2001,6 +2067,10 @@ fn pool_promotion_decision_with_extension(
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "acceptor configuration, router, channels, telemetry and diagnostic handoff map"
+)]
 fn run_pool_acceptor(
     cfg: BenchConfig,
     worker_index: usize,
@@ -2009,6 +2079,7 @@ fn run_pool_acceptor(
     senders: Vec<mpsc::Sender<WorkerMessage>>,
     handoffs: mpsc::Receiver<WorkerMessage>,
     telemetry: Arc<srt_transport::advanced::telemetry::IngressTelemetry>,
+    handoff_diagnostics: crate::runtimes::HandoffDiagnostics,
 ) -> Vec<ConnStats> {
     let mut poll = Poll::new().expect("mio Poll::new");
     let mut events = Events::with_capacity(1024);
@@ -2029,6 +2100,7 @@ fn run_pool_acceptor(
     // promoted or relocated -- so it is always either mid-handshake here,
     // or fully promoted into `slots`, never in between.
     let mut peers = srt_transport::advanced::admission::PeerTable::new();
+    let mut diagnostics = crate::qual_payload::ListenerDiagnostics::new(cfg.diag_expected_ticks);
     let admission = cfg.admission_options(std::process::id(), cfg.cookie_routing);
     // Promoted connections -- local or handed off in from another
     // acceptor -- each with a dedicated connected socket and mio token,
@@ -2059,6 +2131,7 @@ fn run_pool_acceptor(
     {
         let mut context = PoolAcceptorContext {
             cfg: &cfg,
+            handoff_diag: &handoff_diagnostics,
             worker_index,
             start,
             admission: &admission,
@@ -2111,8 +2184,9 @@ fn run_pool_acceptor(
                     let _ = listener.send_to(&packet, peer);
                 }
             }
-            let newly_connected = collect_pool_promotions(&mut peers, stream_len);
-            promote_pool_peers(&mut context, &mut peers, newly_connected);
+            let newly_connected = collect_pool_promotions(&mut peers, &mut diagnostics, stream_len);
+            promote_pool_peers(&mut context, &mut peers, &mut diagnostics, newly_connected);
+            crate::runtimes::prune_retired_diagnostics(&mut diagnostics, &mut peers);
             maintain_slots(context.slots, start);
         }
     }
@@ -2130,6 +2204,7 @@ fn run_pool_acceptor(
             if let Ok(mut router) = router.lock() {
                 router.release(&peer);
             }
+            let logical_peer = p.logical_peer_id();
             let mut s = ConnStats {
                 // stream_deadline is Some as soon as Connected has ever
                 // fired -- see the struct doc. A session that streamed
@@ -2147,9 +2222,11 @@ fn run_pool_acceptor(
                 s.secondary_b = st.total_duplicates;
                 s.rtt_us = st.rtt as u64;
             }
+            diagnostics.finish_into(&logical_peer, &mut s);
             s
         })
         .collect();
+    diagnostics.clear();
     stats.extend(slots_to_stats(slots));
     stats
 }
@@ -2158,6 +2235,10 @@ fn run_pool_acceptor(
 /// fresh dedicated socket (unavoidable here -- this is the one case that
 /// genuinely needs to move to a different thread's event loop), connect
 /// it to the peer, and ship it once over the owner's channel.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "relocation socket, connection, destination, telemetry and diagnostic handoff state"
+)]
 fn relocate_to_owner(
     port: u16,
     sock_buf_bytes: usize,
@@ -2166,6 +2247,8 @@ fn relocate_to_owner(
     owner: usize,
     senders: &[mpsc::Sender<WorkerMessage>],
     telemetry: &srt_transport::advanced::telemetry::IngressTelemetry,
+    initial: Option<crate::qual_payload::PeerDiagnostics>,
+    handoff_diagnostics: &crate::runtimes::HandoffDiagnostics,
 ) {
     let socket = match srt_transport::advanced::platform::bind_reuseport(port, sock_buf_bytes) {
         Ok(s) => s,
@@ -2178,11 +2261,13 @@ fn relocate_to_owner(
         eprintln!("[bench-mio] relocate {peer}: connect failed");
         return;
     }
+    crate::runtimes::stash_handoff_diagnostics(handoff_diagnostics, peer, initial);
     let message = WorkerMessage::Handoff(Box::new(Handoff {
         socket,
         conn: pending_conn,
     }));
     if senders[owner].send(message).is_err() {
+        let _ = crate::runtimes::take_handoff_diagnostics(handoff_diagnostics, peer);
         eprintln!("[bench-mio] relocate {peer}: owner {owner} channel closed");
     } else {
         telemetry.record_handoff();
@@ -2207,6 +2292,7 @@ fn promote_locally(
     pending_conn: SrtConnection,
     start: Instant,
     stream_len: Duration,
+    initial: Option<crate::qual_payload::PeerDiagnostics>,
     slots: &mut Vec<PoolSlot>,
     token_index: &mut HashMap<usize, usize>,
     telemetry: &srt_transport::advanced::telemetry::IngressTelemetry,
@@ -2243,6 +2329,7 @@ fn promote_locally(
         connected: true,
         ever_connected: true,
         data_events: 0,
+        diag: initial.map(|peer| peer.stats),
         poisoned: false,
         stream_deadline: now + stream_len,
         last_data_at: now,
@@ -2303,9 +2390,15 @@ fn maintain_slots(slots: &mut [PoolSlot], start: Instant) {
             slot.poisoned = true;
         }
         while let Some(ev) = slot.conn.protocol_mut().poll_event() {
-            if let ConnectionEvent::Disconnected { reason } = &ev {
-                slot.torn_down |= !crate::is_ordered_close(reason);
-                slot.connected = false;
+            match ev {
+                ConnectionEvent::DataReceived { payload, .. } if slot.diag.is_some() => {
+                    let _ = crate::qual_payload::note_received_payload(&payload, &mut slot.diag);
+                }
+                ConnectionEvent::Disconnected { reason } => {
+                    slot.torn_down |= !crate::is_ordered_close(&reason);
+                    slot.connected = false;
+                }
+                _ => {}
             }
         }
         if slot.poisoned {
@@ -2321,7 +2414,7 @@ fn maintain_slots(slots: &mut [PoolSlot], start: Instant) {
 fn slots_to_stats(slots: Vec<PoolSlot>) -> Vec<ConnStats> {
     slots
         .into_iter()
-        .map(|slot| {
+        .map(|mut slot| {
             let mut s = ConnStats {
                 connected: slot.ever_connected,
                 data_events: slot.data_events,
@@ -2334,6 +2427,7 @@ fn slots_to_stats(slots: Vec<PoolSlot>) -> Vec<ConnStats> {
                 s.secondary_b = st.total_duplicates;
                 s.rtt_us = st.rtt as u64;
             }
+            crate::qual_payload::finish_diag_stats(&mut slot.diag, &mut s);
             s
         })
         .collect()
@@ -2356,19 +2450,21 @@ fn run_reuseport_single(cfg: BenchConfig, workers: usize) {
     let (senders, receivers): (Vec<_>, Vec<_>) = (0..worker_count)
         .map(|_| mpsc::channel::<WorkerMessage>())
         .unzip();
+    let handoff_diagnostics = crate::runtimes::new_handoff_diagnostics();
 
     let mut handles = Vec::with_capacity(worker_count);
     for (worker_index, rx) in receivers.into_iter().enumerate() {
         let cfg = cfg.clone();
+        let handoff_diagnostics = handoff_diagnostics.clone();
         handles.push(
             std::thread::Builder::new()
                 .name(format!("srt-worker-{worker_index}"))
-                .spawn(move || run_worker(cfg, worker_index, start, rx))
+                .spawn(move || run_worker(cfg, worker_index, start, rx, handoff_diagnostics))
                 .expect("spawn worker"),
         );
     }
 
-    run_single_acceptor(&cfg, start, &router, &senders);
+    run_single_acceptor(&cfg, start, &router, &senders, &handoff_diagnostics);
 
     // Proves routing (and, when bonds are in play, group affinity)
     // actually engaged in this run rather than sitting dead -- every
@@ -2411,6 +2507,7 @@ struct SinglePending {
     conn: SrtConnection,
     timers: srt_transport::advanced::driver::ManualTimerStore,
     connected: bool,
+    diag: Option<crate::qual_payload::PeerDiagnostics>,
     created_at: Instant,
 }
 
@@ -2427,6 +2524,9 @@ fn new_single_pending(cfg: &BenchConfig) -> SinglePending {
         }),
         timers: srt_transport::advanced::driver::ManualTimerStore::new(),
         connected: false,
+        diag: cfg
+            .diag_expected_ticks
+            .map(crate::qual_payload::PeerDiagnostics::new),
         created_at: Instant::now(),
     }
 }
@@ -2507,8 +2607,11 @@ fn drive_single_pending(
             continue;
         }
         while let Some(event) = entry.conn.poll_event() {
-            if matches!(event, ConnectionEvent::Connected) {
+            if matches!(&event, ConnectionEvent::Connected) {
                 entry.connected = true;
+            }
+            if let Some(diag) = entry.diag.as_mut() {
+                diag.note_event(&event);
             }
         }
         if entry.connected {
@@ -2518,6 +2621,10 @@ fn drive_single_pending(
     (stale, promote)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pending handshake table, routing target, channel senders and diagnostic handoff map"
+)]
 fn route_single_promotions(
     cfg: &BenchConfig,
     pending: &mut HashMap<SocketAddr, SinglePending>,
@@ -2526,6 +2633,7 @@ fn route_single_promotions(
     router: &crate::SharedWorkerRouter,
     senders: &[mpsc::Sender<WorkerMessage>],
     per_worker_count: &mut [usize],
+    handoff_diagnostics: &crate::runtimes::HandoffDiagnostics,
 ) {
     for peer in stale {
         pending.remove(&peer);
@@ -2539,9 +2647,11 @@ fn route_single_promotions(
             cfg.sock_buf_bytes,
             peer,
             entry.conn,
+            entry.diag,
             router,
             senders,
             per_worker_count,
+            handoff_diagnostics,
         );
     }
 }
@@ -2551,6 +2661,7 @@ fn run_single_acceptor(
     start: Instant,
     router: &crate::SharedWorkerRouter,
     senders: &[mpsc::Sender<WorkerMessage>],
+    handoff_diagnostics: &crate::runtimes::HandoffDiagnostics,
 ) {
     let mut poll = Poll::new().expect("mio Poll::new");
     let mut events = Events::with_capacity(1024);
@@ -2611,6 +2722,7 @@ fn run_single_acceptor(
             router,
             senders,
             &mut per_worker_count,
+            handoff_diagnostics,
         );
     }
 
@@ -2627,14 +2739,20 @@ fn run_single_acceptor(
 /// through the router here (unlike #4's registry, which only bonded
 /// connections consult): routing every promotion to a worker is this
 /// strategy's whole point.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "worker socket, connection, routing target, channel senders and diagnostic handoff state"
+)]
 fn route_to_worker(
     port: u16,
     sock_buf_bytes: usize,
     peer: SocketAddr,
     pending_conn: SrtConnection,
+    initial: Option<crate::qual_payload::PeerDiagnostics>,
     router: &crate::SharedWorkerRouter,
     senders: &[mpsc::Sender<WorkerMessage>],
     per_worker_count: &mut [usize],
+    handoff_diagnostics: &crate::runtimes::HandoffDiagnostics,
 ) {
     let socket = match srt_transport::advanced::platform::bind_reuseport(port, sock_buf_bytes) {
         Ok(s) => s,
@@ -2658,11 +2776,13 @@ fn route_to_worker(
     };
     per_worker_count[worker] += 1;
 
+    crate::runtimes::stash_handoff_diagnostics(handoff_diagnostics, peer, initial);
     let message = WorkerMessage::Handoff(Box::new(Handoff {
         socket,
         conn: pending_conn,
     }));
     if senders[worker].send(message).is_err() {
+        let _ = crate::runtimes::take_handoff_diagnostics(handoff_diagnostics, peer);
         eprintln!("[bench-mio] route {peer}: worker {worker} channel closed");
     }
 }
@@ -2676,6 +2796,7 @@ fn run_worker(
     worker_index: usize,
     start: Instant,
     handoffs: mpsc::Receiver<WorkerMessage>,
+    handoff_diagnostics: crate::runtimes::HandoffDiagnostics,
 ) -> Vec<ConnStats> {
     let mut poll = match Poll::new() {
         Ok(p) => p,
@@ -2713,6 +2834,10 @@ fn run_worker(
                 // #3 has a single acceptor, so nothing is ever forwarded.
                 WorkerMessage::Handshake { .. } => continue,
                 WorkerMessage::Handoff(handoff) => {
+                    let peer = handoff.socket.peer_addr().ok();
+                    let initial = peer.and_then(|peer| {
+                        crate::runtimes::take_handoff_diagnostics(&handoff_diagnostics, peer)
+                    });
                     let mut socket = UdpSocket::from_std(handoff.socket);
                     let token = Token(next_token);
                     next_token += 1;
@@ -2734,6 +2859,10 @@ fn run_worker(
                         connected: true,
                         ever_connected: true,
                         data_events: 0,
+                        diag: initial.map(|peer| peer.stats).or_else(|| {
+                            cfg.diag_expected_ticks
+                                .map(crate::qual_payload::DiagStats::new)
+                        }),
                         poisoned: false,
                         stream_deadline: now + stream_len,
                         last_data_at: now,
@@ -2911,6 +3040,7 @@ mod b02_regression_tests {
             torn_down: false,
             stream_deadline: None,
             data_events: 0,
+            diag: None,
             peer: None,
             poisoned: false,
             started_at: Instant::now(),
@@ -3309,5 +3439,295 @@ mod b02_regression_tests {
             peer.recv(&mut buf).is_ok(),
             "an overdue handshake retry must have actually been retransmitted"
         );
+    }
+
+    #[test]
+    fn receiver_driver_finalizes_diagnostics_separately_from_data_events() {
+        let (socket, _peer) = connected_pair();
+        let mut cfg = test_bench_config();
+        cfg.mode = crate::Mode::Receiver;
+        cfg.diag_expected_ticks = Some(4);
+        let conn = Conn::new(
+            SrtConnection::new_listener(ConnectionOptions::default()),
+            socket,
+        );
+        let mut driver = minimal_driver(conn);
+        driver.diag = Some(crate::qual_payload::DiagStats::new(4));
+        handle_driver_event(
+            &cfg,
+            &mut driver,
+            ConnectionEvent::DataReceived {
+                payload: srt_proto::ReceivedPayload::from(crate::qual_payload::measured_payload(
+                    64, 1,
+                )),
+                sequence_number: 0,
+                message_number: 0,
+                timestamp: 0,
+                source_time: srt_proto::Timestamp::from_micros(0),
+                packet_count: 1,
+            },
+        );
+        let stats = driver_stats(&cfg, driver);
+        assert!(stats.diag_active);
+        assert_eq!(stats.diag_expected_ticks, 4);
+        assert_eq!(stats.diag_missing_final, 3);
+        assert_eq!(stats.data_events, 1);
+    }
+
+    #[test]
+    fn fence_and_duplicate_payloads_keep_canonical_event_count() {
+        let (socket, _peer) = connected_pair();
+        let mut cfg = test_bench_config();
+        cfg.mode = crate::Mode::Receiver;
+        cfg.diag_expected_ticks = Some(4);
+        let conn = Conn::new(
+            SrtConnection::new_listener(ConnectionOptions::default()),
+            socket,
+        );
+        let mut driver = minimal_driver(conn);
+        driver.diag = Some(crate::qual_payload::DiagStats::new(4));
+        handle_driver_event(&cfg, &mut driver, ConnectionEvent::Connected);
+        for payload in [
+            crate::qual_payload::measured_payload(64, 0),
+            crate::qual_payload::measured_payload(64, 0),
+            crate::qual_payload::fence_payload(64, 3),
+            srt_proto::Bytes::from(vec![0x42; 64]),
+        ] {
+            handle_driver_event(
+                &cfg,
+                &mut driver,
+                ConnectionEvent::DataReceived {
+                    payload: srt_proto::ReceivedPayload::from(payload),
+                    sequence_number: 0,
+                    message_number: 0,
+                    timestamp: 0,
+                    source_time: srt_proto::Timestamp::from_micros(0),
+                    packet_count: 1,
+                },
+            );
+        }
+        let stats = driver_stats(&cfg, driver);
+        assert!(stats.connected);
+        assert_eq!(
+            stats.data_events, 4,
+            "fence, duplicate and foreign all occupy canonical slots"
+        );
+        assert!(stats.diag_active);
+        assert_eq!(stats.diag_expected_ticks, 4);
+        assert_eq!(stats.diag_fences_seen, 1);
+        assert_eq!(
+            stats.diag_data_at_fence, 1,
+            "fence snapshots measured ticks, not raw events"
+        );
+        assert_eq!(stats.diag_missing_at_fence, 3);
+        assert_eq!(stats.diag_duplicate_payloads, 1);
+        assert_eq!(stats.diag_missing_final, 3);
+    }
+
+    #[test]
+    fn shared_pool_diagnostics_use_measured_count_not_raw_datagrams() {
+        let conn = SrtConnection::new_listener(ConnectionOptions::default());
+        let mut diag = Some(crate::qual_payload::DiagStats::new(4));
+        for payload in [
+            crate::qual_payload::measured_payload(64, 0),
+            crate::qual_payload::measured_payload(64, 0),
+            crate::qual_payload::fence_payload(64, 3),
+        ] {
+            let payload = srt_proto::ReceivedPayload::from(payload);
+            let _ = crate::qual_payload::note_received_payload(&payload, &mut diag);
+        }
+        let now = Instant::now();
+        let peer: SocketAddr = "127.0.0.1:41000".parse().expect("address");
+        let entry = SharedPoolConn {
+            conn,
+            timers: srt_transport::advanced::driver::ManualTimerStore::new(),
+            connected: true,
+            torn_down: false,
+            data_events: 5,
+            diag,
+            peer,
+            socket_idx: 0,
+            stream_deadline: Some(now + Duration::from_secs(1)),
+            last_data_at: now,
+        };
+        let stats = shared_pool_stats(HashMap::from([(peer, entry)]))
+            .into_iter()
+            .next()
+            .expect("row");
+        assert_eq!(
+            stats.data_events, 5,
+            "raw datagram/control count is preserved"
+        );
+        assert!(stats.diag_active);
+        assert_eq!(stats.diag_data_at_fence, 1, "measured ticks only");
+        assert_eq!(stats.diag_missing_at_fence, 3);
+        assert_eq!(stats.diag_duplicate_payloads, 1);
+        assert_eq!(stats.diag_missing_final, 3);
+    }
+
+    #[test]
+    fn non_diagnostic_receiver_driver_counts_one_without_classification() {
+        let (socket, _peer) = connected_pair();
+        let mut cfg = test_bench_config();
+        cfg.mode = crate::Mode::Receiver;
+        let conn = Conn::new(
+            SrtConnection::new_listener(ConnectionOptions::default()),
+            socket,
+        );
+        let mut driver = minimal_driver(conn);
+        handle_driver_event(
+            &cfg,
+            &mut driver,
+            ConnectionEvent::DataReceived {
+                payload: srt_proto::ReceivedPayload::from(crate::qual_payload::fence_payload(
+                    64, 3,
+                )),
+                sequence_number: 0,
+                message_number: 0,
+                timestamp: 0,
+                source_time: srt_proto::Timestamp::from_micros(0),
+                packet_count: 1,
+            },
+        );
+        let stats = driver_stats(&cfg, driver);
+        assert_eq!(stats.data_events, 1);
+        assert!(!stats.diag_active);
+    }
+
+    #[test]
+    fn pool_slot_diagnostics_do_not_overwrite_raw_datagram_count() {
+        let (socket, _peer) = connected_pair();
+        let conn = Conn::new(
+            SrtConnection::new_listener(ConnectionOptions::default()),
+            socket,
+        );
+        let now = Instant::now();
+        let slot = PoolSlot {
+            torn_down: false,
+            conn,
+            connected: true,
+            ever_connected: true,
+            data_events: 7,
+            diag: Some(crate::qual_payload::DiagStats::new(4)),
+            poisoned: false,
+            stream_deadline: now + Duration::from_secs(1),
+            last_data_at: now,
+        };
+        let stats = slots_to_stats(vec![slot]).into_iter().next().expect("row");
+        assert_eq!(stats.data_events, 7);
+        assert!(stats.diag_active);
+        assert_eq!(stats.diag_expected_ticks, 4);
+        assert_eq!(stats.diag_missing_final, 4);
+    }
+
+    #[test]
+    fn pooled_datagram_path_counts_control_and_classifies_fence() {
+        let (mut caller, listener) = established_protocol_pair();
+        let now = srt_proto::Timestamp::from_micros(100_000);
+        for payload in [
+            crate::qual_payload::measured_payload(64, 0),
+            crate::qual_payload::measured_payload(64, 0),
+            crate::qual_payload::fence_payload(64, 3),
+            srt_proto::Bytes::from(vec![0x42; 64]),
+        ] {
+            caller.send(&payload, now).expect("valid SRT data");
+        }
+        let mut packets = Vec::new();
+        while let Some(output) = caller
+            .poll_output()
+            .expect("exact-size output materializes")
+        {
+            if let srt_proto::ConnectionOutput::SendPacket(packet) = output {
+                packets.push(packet);
+            }
+        }
+        assert_eq!(packets.len(), 4);
+
+        let (socket, peer) = connected_pair();
+        peer.send(&[0u8; 8]).expect("send control datagram");
+        for packet in &packets {
+            peer.send(packet).expect("send SRT data");
+        }
+        let now_wall = Instant::now();
+        let start = now_wall - Duration::from_micros(150_000);
+        let slot = PoolSlot {
+            torn_down: false,
+            conn: Conn::new(listener, socket),
+            connected: true,
+            ever_connected: true,
+            data_events: 0,
+            diag: Some(crate::qual_payload::DiagStats::new(4)),
+            poisoned: false,
+            stream_deadline: now_wall + Duration::from_secs(1),
+            last_data_at: now_wall,
+        };
+        let mut slots = vec![slot];
+        let token_index = HashMap::from([(0usize, 0usize)]);
+        let mut buf = [0u8; 2048];
+        service_slot_event(&mut slots, &token_index, Token(0), &mut buf, start);
+        maintain_slots(&mut slots, start);
+        let stats = slots_to_stats(slots).into_iter().next().expect("row");
+        assert_eq!(
+            stats.data_events, 5,
+            "control datagram plus four SRT data datagrams"
+        );
+        assert!(stats.diag_active);
+        assert_eq!(stats.diag_expected_ticks, 4);
+        assert_eq!(stats.diag_fences_seen, 1);
+        assert_eq!(
+            stats.diag_data_at_fence, 1,
+            "fence snapshots measured ticks, not raw datagrams"
+        );
+        assert_eq!(stats.diag_missing_at_fence, 3);
+        assert_eq!(stats.diag_duplicate_payloads, 1);
+        assert_eq!(stats.diag_missing_final, 3);
+    }
+
+    #[test]
+    fn relocation_carries_observed_diagnostics_to_handoff() {
+        let peer_socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("peer socket");
+        let peer = peer_socket.local_addr().expect("peer addr");
+        let (tx, rx) = mpsc::channel::<WorkerMessage>();
+        let senders = [tx];
+        let telemetry = srt_transport::advanced::telemetry::IngressTelemetry::new();
+        let handoffs = crate::runtimes::new_handoff_diagnostics();
+        let mut state = crate::qual_payload::PeerDiagnostics::new(4);
+        state.note_event(&ConnectionEvent::DataReceived {
+            payload: srt_proto::ReceivedPayload::from(crate::qual_payload::measured_payload(64, 0)),
+            sequence_number: 0,
+            message_number: 0,
+            timestamp: 0,
+            source_time: srt_proto::Timestamp::from_micros(0),
+            packet_count: 1,
+        });
+
+        relocate_to_owner(
+            0,
+            0,
+            peer,
+            SrtConnection::new_listener(ConnectionOptions::default()),
+            0,
+            &senders,
+            &telemetry,
+            Some(state),
+            &handoffs,
+        );
+
+        let WorkerMessage::Handoff(handoff) = rx.try_recv().expect("handoff sent") else {
+            panic!("expected handoff");
+        };
+        assert_eq!(handoff.socket.peer_addr().expect("peer"), peer);
+        let state = crate::runtimes::take_handoff_diagnostics(&handoffs, peer)
+            .expect("diagnostics travel with relocation");
+        assert!(crate::runtimes::take_handoff_diagnostics(&handoffs, peer).is_none());
+        let mut stats = ConnStats {
+            data_events: 11,
+            ..Default::default()
+        };
+        let mut diag = Some(state.stats);
+        crate::qual_payload::finish_diag_stats(&mut diag, &mut stats);
+        assert_eq!(stats.data_events, 11);
+        assert_eq!(stats.diag_expected_ticks, 4);
+        assert_eq!(stats.diag_missing_final, 3);
     }
 }

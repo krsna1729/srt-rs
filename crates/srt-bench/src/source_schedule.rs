@@ -20,9 +20,24 @@
 ///
 /// Shared with the receiver's diagnostic sizing so sender and receiver cannot
 /// disagree about how many ticks the offer contains -- a disagreement would make
-/// every tick beyond the shorter count look missing.
+/// every tick beyond the shorter count look missing. Returns `None` when the
+/// checked intermediate or result does not fit `u64`.
+pub fn try_interval_us(payload_bytes: usize, rate_bps: u64) -> Option<u64> {
+    let bits_per_payload = u128::try_from(payload_bytes)
+        .ok()?
+        .checked_mul(8)?
+        .checked_mul(1_000_000)?;
+    let rate = u128::from(rate_bps.max(1));
+    let interval = bits_per_payload.div_ceil(rate);
+    u64::try_from(interval).ok()
+}
+
+/// Checked-arithmetic convenience for validated inputs.
+///
+/// Panics on overflow rather than silently wrapping; CLI callers use
+/// [`try_interval_us`] to reject oversized diagnostic offers first.
 pub fn interval_us(payload_bytes: usize, rate_bps: u64) -> u64 {
-    (payload_bytes as u64 * 8 * 1_000_000).div_ceil(rate_bps.max(1))
+    try_interval_us(payload_bytes, rate_bps).expect("payload interval exceeds u64")
 }
 
 /// Ticks a window contains at a given interval: `floor(window_us / interval_us)`.
@@ -86,6 +101,7 @@ mod tests {
         // Sub-microsecond intervals round up rather than to zero.
         assert_eq!(interval_us(64, 1_000_000_000), 1);
         assert_eq!(expected_ticks(1000, 0), 0);
+        assert!(try_interval_us(usize::MAX, 1).is_none());
     }
 
     #[test]

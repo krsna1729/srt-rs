@@ -4669,6 +4669,20 @@ impl Owner {
         self.listener.as_mut()?.table.logical_peer_mut(&id)
     }
 
+    /// Drain logical ids of admitted listener peers retired internally (or
+    /// through [`Self::remove_listener_peer`]) since the previous call.
+    ///
+    /// Bench-only: lets the harness drop per-peer diagnostic state for peers
+    /// that no longer have a live table entry, and keeps the retirement trace
+    /// bounded on churn. Production owners never accumulate this trace.
+    #[cfg(feature = "bench-internals")]
+    #[must_use]
+    pub fn take_retired_listener_logical_peers_for_bench(&mut self) -> Vec<crate::LogicalPeerId> {
+        self.listener.as_mut().map_or_else(Vec::new, |side| {
+            side.table.take_retired_logical_peers_for_bench()
+        })
+    }
+
     /// Atomically retire one admitted peer, reclaiming its table entry.
     pub fn remove_listener_peer(
         &mut self,
@@ -6565,6 +6579,43 @@ mod tests {
             assert_eq!(
                 owner.completions.completed_ok, 1,
                 "service must update completion statistics"
+            );
+        });
+    }
+
+    #[cfg(feature = "bench-internals")]
+    #[test]
+    fn owner_bench_retirement_trace_drains_retired_listener_peers() {
+        use crate::admission::tests::established_callers;
+        let runtime = compio::runtime::Runtime::new().expect("compio runtime builds");
+        runtime.block_on(async {
+            let l_std = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind listener");
+            let l_addr = l_std.local_addr().expect("listener addr");
+            let l_sock = compio::net::UdpSocket::from_std(l_std).expect("adopt listener");
+            let l_cfg = crate::ListenerConfig::builder(l_addr)
+                .build()
+                .expect("listener config");
+            let listener = ListenerSide::new(l_sock, &l_cfg).expect("listener side");
+            let mut owner = Owner::new(16).with_listener(listener);
+            let options = crate::AdmissionOptions::basic(0x3335, 0, false);
+            let telemetry = IngressTelemetry::new();
+            let ids = {
+                let table = &mut owner.listener.as_mut().expect("listener").table;
+                let _callers = established_callers(table, 2, &options, &telemetry);
+                table.logical_peer_ids_for_test()
+            };
+            assert_eq!(ids.len(), 2);
+            drop(owner.remove_listener_peer(ids[0]).expect("retire peer"));
+            assert_eq!(
+                owner.take_retired_listener_logical_peers_for_bench(),
+                vec![ids[0]],
+                "the Owner drains the bench trace for retired listener peers"
+            );
+            assert!(
+                owner
+                    .take_retired_listener_logical_peers_for_bench()
+                    .is_empty(),
+                "draining clears the trace"
             );
         });
     }

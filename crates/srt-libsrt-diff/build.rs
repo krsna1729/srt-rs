@@ -2,11 +2,13 @@
 //! libsrt source checkout; without it the crate builds with no native code and
 //! its differential tests report that they were skipped.
 //!
-//! Only the receive-buffer closure of libsrt is compiled: `CRcvBuffer`,
-//! `CTsbpdTime`, `CRcvLossList`, `CUnitQueue`, `CPacket` and their support
-//! code. `queue.cpp` also holds the socket workers; their references to the
-//! rest of libsrt are never reached from the shim and are discarded by the
-//! linker's section garbage collection, which rustc always enables.
+//! Three libsrt closures are compiled: the receive buffer (`CRcvBuffer`,
+//! `CTsbpdTime`, `CRcvLossList`, `CUnitQueue`), the sender buffer
+//! (`CSndBuffer`, `CSndLossList`), and the handshake shape (`CHandShake`,
+//! `SrtExtractHandshakeExtensions`). `queue.cpp` and `core.cpp` also hold the
+//! socket workers and the rest of `CUDT`; those references are never reached
+//! from the shims and are discarded by the linker's section garbage
+//! collection, which rustc always enables.
 
 use std::env;
 use std::fs;
@@ -15,6 +17,10 @@ use std::path::{Path, PathBuf};
 /// libsrt sources the oracle needs, relative to `srtcore/`.
 const LIBSRT_SOURCES: &[&str] = &[
     "buffer_rcv.cpp",
+    "buffer_snd.cpp",
+    "buffer_tools.cpp",
+    "handshake.cpp",
+    "core.cpp",
     "tsbpd_time.cpp",
     "list.cpp",
     "queue.cpp",
@@ -30,11 +36,21 @@ const PINNED_VERSION: &str = "1.5.7";
 
 fn main() {
     println!("cargo::rerun-if-env-changed=LIBSRT_SRC");
+    println!("cargo::rerun-if-env-changed=SRT_DIFF_REQUIRE_ORACLE");
     println!("cargo::rerun-if-changed=cpp/receiver_shim.h");
     println!("cargo::rerun-if-changed=cpp/receiver_shim.cpp");
+    println!("cargo::rerun-if-changed=cpp/sender_shim.h");
+    println!("cargo::rerun-if-changed=cpp/sender_shim.cpp");
+    println!("cargo::rerun-if-changed=cpp/handshake_shim.h");
+    println!("cargo::rerun-if-changed=cpp/handshake_shim.cpp");
     println!("cargo::rustc-check-cfg=cfg(libsrt_oracle)");
 
     let Some(root) = env::var_os("LIBSRT_SRC").filter(|value| !value.is_empty()) else {
+        let required = env::var("SRT_DIFF_REQUIRE_ORACLE").is_ok_and(|value| value == "1");
+        assert!(
+            !required,
+            "SRT_DIFF_REQUIRE_ORACLE=1 requires LIBSRT_SRC to name a libsrt {PINNED_VERSION} checkout"
+        );
         return;
     };
     let root = PathBuf::from(root);
@@ -55,6 +71,8 @@ fn main() {
     // The shim links first so its references resolve against the library.
     configured(&root, &generated)
         .file("cpp/receiver_shim.cpp")
+        .file("cpp/sender_shim.cpp")
+        .file("cpp/handshake_shim.cpp")
         .flag_if_supported("-Wall")
         .flag_if_supported("-Wextra")
         .compile("srt_libsrt_diff_shim");

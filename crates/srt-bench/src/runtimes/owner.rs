@@ -103,6 +103,7 @@ pub fn run(cfg: BenchConfig) {
         .map(|_| mpsc::channel::<ListenerTransfer>())
         .unzip();
     let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
+    let diag_expected_ticks = cfg.diag_expected_ticks;
     let workers: Vec<_> = plans
         .into_iter()
         .zip(receivers)
@@ -119,8 +120,11 @@ pub fn run(cfg: BenchConfig) {
                         &inbox,
                         &members,
                         &ready,
-                        start,
-                        deadline,
+                        ServeWindow {
+                            start,
+                            deadline,
+                            diag_expected_ticks,
+                        },
                     )
                 })
                 .expect("spawn Owner thread")
@@ -158,63 +162,150 @@ struct Outcome {
     peers: HashMap<LogicalPeerId, ConnStats>,
 }
 
+struct ServeWindow {
+    start: Instant,
+    deadline: Instant,
+    diag_expected_ticks: Option<u64>,
+}
+
+struct ServeState {
+    outcome: Outcome,
+    diagnostics: crate::qual_payload::ListenerDiagnostics,
+    transfers: Vec<ListenerTransfer>,
+    events: Vec<AdmissionEvent>,
+    next_refresh: Instant,
+}
+
 fn serve(
     plan: &OwnerListenerPlan,
     wire_ceiling: usize,
     inbox: &mpsc::Receiver<ListenerTransfer>,
     members: &[mpsc::Sender<ListenerTransfer>],
     ready: &mpsc::Sender<Result<(), String>>,
-    start: Instant,
-    deadline: Instant,
+    window: ServeWindow,
 ) -> Outcome {
-    let mut outcome = Outcome {
-        peers: HashMap::new(),
+    let mut state = ServeState {
+        outcome: Outcome {
+            peers: HashMap::new(),
+        },
+        diagnostics: crate::qual_payload::ListenerDiagnostics::new(window.diag_expected_ticks),
+        transfers: Vec::new(),
+        events: Vec::new(),
+        next_refresh: Instant::now() + STATS_REFRESH,
     };
-    let attached = attach(plan, wire_ceiling);
-    let (runtime, mut owner) = match attached {
+    let (runtime, mut owner) = match attach(plan, wire_ceiling) {
         Ok(attached) => {
             let _ = ready.send(Ok(()));
             attached
         }
         Err(error) => {
             let _ = ready.send(Err(error));
-            return outcome;
+            return state.outcome;
         }
     };
-    let timestamp = || Timestamp::from_micros(start.elapsed().as_micros() as u64);
-    let mut transfers = Vec::new();
-    let mut events: Vec<AdmissionEvent> = Vec::new();
-    let mut next_refresh = Instant::now() + STATS_REFRESH;
-    while !crate::shutdown::requested() && Instant::now() < deadline {
-        runtime.enter(|| {
-            runtime.poll_with(Some(Duration::ZERO));
-            runtime.run();
-        });
-        let now = timestamp();
-        while let Ok(transfer) = inbox.try_recv() {
-            owner.accept_listener_transfer(transfer, now);
-        }
-        let report = runtime.block_on(owner.service(now, OwnerServiceBudget::default()));
-        route_transfers(&mut owner, &mut transfers, members);
-        if let Some(fault) = owner.fault() {
-            eprintln!("srt-bench: Owner faulted: {fault:?}");
+    while !serve_finished(&window) {
+        let now = Timestamp::from_micros(window.start.elapsed().as_micros() as u64);
+        if !service_listener_once(&runtime, &mut owner, inbox, members, &mut state, now) {
             break;
         }
-        owner.poll_listener_events(&mut events);
-        for event in events.drain(..) {
-            record(&mut outcome.peers, event.logical_peer, event.event);
-        }
-        if Instant::now() >= next_refresh {
-            refresh_protocol_stats(&mut owner, &mut outcome.peers);
-            next_refresh = Instant::now() + STATS_REFRESH;
-        }
-        if !report.work_remaining {
-            park(&runtime, &mut owner, now);
+    }
+    finish_serving(&runtime, &mut owner, &mut state);
+    state.outcome
+}
+
+fn serve_finished(window: &ServeWindow) -> bool {
+    crate::shutdown::requested() || Instant::now() >= window.deadline
+}
+
+fn service_listener_once(
+    runtime: &compio::runtime::Runtime,
+    owner: &mut Owner,
+    inbox: &mpsc::Receiver<ListenerTransfer>,
+    members: &[mpsc::Sender<ListenerTransfer>],
+    state: &mut ServeState,
+    now: Timestamp,
+) -> bool {
+    runtime.enter(|| {
+        runtime.poll_with(Some(Duration::ZERO));
+        runtime.run();
+    });
+    while let Ok(transfer) = inbox.try_recv() {
+        owner.accept_listener_transfer(transfer, now);
+    }
+    let report = runtime.block_on(owner.service(now, OwnerServiceBudget::default()));
+    route_transfers(owner, &mut state.transfers, members);
+    if let Some(fault) = owner.fault() {
+        eprintln!("srt-bench: Owner faulted: {fault:?}");
+        return false;
+    }
+    drain_owner_events(owner, state);
+    if Instant::now() >= state.next_refresh {
+        refresh_protocol_stats(owner, &mut state.outcome.peers);
+        state.next_refresh = Instant::now() + STATS_REFRESH;
+    }
+    if !report.work_remaining {
+        park(runtime, owner, now);
+    }
+    true
+}
+
+fn drain_owner_events(owner: &mut Owner, state: &mut ServeState) {
+    let ServeState {
+        outcome,
+        diagnostics,
+        events,
+        ..
+    } = state;
+    owner.poll_listener_events(events);
+    for event in events.drain(..) {
+        diagnostics.note_event(event.logical_peer, &event.event);
+        record(&mut outcome.peers, event.logical_peer, event.event);
+    }
+    let retired = owner.take_retired_listener_logical_peers_for_bench();
+    finalize_retired_listener_diagnostics(retired, diagnostics, &mut outcome.peers);
+}
+
+fn finish_serving(runtime: &compio::runtime::Runtime, owner: &mut Owner, state: &mut ServeState) {
+    let ServeState {
+        outcome,
+        diagnostics,
+        ..
+    } = state;
+    refresh_protocol_stats(owner, &mut outcome.peers);
+    runtime.block_on(owner.shutdown_and_drain(Duration::from_secs(2)));
+    let retired = owner.take_retired_listener_logical_peers_for_bench();
+    finalize_retired_listener_diagnostics(retired, diagnostics, &mut outcome.peers);
+    for (logical_peer, stats) in outcome.peers.iter_mut() {
+        if !stats.diag_active {
+            diagnostics.finish_into(logical_peer, stats);
         }
     }
-    refresh_protocol_stats(&mut owner, &mut outcome.peers);
-    runtime.block_on(owner.shutdown_and_drain(Duration::from_secs(2)));
-    outcome
+    diagnostics.clear();
+}
+
+/// Drain the Owner listener table's bench retirement trace without losing the
+/// row a retired peer already produced in `outcome.peers`.
+///
+/// Shared listener paths omit retired peers from their final rows, so dropping
+/// their diagnostic state is enough. The Owner keeps one row per logical peer
+/// that ever produced events, so a peer that retires mid-run still needs its
+/// observed tick/fence state finalized into that row; rows already finalized
+/// carry `diag_active` and are skipped by the end-of-run pass. Retired ids with
+/// no row (or no diagnostic state) are simply dropped.
+fn finalize_retired_listener_diagnostics<K: std::hash::Hash + Eq>(
+    retired: impl IntoIterator<Item = K>,
+    diagnostics: &mut crate::qual_payload::ListenerDiagnostics<K>,
+    peers: &mut HashMap<K, ConnStats>,
+) {
+    for logical_peer in retired {
+        let Some(peer_diag) = diagnostics.remove(&logical_peer) else {
+            continue;
+        };
+        if let Some(stats) = peers.get_mut(&logical_peer) {
+            let mut diag = Some(peer_diag.stats);
+            crate::qual_payload::finish_diag_stats(&mut diag, stats);
+        }
+    }
 }
 
 /// This thread's production runtime and its Owner attached to `plan`, on the
@@ -354,6 +445,62 @@ mod tests {
             source_time: Timestamp::from_micros(0),
             packet_count,
         }
+    }
+
+    fn diagnostic_event(payload: bytes::Bytes) -> ConnectionEvent {
+        ConnectionEvent::DataReceived {
+            payload: payload.into(),
+            sequence_number: 0,
+            message_number: 0,
+            timestamp: 0,
+            source_time: Timestamp::from_micros(0),
+            packet_count: 1,
+        }
+    }
+
+    #[test]
+    fn retired_listener_peer_diagnostics_finalize_without_retaining_state() {
+        let mut diagnostics = crate::qual_payload::ListenerDiagnostics::<u64>::new(Some(4));
+        let mut peers = HashMap::new();
+        peers.insert(
+            7,
+            ConnStats {
+                connected: true,
+                data_events: 3,
+                ..Default::default()
+            },
+        );
+        diagnostics.note_event(
+            7,
+            &diagnostic_event(crate::qual_payload::measured_payload(64, 0)),
+        );
+        diagnostics.note_event(
+            7,
+            &diagnostic_event(crate::qual_payload::measured_payload(64, 0)),
+        );
+        diagnostics.note_event(
+            7,
+            &diagnostic_event(crate::qual_payload::fence_payload(64, 3)),
+        );
+        // A second retired id with no outcome row represents stale churn state.
+        diagnostics.note_event(
+            99,
+            &diagnostic_event(crate::qual_payload::measured_payload(64, 0)),
+        );
+
+        finalize_retired_listener_diagnostics([7, 99], &mut diagnostics, &mut peers);
+
+        let row = peers.get(&7).expect("existing outcome row");
+        assert_eq!(row.data_events, 3, "canonical row count is untouched");
+        assert!(row.diag_active);
+        assert_eq!(row.diag_expected_ticks, 4);
+        assert_eq!(row.diag_fences_seen, 1);
+        assert_eq!(row.diag_data_at_fence, 1);
+        assert_eq!(row.diag_missing_at_fence, 3);
+        assert_eq!(row.diag_duplicate_payloads, 1);
+        assert_eq!(row.diag_missing_final, 3);
+        assert!(diagnostics.remove(&7).is_none());
+        assert!(diagnostics.remove(&99).is_none());
     }
 
     #[test]

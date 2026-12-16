@@ -16,9 +16,19 @@
 use std::mem::size_of;
 
 const SEQUENCE_MASK: u32 = 0x7fff_ffff;
-const PAGE_SHIFT: usize = 6;
+/// Kani proofs use 4-slot pages and at most 64-packet windows: the paged logic
+/// is unchanged, while CBMC cannot model 64-slot pages with their summary
+/// masks in reasonable memory.
+const PAGE_SHIFT: usize = if cfg!(kani) { 2 } else { 6 };
 const PAGE_SLOTS: usize = 1 << PAGE_SHIFT;
 const PAGE_MASK: usize = PAGE_SLOTS - 1;
+/// Largest window size accepted by [`SenderPacketWindow::new`].
+///
+/// Production admits 65,536 packets (1024 64-slot pages, 16 summary words).
+/// Kani builds shrink pages to 4 slots, so the Kani domain caps the window at
+/// 64 packets (16 pages, one summary word) to keep the single-word
+/// `nonempty_summary` shifts valid and CBMC bounds finite.
+const MAX_WINDOW_SIZE: u32 = if cfg!(kani) { 64 } else { 65_536 };
 
 /// A packet removed from the sender window, recording whether it was
 /// actively queued in the retransmission list at the time of removal.
@@ -71,7 +81,7 @@ pub struct SenderPacketWindow<T> {
 
 impl<T> SenderPacketWindow<T> {
     pub fn new(window_size: u32) -> Self {
-        assert!((1..=65_536).contains(&window_size));
+        assert!((1..=MAX_WINDOW_SIZE).contains(&window_size));
         let capacity = (window_size as usize).max(PAGE_SLOTS).next_power_of_two();
         let page_count = capacity / PAGE_SLOTS;
         let summary_words = page_count.div_ceil(64);
@@ -701,5 +711,51 @@ impl<T> SenderPacketWindow<T> {
             }
             search_page = page_index + 1;
         }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Kani's 4-slot page shim models a one-page window: a sequence and its
+    /// wraparound alias share a physical slot, the alias is refused without
+    /// disturbing the live value or queued bit, removing the live entry
+    /// refunds the queued count, and the alias can then occupy the slot.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn colliding_sequence_keeps_slot_and_queue_accounting() {
+        let first: u32 = SEQUENCE_MASK - (PAGE_SLOTS as u32 - 1);
+        let next = first.wrapping_add(PAGE_SLOTS as u32) & SEQUENCE_MASK;
+
+        let mut window = SenderPacketWindow::<u8>::new(PAGE_SLOTS as u32);
+        assert!(window.insert(first, 7).is_ok());
+        assert_eq!(window.len(), 1);
+        assert_eq!(window.get(first), Some(&7));
+
+        let mut queued = None;
+        window.queue_loss_range(first, first, |_| true, |seq| queued = Some(seq));
+        assert_eq!(queued, Some(first));
+        assert_eq!(window.retransmit_queued_count(), 1);
+        assert!(window.retransmit_queued_contains(first));
+
+        assert_eq!(window.insert(next, 9), Err(9));
+        assert_eq!(window.len(), 1);
+        assert_eq!(window.get(first), Some(&7));
+        assert_eq!(window.get(next), None);
+        assert_eq!(window.retransmit_queued_count(), 1);
+        assert!(!window.retransmit_queued_contains(next));
+
+        let removed = window.remove(first).expect("the first packet is live");
+        assert_eq!(removed.packet, 7);
+        assert!(removed.was_retransmit_queued);
+        assert_eq!(window.len(), 0);
+        assert_eq!(window.retransmit_queued_count(), 0);
+        assert_eq!(window.get(next), None);
+
+        assert!(window.insert(next, 9).is_ok());
+        assert_eq!(window.len(), 1);
+        assert_eq!(window.get(next), Some(&9));
+        assert_eq!(window.get(first), None);
     }
 }

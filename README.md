@@ -253,16 +253,33 @@ and the network/protocol/runtime/application latency decomposition is in
 [`docs/telemetry-decomposition.md`](docs/telemetry-decomposition.md).
 
 Kani proofs (`#[cfg(kani)] mod kani_proofs`, run by the `Kani bounded proofs`
-CI job) check `DenseSlotArena`. Over any 3 allocations and removals: an
+CI job) check `DenseSlotArena` in `srt-transport` and bounded protocol state
+in `srt-proto`. Over any 3 allocations and removals in `DenseSlotArena`: an
 issued Socket ID resolves exactly while its session lives, IDs are distinct,
-and the arena admits at most `max_slots` sessions. As concrete traces: a
-reused slot (plain or preferred ID) gets a new generation, so no earlier ID
-resolves again. Kani builds use a 2-slot routing floor instead of 64 so CBMC
-can model the arena.
+and the arena admits at most `max_slots` sessions; slot reuse and preferred IDs
+get a new generation, so no earlier ID resolves again. Kani builds use a
+2-slot routing floor instead of 64 so CBMC can model the arena.
+
+In `srt-proto`, the harnesses check:
+- sender RTO base-timeout bounds and monotonic timeout/backoff capping over 8
+  expiries, `start` resetting accumulated backoffs, `stop` clearing on
+  disarm, and pending-probe ownership;
+- a fixed 128-bit range-bitset sequence (set, clear, full clear, full set) for
+  change counts, population, concrete next-set/next-clear queries, and final
+  membership at a symbolic probe;
+- a concrete loss-bitmap insertion/removal spanning the 31-bit sequence wrap,
+  with length and membership at a symbolic window probe; and
+- a concrete sender packet-window slot collision across the wrap with
+  retransmit-queue accounting.
+
+Kani builds shrink the sender packet window to 4-slot pages and cap its
+accepted window domain at 64 packets (16 pages, one summary word);
+production keeps 64-slot pages and the 65,536-packet domain.
 
 ```sh
 cargo install --locked kani-verifier --version 0.68.0 && cargo kani setup
 cargo kani -p srt-transport --lib -Z stubbing
+cargo kani -p srt-proto --lib -Z stubbing
 ```
 
 ### Optional developer dependencies

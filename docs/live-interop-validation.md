@@ -328,6 +328,16 @@ packet and synthetic-time streams. The C++ shim mirrors only the surrounding
 service (`core.cpp:10738-10972,11200-11214,8318-8336,5669-5703,5856-5878`).
 No sockets, worker threads, sleeps or real-clock stream reads are used.
 
+The same crate and command also run sender-buffer and HSv4/HSv5 handshake
+differentials against the same pinned checkout. The native build compiles
+`buffer_rcv.cpp`, `buffer_snd.cpp`, `buffer_tools.cpp`, `handshake.cpp`,
+`core.cpp` (linker section GC keeps the handshake extension extractor; the
+socket/control paths are unreachable), `tsbpd_time.cpp`, `list.cpp`,
+`queue.cpp`, `packet.cpp`, `common.cpp`, `strerror_defs.cpp`, `sync.cpp` and
+`sync_cxx11.cpp`, plus the three C++ shims. `core.cpp`'s `SrtExtractHandshakeExtensions`
+is exported at global namespace in 1.5.7 despite its header declaration inside
+`namespace srt`; `handshake_shim.cpp` binds that actual symbol.
+
 Obtain the pinned [libsrt source](https://github.com/Haivision/srt/tree/899348d8318eb9a3c5a5b6ec43c4a1114288773a),
 then run from the repository root:
 
@@ -338,8 +348,8 @@ LIBSRT_SRC=/tmp/libsrt-oracle SRT_DIFF_REQUIRE_ORACLE=1 PROPTEST_CASES=10000 \
   cargo test --locked --manifest-path crates/srt-libsrt-diff/Cargo.toml
 ```
 
-A C++17 compiler is required. The build compiles the receive-side source
-closure with function/data sections and linker garbage collection; it does
+A C++17 compiler is required. The build compiles the oracle source closure
+with function/data sections and linker garbage collection; it does
 not download sources. Ordinary workspace builds exclude this package and
 remain native-dependency-free. Without `LIBSRT_SRC`, local differential
 tests explicitly report a skip; `SRT_DIFF_REQUIRE_ORACLE=1` turns that into
@@ -379,6 +389,141 @@ the buffer head (`buffer_rcv.cpp:677-692`). The receiver now does the same;
 connection service alternates delivery and expiry within the existing
 visit budgets. `unread_head_keeps_a_later_loss_recoverable` pins this
 independently against libsrt.
+
+### Sender differential
+
+`srt-libsrt-diff` drives `srt_proto::sender::SenderBuffer` against libsrt's
+real `CSndBuffer` and `CSndLossList` from the pinned source (`buffer_snd.cpp`,
+`buffer_tools.cpp`, `list.cpp`, `packet.cpp`), with a C++ shim and Rust model
+mirroring only the sender-buffer `CUDT` anchors: `sendmsg2` fragmentation /
+message-number / source-time admission, `updateSndLossListOnACK` and
+`processCtrlAck` Full/Lite flow-window updates with the virtual physical
+base, `processCtrlLossReport` incremental range validation/commit,
+original `packUniqueData` read, NAK retransmission pop/rexmit flag, and
+`sndDropTooLate` TLPKTDROP expiration. Synthetic timestamps drive both sides;
+no sockets, worker threads, real-clock scheduling, crypto, pacing timer or RTO
+timer state machine is exercised.
+
+Calibration tests cover ordered fragmentation, sequence wrap, message and
+position fields, Lite/Full cumulative ACK credit, stale ACKs and NAKs, exact
+NAK retransmit payload/flag/timestamp, TLPKTDROP threshold alignment, and
+loss-report rejection beyond the newest sent sequence. TLPKTDROP is modeled as
+three separate actions matching the connection's real interleaving:
+`Expire` runs the expiry scan and marks tombstones, `DropReqSubmitted` marks
+the returned DROPREQ ranges as crossing the transport, and `RetireDrops`
+applies the fake-ACK credit/retirement (an ACK may arrive between any of
+them). `CSndBuffer`'s dropped blocks are removed at `Expire`; the split shim
+and srt-rs retain tombstones logically and defer the fake window/base update
+until retire or peer-ACK accounting, so all-step snapshots compare this
+split-model state rather than raw libsrt's immediate fake-ACK state while
+tombstones are still pending. `packets_in_buffer` includes retained tombstones
+and an ACK retires/credits retained tombstones it crosses before subtracting
+live progress. Like `sndDropTooLate`'s immediate virtual `m_iSndLastAck`
+advance, `oldest_unacked + pending tombstones` is the physical front for ACK
+staleness: an ACK below it (a partial tombstone prefix or the pre-drop base)
+does not retire tombstones, debit Lite credit or replace a Full/Small
+advertisement. Deterministic tests
+`pending_tombstone_lite_ack_below_physical_front_is_ignored` and
+`pending_tombstone_full_ack_at_pre_drop_base_is_ignored` pin those gates;
+`ack_before_dropreq_submission_credits_tombstones_retired_by_ack` pins the
+current-ACK credit path. Random streams compare every step's
+push/retransmit/drop observations and sender snapshots (`oldest_unacked`,
+`next_seq`, buffer/loss counts, `remaining_window`, `total_lost`,
+`total_retransmits`, `total_dropped`, `total_dropped_bytes`). All random
+profiles, including TLPKTDROP-enabled ones, include mixed Push, Ack (Lite and
+Full), Nak, RetransmitAll, Advance, Expire, DropReqSubmitted and RetireDrops;
+the relative flow-window model keeps TLPKTDROP fake-ACK credit and cumulative
+ACK progress consistent with libsrt after every modeled step.
+
+The sender oracle also returns libsrt `processCtrlLossReport`'s DROPREQ ranges
+for NAK portions below the retained/acknowledged base. A complete dropped
+message range agrees (`nak_into_fragmented_tombstone_full_range_matches_libsrt`);
+a NAK naming only a subrange of a fragmented tombstoned message is an explicit
+divergence (`nak_subrange_of_fragmented_tombstone_is_an_explicit_divergence`):
+libsrt answers with the reported subrange, while srt-rs names the whole
+tombstone message range. The shim mirrors libsrt's incremental loss-report
+commit: valid ranges before an invalid tail stay inserted and can retransmit,
+and valid prefix tombstone ranges emit DROPREQ ranges exposed by
+`NakOutcome::Rejected { dropped }`. srt-rs intentionally validates all-or-none
+and rejects with an empty `dropped` list; the prefix loss/DROPREQ behavior is
+pinned by `nak_invalid_tail_commits_valid_prefix_in_libsrt_but_is_all_or_none_in_srt_rs`
+and `nak_invalid_tail_exposes_committed_prefix_dropreq_from_libsrt`.
+Random NAK ranges target live positions; tombstone DROPREQ ranges are covered
+deterministically, and NAKs into already-retired positions with a peer ACK
+overtaking them remain outside the compared oracle outcome (libsrt resends a
+DROPREQ where srt-rs skips an acknowledged stale position). The shim rejects
+before calling libsrt any payload over 16 MiB or over 65,536 blocks, and any
+initial `(flow_window + 1) * max_payload` CSndBuffer allocation over 128 MiB
+(the latter leaves room for a maximum window of ordinary SRT payloads while
+ruling out multi-gigabyte growth); boundary tests pin each fail-closed check.
+
+### Handshake differential
+
+`tests/handshake_differential.rs` directly exercises deterministic HSv4 and
+HSv5 cases against libsrt's `CHandShake::load_from`, `store_to`, `valid` and
+`SrtExtractHandshakeExtensions` (`handshake.cpp` plus the extractor in
+`core.cpp`). Each case compares srt-proto's encode and decode of the 48-byte
+CIF fields (version, packed type, initial sequence, MTU, flow window, request
+type/reject reason, socket ID, SYN cookie, IPv4/IPv6 peer address) and
+normalized extension bytes, plus HSREQ/HSRSP decoded fields. Covered cases:
+HSv4 induction/conclusion, HSv5 induction magic/cookie/type, HSv5 conclusion
+with HSREQ, HSv5 conclusion with HSRSP and IPv6, standard/custom rejection
+codes, and `CHandShake::valid` boundary mutations. The 48-byte CIF has no
+address-family tag, so the shim/`HandshakeFields` load path carries the peer
+socket family explicitly instead of inferring IPv6 from nonzero address bits;
+`ipv6_with_zero_low_96_bits_keeps_explicit_family_in_libsrt_load` pins a valid
+IPv6 address with an all-zero low 96 bits. (srt-proto's standalone wire-only
+decoder still uses its documented bit heuristic for that ambiguous pattern,
+so `compare_handshake` reports that decoded-field limitation rather than
+claiming full decode agreement.) This is wire/field shape coverage only:
+`CUDT` handshake negotiation state transitions, rendezvous, bonding/group
+negotiation, key-material semantics and socket setup are outside this oracle
+and remain covered by live interop tests.
+
+### Sender TLPKTDROP/ACK credit calibration (fixed)
+
+A deterministic sender differential exposed a sender-window accounting
+difference, now fixed in `crates/srt-protocol/src/srt_sender.rs`. libsrt's
+`m_iFlowWindowSize` is relative to the cumulative anchor: TLPKTDROP
+(`sndDropTooLate`) adds the dropped packet count (`4 -> 6` with a four-packet
+negotiated window and two drops), Lite ACK progress subtracts from it
+(`6 -> 5`), and the LiveCC congestion window caps the effective window at the
+negotiated ceiling (`min(5, 4) - 1 live = 3` credits). The earlier srt-rs model
+tried to track a fixed absolute `peer_window_end`, which shifted by drops but
+not by later cumulative ACK progress and reported 2 instead of 3. It also
+reported 0 credits after a zero Free/Small advertisement followed by two
+TLPKTDROP drops where libsrt's relative balance is `0 + 2 = 2`.
+
+`srt-protocol` now stores the relative flow-window balance (`flow_window:
+i32`, matching libsrt's field width and staying in `SenderBuffer`'s inline-size
+budget), resets it on a Full/Small advertisement (advertisements remain
+clamped to the negotiated window as a deliberate hardening difference), adds
+retired drops in `retire_notified_drops`, and derives `peer_window_end` /
+remaining credit from `oldest_unacked + min(flow_window, negotiated_window)`
+against the flight distance. `handle_ack` credits any TLPKTDROP tombstones
+retired by the ACK before subtracting the pre-retirement drop credit and only
+subtracts the live progress outside those tombstone positions; this closes
+the drop -> peer-ACK-before-service-retirement path. ACKs below the virtual
+physical front (`oldest_unacked + pending tombstones`) are stale and ignored
+for tombstone retirement, Lite flow updates and Full/Small advertisement
+acceptance, matching libsrt's immediate `sndDropTooLate` fake-ACK base. The
+Full/Small ACK feedback block keeps a separate `m_iSndLastFullAck`-style
+progress cursor (`SrtConnection::last_full_ack`): RTT/RTTVar/rate telemetry and
+the RTO estimator process a first Full ACK even when that ACK is below the
+physical front and its advertised window is ignored, while duplicate/stale
+Full ACKs do not reprocess feedback. The deterministic connection regression
+`full_ack_below_pending_tombstones_updates_feedback_once_not_window` pins
+this split gate (`core.cpp:8843-8930`). This preserves the
+non-TLPKTDROP Lite/Full ACK credit behavior and has no hot-path allocation.
+The two formerly divergent scenarios are now agreement regressions:
+`tlpktdrop_lite_ack_credit_matches_libsrt` and
+`tlpktdrop_zero_full_ack_credit_matches_libsrt_after_expiry` in
+`tests/sender_calibration.rs`, and the split-phase ACK regression lives in
+`srt-protocol` unit tests. The below-816 ms TLPKTDROP threshold policy
+difference remains deliberate and is pinned by
+`low_latency_sender_drop_threshold_differs_from_libsrt_by_one_syn_interval`.
+The sender oracle still covers only `CSndBuffer`/`CSndLossList` plus mirrored
+CUDT buffer glue, not full CUDT socket/thread/pacing/RTO state.
 
 ## Live conformance matrix rerun (2026-12-16)
 
