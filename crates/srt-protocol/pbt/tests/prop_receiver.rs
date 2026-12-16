@@ -988,3 +988,567 @@ proptest! {
         prop_assert_eq!(delivered, expected);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Receiver progression reference model (#66/#67)
+//
+// The model below is a deliberately slow, linear-offset authority for the
+// receive progression state around one initial sequence. Every property-test
+// action mutates both it and a real `ReceiverBuffer`, then compares all of the
+// public derived/cached queries, occupancy accounting, ACK frontier, earliest
+// pending deadline, and loss runs against the model. Sequence offsets are kept
+// inside a small window, so signed offsets from the initial sequence name a
+// unique 31-bit circular position even when the initial sequence wraps.
+// ---------------------------------------------------------------------------
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
+
+use srt_proto::receiver::ReceiveTransition;
+
+const MODEL_SEQUENCE_MASK: u32 = 0x7fff_ffff;
+const MODEL_WINDOW: u32 = 64;
+
+fn model_seq(initial: u32, offset: i64) -> u32 {
+    let delta = offset.rem_euclid(1 << 31) as u32;
+    initial.wrapping_add(delta) & MODEL_SEQUENCE_MASK
+}
+
+fn model_offset(initial: u32, sequence: u32) -> i64 {
+    let distance = sequence.wrapping_sub(initial) & MODEL_SEQUENCE_MASK;
+    if distance >= (1 << 30) {
+        i64::from(distance) - (1 << 31)
+    } else {
+        i64::from(distance)
+    }
+}
+
+fn model_range(initial: u32, first: i64, last: i64) -> LossRange {
+    LossRange {
+        first_seq: model_seq(initial, first),
+        last_seq: model_seq(initial, last),
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ReceiverModel {
+    initial: u32,
+    window: u32,
+    /// Retained packet offsets and their sender timestamps.
+    received: BTreeMap<i64, u32>,
+    /// Unresolved missing offsets.
+    losses: BTreeSet<i64>,
+    /// Inclusive highest classified offset.
+    frontier: i64,
+    /// Exclusive highest sequence position with DATA/DROP evidence, in
+    /// absolute offsets from `initial`.
+    evidence: i64,
+}
+
+impl ReceiverModel {
+    fn new(initial: u32, window: u32) -> Self {
+        Self {
+            initial,
+            window,
+            received: BTreeMap::new(),
+            losses: BTreeSet::new(),
+            frontier: -1,
+            evidence: 0,
+        }
+    }
+
+    fn expected_offset(&self) -> i64 {
+        self.losses
+            .first()
+            .copied()
+            .unwrap_or(self.frontier.saturating_add(1))
+    }
+
+    fn ack_frontier_offset(&self) -> i64 {
+        self.expected_offset().min(self.evidence)
+    }
+
+    fn oldest_offset(&self) -> Option<i64> {
+        self.received.keys().next().copied()
+    }
+
+    fn earliest_deadline(&self) -> Option<Timestamp> {
+        let oldest = self.oldest_offset()?;
+        Some(Timestamp::from_micros(u64::from(
+            self.received.get(&oldest).copied().unwrap_or(0),
+        )))
+    }
+
+    fn first_missing_offset(&self) -> Option<i64> {
+        self.losses.first().copied()
+    }
+
+    fn next_loss_run_offsets(&self) -> Option<(i64, i64)> {
+        let first = self.losses.first().copied()?;
+        let mut last = first;
+        while self.losses.contains(&(last + 1)) {
+            last += 1;
+        }
+        Some((first, last))
+    }
+
+    fn contiguous_received_end_offset(&self) -> Option<i64> {
+        let mut end = self.oldest_offset()?;
+        while self.received.contains_key(&end) {
+            end += 1;
+        }
+        Some(end)
+    }
+
+    fn first_present_after_gap_offset(&self) -> Option<i64> {
+        let gap = self.losses.first().copied()?;
+        self.received
+            .range((Bound::Excluded(gap), Bound::Unbounded))
+            .next()
+            .map(|(&offset, _)| offset)
+    }
+
+    fn next_deliverable_offset(&self) -> Option<i64> {
+        let oldest = self.oldest_offset()?;
+        if self.losses.first().is_some_and(|&loss| loss < oldest) {
+            return None;
+        }
+        Some(oldest)
+    }
+
+    #[expect(
+        clippy::cognitive_complexity,
+        reason = "one reference-model comparison checks every receiver query and cached hint against the model"
+    )]
+    fn assert_matches(&self, buf: &ReceiverBuffer) {
+        let seq = |offset: i64| model_seq(self.initial, offset);
+        let offset_of = |sequence: u32| model_offset(self.initial, sequence);
+
+        assert_eq!(
+            buf.expected_sequence(),
+            seq(self.expected_offset()),
+            "expected_seq must equal first loss or frontier+1"
+        );
+        assert_eq!(
+            buf.classification_frontier(),
+            seq(self.frontier),
+            "classification frontier must be the model's inclusive frontier"
+        );
+        assert_eq!(
+            buf.first_missing_sequence(),
+            self.first_missing_offset().map(seq),
+            "oldest loss"
+        );
+        assert_eq!(
+            buf.oldest_retained_sequence(),
+            self.oldest_offset().map(seq),
+            "oldest retained cached hint"
+        );
+        assert_eq!(
+            buf.contiguous_received_end(),
+            self.contiguous_received_end_offset().map(seq),
+            "initial contiguous received region"
+        );
+        assert_eq!(
+            buf.first_present_sequence_after_first_gap(),
+            self.first_present_after_gap_offset().map(seq),
+            "first present after first gap"
+        );
+        assert_eq!(
+            buf.next_deliverable_sequence(),
+            self.next_deliverable_offset().map(seq),
+            "deliverable head candidate"
+        );
+        assert_eq!(
+            buf.next_loss_run(),
+            self.next_loss_run_offsets()
+                .map(|(first, last)| model_range(self.initial, first, last)),
+            "oldest contiguous loss run"
+        );
+        assert_eq!(
+            buf.contiguous_ack_frontier(),
+            seq(self.ack_frontier_offset()),
+            "contiguous ACK frontier"
+        );
+        assert_eq!(
+            buf.contiguous_ack_frontier(),
+            seq(self.expected_offset().min(self.evidence)),
+            "ACK frontier must be the clamped evidence frontier"
+        );
+        assert_eq!(
+            buf.earliest_pending_deadline(),
+            self.earliest_deadline(),
+            "earliest pending TSBPD delivery"
+        );
+        assert_eq!(
+            buf.is_delivery_drained(),
+            self.received.is_empty(),
+            "delivery-drained predicate"
+        );
+
+        let stats = buf.stats();
+        assert_eq!(
+            stats.packets_in_buffer,
+            self.received.len() as u32,
+            "packet-window retained occupancy"
+        );
+        assert_eq!(
+            stats.packets_in_loss_list,
+            self.losses.len() as u32,
+            "loss bitmap occupancy"
+        );
+        assert_eq!(
+            stats.max_buffer_packets, self.window,
+            "configured receive window"
+        );
+        assert_eq!(
+            stats.available_buffer_packets,
+            self.window
+                .saturating_sub(self.received.len() as u32)
+                .saturating_sub(self.losses.len() as u32),
+            "derived available window capacity"
+        );
+        assert_eq!(offset_of(buf.expected_sequence()), self.expected_offset());
+        assert_eq!(offset_of(buf.classification_frontier()), self.frontier);
+    }
+
+    fn receive(
+        &mut self,
+        buf: &mut ReceiverBuffer,
+        offset: i64,
+        timestamp: u32,
+        now: Timestamp,
+    ) -> ReceiveTransition {
+        let sequence = model_seq(self.initial, offset);
+        let mut packet = make_packet(sequence, timestamp);
+        packet.position = PacketPosition::Single;
+        let before_earliest = self.earliest_deadline();
+        let before_first_missing = self.first_missing_offset();
+        let before_expected = self.expected_offset();
+        let before_frontier = self.frontier;
+        let was_retained = self.received.contains_key(&offset);
+        let behind_expected = offset < before_expected;
+        let recovering_loss = offset <= before_frontier;
+        let loss_present = self.losses.contains(&offset);
+        let base = self
+            .oldest_offset()
+            .filter(|&oldest| oldest < before_expected)
+            .unwrap_or(before_expected);
+        let fits_live_span = offset >= base && offset - base < i64::from(self.window);
+        let occupancy = (self.received.len() + self.losses.len()) as i64;
+        let newly_classified = if recovering_loss {
+            0
+        } else {
+            offset - before_frontier
+        };
+        let has_capacity =
+            newly_classified >= 0 && occupancy + newly_classified <= i64::from(self.window);
+        let predicted_accept = !was_retained
+            && !behind_expected
+            && (!recovering_loss || loss_present)
+            && fits_live_span
+            && has_capacity;
+
+        let expected_new_loss = if predicted_accept && before_frontier + 1 < offset {
+            Some(model_range(self.initial, before_frontier + 1, offset - 1))
+        } else {
+            None
+        };
+        let transition = buf.receive_with_transition(packet, now);
+
+        assert_eq!(
+            transition.accepted, predicted_accept,
+            "accepted transition at offset {offset}"
+        );
+        assert_eq!(
+            transition.new_loss, expected_new_loss,
+            "newly exposed loss range at offset {offset}"
+        );
+        assert_eq!(
+            transition.closed_initial_gap,
+            predicted_accept && before_first_missing == Some(offset),
+            "closed initial gap at offset {offset}"
+        );
+
+        if predicted_accept {
+            if offset > before_frontier {
+                for loss in (before_frontier + 1)..offset {
+                    self.losses.insert(loss);
+                }
+                self.frontier = offset;
+            } else if recovering_loss {
+                assert!(self.losses.remove(&offset));
+            }
+            self.received.insert(offset, timestamp);
+            self.evidence = self.evidence.max(offset + 1);
+        } else if !was_retained && behind_expected {
+            // A valid late DATA packet behind the expected position proves
+            // receipt up to that packet even though its payload is retired.
+            self.evidence = self.evidence.max(offset + 1);
+        }
+
+        assert_eq!(
+            transition.earliest_delivery_changed,
+            before_earliest != self.earliest_deadline(),
+            "earliest TSBPD delivery transition at offset {offset}"
+        );
+        self.assert_matches(buf);
+        transition
+    }
+
+    #[expect(
+        clippy::cognitive_complexity,
+        reason = "one reference-model transition mirrors both drop-range variants and compares every derived query"
+    )]
+    fn apply_drop(
+        &mut self,
+        buf: &mut ReceiverBuffer,
+        first: i64,
+        last: i64,
+        remove_received: bool,
+    ) {
+        let before = self.clone();
+        let result = if remove_received {
+            buf.drop_range(
+                model_seq(self.initial, first),
+                model_seq(self.initial, last),
+            )
+        } else {
+            buf.drop_missing_range(
+                model_seq(self.initial, first),
+                model_seq(self.initial, last),
+            )
+        };
+        match result {
+            Err(_) => {
+                assert_eq!(before.received, self.received);
+                assert_eq!(before.losses, self.losses);
+                assert_eq!(before.frontier, self.frontier);
+                assert_eq!(before.evidence, self.evidence);
+            }
+            Ok(summary) => {
+                self.evidence = self.evidence.max(last + 1);
+                let old_frontier = self.frontier;
+                if last > old_frontier {
+                    if first > old_frontier {
+                        for loss in (old_frontier + 1)..first {
+                            self.losses.insert(loss);
+                        }
+                    }
+                    self.frontier = last;
+                }
+                let packets_removed = if remove_received {
+                    let keys: Vec<i64> = self
+                        .received
+                        .range(first..=last)
+                        .map(|(&offset, _)| offset)
+                        .collect();
+                    for offset in &keys {
+                        self.received.remove(offset);
+                    }
+                    keys.len() as u32
+                } else {
+                    0
+                };
+                let loss_keys: Vec<i64> = self.losses.range(first..=last).copied().collect();
+                for offset in &loss_keys {
+                    self.losses.remove(offset);
+                }
+                assert_eq!(summary.sequence_count, (last - first + 1) as u32);
+                assert_eq!(summary.packets_removed, packets_removed);
+                assert_eq!(summary.losses_removed, loss_keys.len() as u32);
+            }
+        }
+        self.assert_matches(buf);
+    }
+
+    fn apply_forced_advance(&mut self, buf: &mut ReceiverBuffer, target: i64) {
+        let before_expected = self.expected_offset();
+        buf.advance_expected_sequence(model_seq(self.initial, target));
+        if target > before_expected {
+            let skipped_through = target - 1;
+            if skipped_through > self.frontier {
+                self.frontier = skipped_through;
+            }
+            self.received.retain(|&offset, _| offset >= target);
+            self.losses.retain(|&offset| offset >= target);
+        }
+        self.assert_matches(buf);
+    }
+
+    fn apply_tlpktdrop(&mut self, buf: &mut ReceiverBuffer, now_us: u64) {
+        let now = Timestamp::from_micros(now_us);
+        let predicted = match self.losses.first().copied() {
+            None => None,
+            Some(first) => match self.oldest_offset() {
+                Some(oldest) if oldest < first => None,
+                Some(oldest) => Some(model_range(self.initial, first, oldest - 1)),
+                None => {
+                    (now_us > 1_000_000).then(|| model_range(self.initial, first, self.frontier))
+                }
+            },
+        };
+        let dropped = buf.drop_too_late(now);
+        assert_eq!(
+            dropped, predicted,
+            "TLPKTDROP head gap at now {now_us} (losses={:?}, received={:?})",
+            self.losses, self.received
+        );
+        if let Some(range) = dropped {
+            let first = model_offset(self.initial, range.first_seq);
+            let last = model_offset(self.initial, range.last_seq);
+            let keys: Vec<i64> = self.losses.range(first..=last).copied().collect();
+            for offset in &keys {
+                self.losses.remove(offset);
+            }
+            self.evidence = self.evidence.max(last + 1);
+        }
+        self.assert_matches(buf);
+    }
+
+    fn apply_pop(&mut self, buf: &mut ReceiverBuffer, now: Timestamp) {
+        let predicted = self.next_deliverable_offset();
+        let popped = buf.pop_ready(now);
+        assert_eq!(
+            popped.as_ref().map(|packet| packet.sequence_number),
+            predicted.map(|offset| model_seq(self.initial, offset)),
+            "pop_ready must deliver the model's head when due"
+        );
+        if let Some(packet) = popped {
+            let offset = model_offset(self.initial, packet.sequence_number);
+            assert!(self.received.remove(&offset).is_some());
+        }
+        self.assert_matches(buf);
+    }
+
+    fn apply_ack(&self, buf: &mut ReceiverBuffer, now: Timestamp) {
+        let ack = buf.generate_ack(now);
+        assert_eq!(
+            ack.ack_seq,
+            model_seq(self.initial, self.ack_frontier_offset()),
+            "ACK packet must carry the contiguous ACK frontier"
+        );
+        self.assert_matches(buf);
+    }
+}
+
+#[derive(Debug, Clone)]
+enum ReceiverModelAction {
+    Receive {
+        offset: i16,
+        clock_step: u16,
+    },
+    Duplicate,
+    Drop {
+        first: i16,
+        width: u8,
+        missing_only: bool,
+    },
+    Advance {
+        target: i16,
+    },
+    Tick {
+        elapsed: u16,
+    },
+    Pop,
+    Ack,
+    ReleaseRetired,
+}
+
+fn receiver_model_action() -> impl Strategy<Value = ReceiverModelAction> {
+    prop_oneof![
+        6 => (-8i16..=96, 0u16..2048)
+            .prop_map(|(offset, clock_step)| ReceiverModelAction::Receive { offset, clock_step }),
+        1 => Just(ReceiverModelAction::Duplicate),
+        2 => (-8i16..=88, 0u8..8, any::<bool>()).prop_map(
+            |(first, width, missing_only)| ReceiverModelAction::Drop {
+                first,
+                width,
+                missing_only,
+            }
+        ),
+        1 => (-8i16..=96).prop_map(|target| ReceiverModelAction::Advance { target }),
+        2 => (0u16..40_000).prop_map(|elapsed| ReceiverModelAction::Tick { elapsed }),
+        2 => Just(ReceiverModelAction::Pop),
+        1 => Just(ReceiverModelAction::Ack),
+        1 => Just(ReceiverModelAction::ReleaseRetired),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    /// Random receive-side progression streams -- duplicates, gaps,
+    /// wraparound, DROPRQs (full and missing-only), forced group-style
+    /// advances, TLPKTDROP ticks, delivery, ACK generation, and bounded
+    /// storage release -- keep every public query, cached hint, indexed
+    /// summary, and occupancy ledger equal to the slow reference model.
+    #[test]
+    fn receiver_progression_queries_match_reference_model(
+        initial in 0u32..0x7fff_ffffu32,
+        actions in prop::collection::vec(receiver_model_action(), 1..64),
+    ) {
+        let mut buf =
+            ReceiverBuffer::with_buffer_size(initial, 0, Timestamp::default(), 0, MODEL_WINDOW);
+        let mut model = ReceiverModel::new(initial, MODEL_WINDOW);
+        let mut now_us = 10_000u64;
+        let mut last_packet: Option<(i64, u32)> = None;
+        model.assert_matches(&buf);
+
+        for action in actions {
+            match action {
+                ReceiverModelAction::Receive { offset, clock_step } => {
+                    now_us += u64::from(clock_step);
+                    let timestamp = u32::try_from(now_us).expect("clock stays small");
+                    last_packet = Some((i64::from(offset), timestamp));
+                    model.receive(
+                        &mut buf,
+                        i64::from(offset),
+                        timestamp,
+                        Timestamp::from_micros(now_us),
+                    );
+                }
+                ReceiverModelAction::Duplicate => {
+                    if let Some((offset, timestamp)) = last_packet {
+                        model.receive(
+                            &mut buf,
+                            offset,
+                            timestamp,
+                            Timestamp::from_micros(now_us),
+                        );
+                    }
+                }
+                ReceiverModelAction::Drop {
+                    first,
+                    width,
+                    missing_only,
+                } => {
+                    let first = i64::from(first);
+                    model.apply_drop(
+                        &mut buf,
+                        first,
+                        first + i64::from(width),
+                        !missing_only,
+                    );
+                }
+                ReceiverModelAction::Advance { target } => {
+                    model.apply_forced_advance(&mut buf, i64::from(target));
+                }
+                ReceiverModelAction::Tick { elapsed } => {
+                    now_us += u64::from(elapsed);
+                    model.apply_tlpktdrop(&mut buf, now_us);
+                }
+                ReceiverModelAction::Pop => {
+                    model.apply_pop(&mut buf, Timestamp::from_micros(now_us));
+                }
+                ReceiverModelAction::Ack => {
+                    model.apply_ack(&mut buf, Timestamp::from_micros(now_us));
+                }
+                ReceiverModelAction::ReleaseRetired => {
+                    buf.release_retired_packets();
+                    model.assert_matches(&buf);
+                }
+            }
+        }
+    }
+}

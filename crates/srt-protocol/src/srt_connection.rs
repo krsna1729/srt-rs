@@ -28,7 +28,7 @@ use crate::srt_packet::{
     PendingDatagram, SRT_CMD_KMREQ, SRT_CMD_KMRSP, SRT_HEADER_SIZE, SrtPacket, sequence_less_than,
 };
 use crate::srt_receiver::{
-    GroupReceiveTime, LossRange, MAX_EXPIRED_GAPS_PER_VISIT, ReceiverBuffer,
+    GroupReceiveTime, LossRange, MAX_EXPIRED_GAPS_PER_VISIT, ReceiverBuffer, ReceiverProgress,
 };
 use crate::srt_sender::{
     DroppedMessage, MAX_DROPREQ_PER_NAK, NakReceipt, PeerRateFeedback, SenderBuffer,
@@ -919,6 +919,16 @@ pub struct SrtConnection {
 
     /// Connection start time.
     start_time: Option<Timestamp>,
+    /// Most recent protocol clock supplied by the owner, for backlog age
+    /// observations made from clockless application polls.
+    last_now: Timestamp,
+    /// Protocol timer callbacks handled.
+    timer_fires: u64,
+    /// Timer callbacks that produced output, an event, or a state transition.
+    timer_productive: u64,
+    /// Successfully queued datagram outputs, for timer productivity checks
+    /// that ignore self-rearming timer actions.
+    emitted_datagrams: u64,
     /// A pending group member must inherit RX time before its first DATA,
     /// even if it arrives in the same ingress batch as CONCLUSION.
     pending_group_receive_time: Option<GroupReceiveTime>,
@@ -980,6 +990,47 @@ pub struct SrtConnection {
     /// ([`Self::install_wire_checker`]); absent from production builds.
     #[cfg(any(test, feature = "test-support"))]
     wire_checker: Option<Box<crate::test_support::wire_checker::WireChecker>>,
+}
+
+/// Observable connection work a timer callback can produce.
+struct TimerProgress {
+    emitted_datagrams: u64,
+    output_bytes: usize,
+    events: usize,
+    state: ConnectionState,
+    handshake: HandshakeState,
+    pending_events: u32,
+    pending_packets: u32,
+    assembler_pending: u32,
+    receiver: Option<ReceiverProgress>,
+}
+
+impl TimerProgress {
+    fn capture(conn: &SrtConnection) -> Self {
+        Self {
+            emitted_datagrams: conn.emitted_datagrams,
+            output_bytes: conn.output_queue_bytes,
+            events: conn.event_queue.len(),
+            state: conn.state,
+            handshake: conn.handshake_state,
+            pending_events: conn.pending_data_events,
+            pending_packets: conn.pending_data_packets,
+            assembler_pending: conn.assembler.pending_packet_count(),
+            receiver: conn.receiver.as_ref().map(ReceiverBuffer::progress),
+        }
+    }
+
+    fn changed(&self, conn: &SrtConnection) -> bool {
+        conn.emitted_datagrams != self.emitted_datagrams
+            || conn.output_queue_bytes != self.output_bytes
+            || conn.event_queue.len() != self.events
+            || conn.state != self.state
+            || conn.handshake_state != self.handshake
+            || conn.pending_data_events != self.pending_events
+            || conn.pending_data_packets != self.pending_packets
+            || conn.assembler.pending_packet_count() != self.assembler_pending
+            || conn.receiver.as_ref().map(ReceiverBuffer::progress) != self.receiver
+    }
 }
 
 /// Identity and lifecycle only: the buffers and queues are too large to print.
@@ -1116,6 +1167,9 @@ impl SrtConnection {
         }
         let bytes = output_bytes(&output);
         self.output_queue_bytes = self.output_queue_bytes.saturating_add(bytes);
+        if matches!(output, QueuedOutput::Datagram(_)) {
+            self.emitted_datagrams = self.emitted_datagrams.saturating_add(1);
+        }
         self.output_queue.push_back(output);
     }
 
@@ -1489,6 +1543,10 @@ impl SrtConnection {
             output_overflowed: false,
             event_overflowed: false,
             start_time: None,
+            last_now: Timestamp::default(),
+            timer_fires: 0,
+            timer_productive: 0,
+            emitted_datagrams: 0,
             pending_group_receive_time: None,
             last_ack_time: None,
             last_nak_time: None,
@@ -1556,6 +1614,10 @@ impl SrtConnection {
             output_overflowed: false,
             event_overflowed: false,
             start_time: None,
+            last_now: Timestamp::default(),
+            timer_fires: 0,
+            timer_productive: 0,
+            emitted_datagrams: 0,
             pending_group_receive_time: None,
             last_ack_time: None,
             last_nak_time: None,
@@ -1884,6 +1946,7 @@ impl SrtConnection {
 
     /// Start the connection (Caller only).
     pub fn connect(&mut self, now: Timestamp) -> Result<(), Error> {
+        self.last_now = now;
         self.check_output_queue()?;
         if self.role != ConnectionRole::Caller {
             return Err(Error::invalid_state("only caller can initiate connection"));
@@ -1921,6 +1984,7 @@ impl SrtConnection {
 
     /// Reject the pending listener handshake with an SRT rejection response.
     pub fn reject(&mut self, reason: i32, now: Timestamp) -> Result<(), Error> {
+        self.last_now = now;
         if self.role != ConnectionRole::Listener
             || self.handshake_state != HandshakeState::InductionReceived
         {
@@ -2034,6 +2098,7 @@ impl SrtConnection {
 
     /// Process received data.
     pub fn feed_recv_buf(&mut self, buf: &[u8], now: Timestamp) -> Result<(), Error> {
+        self.last_now = now;
         self.check_output_queue()?;
         if buf.len() < SRT_HEADER_SIZE {
             return Err(Error::insufficient_buffer());
@@ -2052,6 +2117,7 @@ impl SrtConnection {
     /// (`BytesRecvBatch` in srt-transport). The payload keeps `buf`'s
     /// allocation alive until it is delivered and dropped.
     pub fn feed_recv_bytes(&mut self, buf: Bytes, now: Timestamp) -> Result<(), Error> {
+        self.last_now = now;
         self.check_output_queue()?;
         if buf.len() < SRT_HEADER_SIZE {
             return Err(Error::insufficient_buffer());
@@ -2139,6 +2205,7 @@ impl SrtConnection {
     /// schedule (`SenderBuffer::retransmit_pacing_wait`), so a visit also
     /// stops when that schedule has no slot left at `now`.
     pub fn process_retransmit(&mut self, now: Timestamp) {
+        self.last_now = now;
         let dest_socket_id = self.peer_socket_id;
         // This function only *drains* what is already queued: whatever put a
         // sequence in the loss list (a NAK, or the sender timeout's tail probe
@@ -2377,7 +2444,10 @@ impl SrtConnection {
 
     /// Process a timer event.
     pub fn handle_timer(&mut self, timer_id: TimerId, now: Timestamp) -> Result<(), Error> {
+        self.last_now = now;
+        let progress = TimerProgress::capture(self);
         self.apply_pending_group_receive_time();
+        self.timer_fires = self.timer_fires.saturating_add(1);
         match timer_id {
             TimerId::Handshake => self.handle_handshake_timer(now),
             TimerId::Keepalive => self.handle_keepalive_timer(now),
@@ -2413,7 +2483,11 @@ impl SrtConnection {
             TimerId::Inactivity => self.handle_inactivity_timer(now),
             TimerId::Shutdown => self.handle_shutdown_timer(now),
         }
-        self.check_output_queue()
+        let result = self.check_output_queue();
+        if progress.changed(self) {
+            self.timer_productive = self.timer_productive.saturating_add(1);
+        }
+        result
     }
 
     fn handle_handshake_timer(&mut self, now: Timestamp) {
@@ -2723,18 +2797,21 @@ impl SrtConnection {
 
     /// Send data.
     pub fn send(&mut self, payload: &[u8], now: Timestamp) -> Result<(), Error> {
+        self.last_now = now;
         self.validate_send_request(payload.len(), None)?;
         self.send_internal(payload.to_vec(), None, now)
     }
 
     /// Send data from an owned buffer, avoiding a copy.
     pub fn send_owned(&mut self, payload: Vec<u8>, now: Timestamp) -> Result<(), Error> {
+        self.last_now = now;
         self.send_internal(payload, None, now)
     }
 
     /// Send shared payload data. Cheaply clones a reference-counted handle
     /// instead of deep-copying the payload — the fan-out path for proxies.
     pub fn send_shared(&mut self, payload: Bytes, now: Timestamp) -> Result<(), Error> {
+        self.last_now = now;
         self.send_shared_internal(payload, None, now, now)
     }
 
@@ -2767,6 +2844,7 @@ impl SrtConnection {
         sequence_number: u32,
         now: Timestamp,
     ) -> Result<(), Error> {
+        self.last_now = now;
         self.validate_send_request(payload.len(), Some(sequence_number))?;
         self.send_internal(payload.to_vec(), Some(sequence_number), now)
     }
@@ -2783,6 +2861,7 @@ impl SrtConnection {
     /// `readMessage`, `buffer_rcv.cpp`), but its application must read with
     /// a buffer that holds the whole message, or libsrt truncates it.
     pub fn send_message(&mut self, payload: &[u8], now: Timestamp) -> Result<(), Error> {
+        self.last_now = now;
         if self.state != ConnectionState::Connected {
             return Err(Error::invalid_state("not connected"));
         }
@@ -2827,6 +2906,7 @@ impl SrtConnection {
         sequence_number: Option<u32>,
         now: Timestamp,
     ) -> Result<(), Error> {
+        self.last_now = now;
         self.validate_send_request(payload.len(), sequence_number)?;
 
         let timestamp = self.relative_timestamp(now);
@@ -2901,6 +2981,7 @@ impl SrtConnection {
         source_time: Timestamp,
         now: Timestamp,
     ) -> Result<(), Error> {
+        self.last_now = now;
         if self.state != ConnectionState::Connected {
             return Err(Error::invalid_state("not connected"));
         }
@@ -3102,6 +3183,7 @@ impl SrtConnection {
     /// [`crate::SrtGroup::poll_event`]. It retires delivery positions only:
     /// this connection's ACK still stops at its own DATA or drop evidence.
     pub fn advance_receive_sequence(&mut self, sequence_number: u32, now: Timestamp) {
+        self.last_now = now;
         let Some(receiver) = self.receiver.as_mut() else {
             return;
         };
@@ -3128,6 +3210,7 @@ impl SrtConnection {
     /// Use the sibling's retained DATA as a local admission floor only.
     /// Do not ACK unsent DATA or displace any media already received here.
     pub(crate) fn advance_idle_legacy_receive_floor(&mut self, floor: u32, now: Timestamp) {
+        self.last_now = now;
         if self.state == ConnectionState::Connected
             && self.peer_group_extension.is_some()
             && self.tsbpd_enabled()
@@ -3291,6 +3374,7 @@ impl SrtConnection {
     /// Matches libsrt clearing `m_tsNextSendTime` when `packUniqueData` finds
     /// nothing to send.
     pub fn discard_idle_pacing_debt(&mut self, now: Timestamp) {
+        self.last_now = now;
         if let Some(sender) = self.sender.as_mut() {
             sender.discard_idle_pacing_debt(now);
         }
@@ -3306,6 +3390,7 @@ impl SrtConnection {
         now: Timestamp,
         budget: &mut usize,
     ) -> (Option<ConnectionEvent>, bool) {
+        self.last_now = now;
         let event = self.poll_event_inner(true);
         let live = matches!(
             self.state,
@@ -3557,6 +3642,7 @@ impl SrtConnection {
 
     /// Disconnect.
     pub fn disconnect(&mut self, now: Timestamp) {
+        self.last_now = now;
         if self.state == ConnectionState::Connected {
             // Match peer-initiated shutdown: locally requested close must not
             // strand TSBPD-buffered payload if the peer never answers.
@@ -3604,6 +3690,10 @@ impl SrtConnection {
         ConnectionStats {
             sender: self.sender_stats(),
             receiver: self.receiver_stats(),
+            timers: crate::stats::TimerStats {
+                fires: self.timer_fires,
+                productive: self.timer_productive,
+            },
         }
     }
 
@@ -3619,6 +3709,7 @@ impl SrtConnection {
     ///
     /// Call this after receiving a `KeyRefreshNeeded` event.
     pub fn provide_new_sek(&mut self, new_sek: &[u8], now: Timestamp) -> Result<(), Error> {
+        self.last_now = now;
         if self.state != ConnectionState::Connected {
             return Err(Error::invalid_state("not connected"));
         }
@@ -3844,6 +3935,7 @@ impl SrtConnection {
                 self.pending_data_packets
                     .saturating_add(self.assembler.pending_packet_count()),
             );
+            receiver.observe_application_backlog(self.last_now);
         }
     }
 
@@ -4418,6 +4510,28 @@ impl SrtConnection {
         ))
     }
 
+    /// Refuse a peer GROUP extension libsrt would refuse: its group ID must
+    /// carry `SRTGROUP_MASK`, use a defined group type and not request
+    /// sync-on-message. libsrt rejects such a GROUP with `SRT_REJ_GROUP`.
+    fn reject_invalid_peer_group(
+        &mut self,
+        hs: &HandshakePacket,
+        now: Timestamp,
+    ) -> Result<(), Error> {
+        let Some(group) = hs.get_group_extension() else {
+            return Ok(());
+        };
+        if group.is_valid_for_libsrt() {
+            return Ok(());
+        }
+        Err(self.refuse_peer(
+            SRT_REJ_GROUP,
+            "peer GROUP extension is one libsrt refuses (missing SRTGROUP_MASK, \
+             unsupported type or sync-on-message flag)",
+            now,
+        ))
+    }
+
     /// A listener answers a GROUP request with its own GROUP extension; one
     /// libsrt would refuse (configured through `ConnectionOptions`) is not
     /// emitted: the caller is refused with `SRT_REJ_GROUP`.
@@ -4593,6 +4707,7 @@ impl SrtConnection {
         self.reject_peer_mss(&hs, now)?;
         self.reject_unsupported_packet_filter(&hs, now)?;
         self.reject_message_api_mismatch(&hs, now)?;
+        self.reject_invalid_peer_group(&hs, now)?;
         self.reject_peer_without_rexmit_flag(&hs, now)?;
         self.reject_legacy_gcm_peer(&hs, now)?;
         self.reject_missing_group_response(&hs)?;
@@ -4789,6 +4904,7 @@ impl SrtConnection {
         self.reject_peer_mss(&hs, now)?;
         self.reject_unsupported_packet_filter(&hs, now)?;
         self.reject_message_api_mismatch(&hs, now)?;
+        self.reject_invalid_peer_group(&hs, now)?;
         self.reject_peer_without_rexmit_flag(&hs, now)?;
         self.reject_legacy_gcm_peer(&hs, now)?;
         self.reject_unemittable_congestion(now)?;

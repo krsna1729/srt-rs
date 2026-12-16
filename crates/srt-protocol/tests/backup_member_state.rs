@@ -322,6 +322,99 @@ fn a_recovered_backup_leg_is_eligible_but_not_authoritative() {
     );
 }
 
+/// The active -> unstable -> requalified-as-standby transition must not wait
+/// for the promoted carrier to go idle: requalification happens while the new
+/// carrier still has unacknowledged traffic in flight, and that traffic stays
+/// the only thing sent.
+#[test]
+fn requalified_leg_stays_standby_while_new_carrier_has_traffic_in_flight() {
+    let mut failover = stall_and_fail_over();
+    let carried = failover.next_cursor();
+    assert_eq!(
+        failover
+            .group
+            .send(b"standby carries", ts(102_000))
+            .expect("promoted leg carries"),
+        1
+    );
+    assert_eq!(
+        data_sequences(
+            failover
+                .group
+                .member_mut(2)
+                .expect("promoted member")
+                .connection_mut()
+        ),
+        vec![carried]
+    );
+    let in_flight = failover
+        .group
+        .member(2)
+        .expect("promoted member")
+        .connection()
+        .sender_stats()
+        .expect("connected sender")
+        .packets_in_buffer;
+    assert!(
+        in_flight > 0,
+        "the promoted carrier still has traffic in flight"
+    );
+
+    failover.acknowledge_stalled_flight();
+    failover.group.refresh_member_states();
+    assert_eq!(
+        failover.group.member(1).expect("old carrier").state(),
+        GroupMemberState::Standby,
+        "the recovered leg requalifies behind the active carrier"
+    );
+    assert_eq!(
+        failover.group.member(2).expect("promoted carrier").state(),
+        GroupMemberState::Active
+    );
+    assert_eq!(
+        failover
+            .group
+            .member(2)
+            .expect("promoted carrier")
+            .connection()
+            .sender_stats()
+            .expect("connected sender")
+            .packets_in_buffer,
+        in_flight,
+        "requalification does not touch the active carrier's flight"
+    );
+
+    let following = carried.wrapping_add(1) & SEQUENCE_MASK;
+    assert_eq!(
+        failover
+            .group
+            .send(b"still active", ts(114_000))
+            .expect("group sends"),
+        1
+    );
+    assert_eq!(
+        data_sequences(
+            failover
+                .group
+                .member_mut(2)
+                .expect("promoted carrier")
+                .connection_mut()
+        ),
+        vec![following]
+    );
+    assert!(
+        data_sequences(
+            failover
+                .group
+                .member_mut(1)
+                .expect("recovered leg")
+                .connection_mut()
+        )
+        .is_empty(),
+        "the requalified standby emits nothing while the active carrier sends"
+    );
+}
+
 /// The real consumer calls send only after readiness, including when a silent
 /// carrier's full window would otherwise hide the standby until inactivity.
 #[test]

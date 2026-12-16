@@ -65,8 +65,8 @@ pub mod receiver {
         ACK_INTERVAL_MICROS, AckPacket, DropRangeSummary, HIGH_FANIN_ACK_INTERVAL_MICROS,
         HIGH_FANIN_LIGHT_ACK_INTERVAL_PACKETS, LIGHT_ACK_INTERVAL_PACKETS, LossRange,
         MAX_ACK_INTERVAL_MICROS, MAX_EXPIRED_GAPS_PER_VISIT, MAX_LIGHT_ACK_INTERVAL_PACKETS,
-        MIN_ACK_INTERVAL_MICROS, MIN_LIGHT_ACK_INTERVAL_PACKETS, NakPacket, ReceiverBuffer,
-        ReceiverLossCounters, ReceiverStats, clamp_ack_interval_micros,
+        MIN_ACK_INTERVAL_MICROS, MIN_LIGHT_ACK_INTERVAL_PACKETS, NakPacket, ReceiveTransition,
+        ReceiverBuffer, ReceiverLossCounters, ReceiverStats, clamp_ack_interval_micros,
         clamp_light_ack_interval_packets,
     };
 }
@@ -133,7 +133,7 @@ pub use srt_group::{
 pub use srt_packet::DatagramClass;
 pub use stats::{
     ConnectionStats, ConnectionStatsInterval, CounterDelta, ReceiverStatsInterval,
-    SenderStatsInterval,
+    SenderStatsInterval, TimerStats, TimerStatsInterval,
 };
 pub use time::Timestamp;
 

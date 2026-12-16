@@ -2032,3 +2032,638 @@ fn tampered_gcm_data_beyond_the_window_is_not_rebased() {
         [b"genuine".to_vec()]
     );
 }
+
+/// Drain every logical payload the receiver can deliver immediately.
+fn collect_payloads(group: &mut SrtGroup, now: Timestamp) -> Vec<(u32, Vec<u8>)> {
+    let mut packets = Vec::new();
+    for _ in 0..=srt_proto::MAX_GROUP_MEMBERS * 4 {
+        let Some(packet) = group.poll_data(now) else {
+            if !group.has_receive_continuation() {
+                break;
+            }
+            continue;
+        };
+        packets.push((
+            packet.sequence_number,
+            packet
+                .payload
+                .chunks()
+                .flat_map(|chunk| chunk.to_vec())
+                .collect(),
+        ));
+    }
+    packets
+}
+
+fn shutdown_packet(source: &mut SrtConnection) -> Vec<u8> {
+    packets_from(source)
+        .into_iter()
+        .find(|packet| {
+            matches!(
+                SrtPacket::decode(packet),
+                Ok(SrtPacket::Control(control))
+                    if control.control_type == ControlType::Shutdown
+            )
+        })
+        .expect("peer emits SHUTDOWN")
+}
+
+fn data_sequences_from(packets: &[Vec<u8>]) -> Vec<u32> {
+    packets
+        .iter()
+        .filter_map(|packet| match SrtPacket::decode(packet) {
+            Ok(SrtPacket::Data(data)) => Some(data.sequence_number),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn removing_active_member_during_pending_logical_data_delivers_it_once() {
+    let (mut gap_source, gap_member) = establish_pair_with_options(removal_options(100));
+    let (mut pending_source, pending_member) = establish_pair_with_options(removal_options(101));
+    let mut group = SrtGroup::new(0x4000_0101, GroupMode::Broadcast).unwrap();
+    group.add_member(2, 1, gap_member).unwrap();
+    group.add_member(1, 1, pending_member).unwrap();
+
+    pending_source.send(b"pending", ts(110_000)).unwrap();
+    transfer_to_group_member(&mut pending_source, &mut group, 1, ts(110_000));
+    assert!(next_data(&mut group, ts(120_000)).is_none());
+    assert_eq!(member_window(&group, 1), REMOVAL_WINDOW - 1);
+
+    let removed = group.remove_member_connection(1).expect("active member");
+    assert_eq!(available_window(&removed), REMOVAL_WINDOW);
+    assert!(group.member(1).is_none());
+
+    let (_replacement_source, replacement) = establish_pair_with_options(removal_options(106));
+    group.add_member(1, 1, replacement).unwrap();
+
+    gap_source.send(b"gap", ts(130_000)).unwrap();
+    transfer_to_group_member(&mut gap_source, &mut group, 2, ts(130_000));
+    let gap = next_data(&mut group, ts(140_000)).expect("gap delivery");
+    assert_eq!(gap.sequence_number, 100);
+    assert!(gap.payload.eq(&b"gap"[..]));
+    let pending = next_data(&mut group, ts(140_000)).expect("pending delivery");
+    assert_eq!((pending.sequence_number, pending.member_id), (101, 1));
+    assert!(pending.payload.eq(&b"pending"[..]));
+    assert!(next_data(&mut group, ts(140_000)).is_none());
+    assert!(next_data(&mut group, ts(150_000)).is_none());
+    assert_eq!(member_window(&group, 1), REMOVAL_WINDOW);
+    assert_eq!(member_window(&group, 2), REMOVAL_WINDOW);
+}
+
+#[test]
+fn removing_standby_during_active_failover_keeps_group_consistent() {
+    let constrained = ConnectionOptions {
+        flow_window_packets: 3,
+        ..Default::default()
+    };
+    let (caller_a, _listener_a) = establish_pair_with_options(constrained);
+    let (caller_b, _listener_b) = establish_pair();
+    let mut group = SrtGroup::new(0x4000_0102, GroupMode::Backup).unwrap();
+    group.add_member(1, 100, caller_a).unwrap();
+    group.add_member(2, 1, caller_b).unwrap();
+
+    // The active leg fails while a standby exists; the standby is removed
+    // before the failover send can promote it.
+    assert!(group.mark_member_broken(1));
+    assert_eq!(group.member(1).unwrap().state(), GroupMemberState::Broken);
+    assert!(group.remove_member_connection(2).is_some());
+    assert_eq!(group.members().len(), 1);
+    assert!(group.member(2).is_none());
+    assert!(!group.can_send());
+    assert!(group.send(b"cannot", ts(102_000)).is_err());
+    assert_eq!(
+        group.member(1).unwrap().state(),
+        GroupMemberState::Broken,
+        "a Broken member is never eligible again without an explicit re-add"
+    );
+}
+
+#[test]
+fn simultaneous_physical_disconnect_and_logical_poll_keeps_queued_data() {
+    let (mut source_a, listener_a) = establish_pair_with_options(removal_options(0));
+    let (mut source_b, listener_b) = establish_pair_with_options(removal_options(0));
+    let mut group = SrtGroup::new(0x4000_0103, GroupMode::Broadcast).unwrap();
+    group.add_member(1, 1, listener_a).unwrap();
+    group.add_member(2, 1, listener_b).unwrap();
+
+    source_a.send(b"queued-a", ts(100_000)).unwrap();
+    let data = packets_from(&mut source_a);
+    for packet in &data {
+        feed_member(&mut group, 1, packet, ts(100_000));
+    }
+    source_a.disconnect(ts(100_000));
+    source_b.disconnect(ts(100_000));
+    let shutdown_a = shutdown_packet(&mut source_a);
+    let shutdown_b = shutdown_packet(&mut source_b);
+    feed_member(&mut group, 1, &shutdown_a, ts(100_000));
+    feed_member(&mut group, 2, &shutdown_b, ts(100_000));
+
+    let delivered = next_data(&mut group, ts(100_000)).expect("queued data survives disconnect");
+    assert_eq!(delivered.sequence_number, 0);
+    assert!(delivered.payload.eq(&b"queued-a"[..]));
+    assert!(next_data(&mut group, ts(100_001)).is_none());
+    assert_eq!(group.member(1).unwrap().state(), GroupMemberState::Broken);
+    assert_eq!(group.member(2).unwrap().state(), GroupMemberState::Broken);
+    assert_eq!(group.skipped_receive_packets(), 0);
+}
+
+#[test]
+fn duplicate_from_old_leg_after_logical_delivery_is_not_reowned() {
+    const WINDOW: u32 = 32;
+    let options = || ConnectionOptions {
+        initial_seq: Some(0),
+        tsbpd_delay: 0,
+        flow_window_packets: WINDOW,
+        receive_buffer_packets: WINDOW,
+        delivery_queue_packets: WINDOW,
+        ..Default::default()
+    };
+    let (mut source_a, listener_a) = establish_pair_with_options(options());
+    let (mut source_b, listener_b) = establish_pair_with_options(options());
+    let mut group = SrtGroup::new(0x4000_0104, GroupMode::Broadcast).unwrap();
+    group.add_member(1, 1, listener_a).unwrap();
+    group.add_member(2, 1, listener_b).unwrap();
+
+    source_b.send(b"owner-b", ts(100_000)).unwrap();
+    for packet in packets_from(&mut source_b) {
+        feed_member(&mut group, 2, &packet, ts(100_000));
+    }
+    let delivered = next_data(&mut group, ts(110_000)).expect("owner delivers");
+    assert_eq!((delivered.sequence_number, delivered.member_id), (0, 2));
+    assert!(delivered.payload.eq(&b"owner-b"[..]));
+    assert_eq!(member_window(&group, 2), WINDOW);
+
+    source_a.send(b"late-a", ts(120_000)).unwrap();
+    for packet in packets_from(&mut source_a) {
+        feed_member(&mut group, 1, &packet, ts(120_000));
+    }
+    assert!(next_data(&mut group, ts(130_000)).is_none());
+    assert!(next_data(&mut group, ts(131_000)).is_none());
+    assert_eq!(member_window(&group, 1), WINDOW);
+    assert_eq!(member_window(&group, 2), WINDOW);
+    assert_eq!(group.skipped_receive_packets(), 0);
+
+    source_a.send(b"next", ts(140_000)).unwrap();
+    for packet in packets_from(&mut source_a) {
+        feed_member(&mut group, 1, &packet, ts(140_000));
+    }
+    let next = next_data(&mut group, ts(150_000)).expect("following payload");
+    assert_eq!(next.sequence_number, 1);
+    assert!(next.payload.eq(&b"next"[..]));
+}
+
+#[test]
+fn removed_member_with_reserved_multi_packet_message_releases_once() {
+    let (mut group, mut gap_source) = group_waiting_at_101(0x4000_0105);
+    let (mut fragmented_source, fragmented_member) =
+        establish_pair_with_options(removal_options(102));
+    group.add_member(1, 1, fragmented_member).unwrap();
+
+    let fragmented = vec![0x5a; 3_000];
+    fragmented_source
+        .send_message(&fragmented, ts(120_000))
+        .unwrap();
+    transfer_to_group_member(&mut fragmented_source, &mut group, 1, ts(120_000));
+    assert!(next_data(&mut group, ts(120_001)).is_none());
+    assert_eq!(member_window(&group, 1), REMOVAL_WINDOW - 3);
+
+    let removed = group.remove_member_connection(1).expect("reserved member");
+    assert_eq!(
+        available_window(&removed),
+        REMOVAL_WINDOW,
+        "all reserved packet slots of the multi-packet message return on removal"
+    );
+    let (_replacement_source, replacement) = establish_pair_with_options(removal_options(106));
+    group.add_member(1, 1, replacement).unwrap();
+
+    gap_source.send(b"fill", ts(130_000)).unwrap();
+    transfer_to_group_member(&mut gap_source, &mut group, 2, ts(130_000));
+    assert_eq!(
+        next_data(&mut group, ts(140_000)).unwrap().sequence_number,
+        101
+    );
+    let packet = next_data(&mut group, ts(140_000)).expect("multi-packet delivery");
+    assert_eq!(packet.sequence_number, 102);
+    assert_eq!(packet.packet_count, 3);
+    assert!(packet.payload.eq(fragmented.as_slice()));
+    assert!(next_data(&mut group, ts(140_001)).is_none());
+    assert_eq!(member_window(&group, 1), REMOVAL_WINDOW);
+    assert_eq!(member_window(&group, 2), REMOVAL_WINDOW);
+}
+
+#[test]
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "one lifetime race scenario checks a late member completing after group progression"
+)]
+fn late_connection_completes_after_group_state_moved_on() {
+    let options = ConnectionOptions {
+        initial_seq: Some(0),
+        tsbpd_delay: 0,
+        ..Default::default()
+    };
+    let (caller_a, listener_a) = establish_pair_with_options(options.clone());
+    let caller_b = SrtConnection::new_caller(options.clone());
+    let listener_b = SrtConnection::new_listener(options);
+    let mut sender = SrtGroup::new(0x4000_0106, GroupMode::Broadcast).unwrap();
+    sender.add_member(1, 1, caller_a).unwrap();
+    let mut receiver = SrtGroup::new(0x4000_0107, GroupMode::Broadcast).unwrap();
+    receiver.add_member(1, 1, listener_a).unwrap();
+
+    for index in 0..3u8 {
+        let source = 100_000 + u64::from(index) * 1_000;
+        sender.send(&[index], ts(source)).unwrap();
+        let packets = packets_from(sender.member_mut(1).unwrap().connection_mut());
+        for packet in packets {
+            feed_member(&mut receiver, 1, &packet, ts(source + 500));
+        }
+        let delivered = next_data(&mut receiver, ts(source + 500)).expect("early payload");
+        assert_eq!(delivered.sequence_number, u32::from(index));
+        assert!(delivered.payload.eq(&[index][..]));
+    }
+
+    sender.add_member(2, 1, caller_b).unwrap();
+    receiver.add_member(2, 1, listener_b).unwrap();
+    assert_eq!(sender.member(2).unwrap().state(), GroupMemberState::Pending);
+    assert_eq!(
+        receiver.member(2).unwrap().state(),
+        GroupMemberState::Pending
+    );
+
+    let base = 200_000u64;
+    sender
+        .member_mut(2)
+        .unwrap()
+        .connection_mut()
+        .connect(ts(base))
+        .unwrap();
+    for round in 0..10u64 {
+        let now = ts(base + round * 1_000);
+        let to_listener = packets_from(sender.member_mut(2).unwrap().connection_mut());
+        for packet in to_listener {
+            receiver
+                .member_mut(2)
+                .unwrap()
+                .connection_mut()
+                .feed_recv_buf(&packet, now)
+                .unwrap();
+        }
+        let to_caller = packets_from(receiver.member_mut(2).unwrap().connection_mut());
+        for packet in to_caller {
+            sender
+                .member_mut(2)
+                .unwrap()
+                .connection_mut()
+                .feed_recv_buf(&packet, now)
+                .unwrap();
+        }
+        if sender.member(2).unwrap().connection().state() == ConnectionState::Connected
+            && receiver.member(2).unwrap().connection().state() == ConnectionState::Connected
+        {
+            break;
+        }
+    }
+    assert_eq!(
+        sender.member(2).unwrap().connection().state(),
+        ConnectionState::Connected
+    );
+    assert_eq!(
+        receiver.member(2).unwrap().connection().state(),
+        ConnectionState::Connected
+    );
+    assert_eq!(sender.member(2).unwrap().state(), GroupMemberState::Pending);
+    sender.refresh_member_states();
+    receiver.refresh_member_states();
+    assert_eq!(sender.member(2).unwrap().state(), GroupMemberState::Active);
+    assert_eq!(
+        sender
+            .member(2)
+            .unwrap()
+            .connection()
+            .next_sequence_number(),
+        Some(3)
+    );
+
+    sender.send(b"late", ts(300_000)).unwrap();
+    let late_member1 = packets_from(sender.member_mut(1).unwrap().connection_mut());
+    let late_member2 = packets_from(sender.member_mut(2).unwrap().connection_mut());
+    assert_eq!(data_sequences_from(&late_member2), vec![3]);
+    for packet in &late_member1 {
+        feed_member(&mut receiver, 1, packet, ts(300_000));
+    }
+    let delivered = next_data(&mut receiver, ts(300_000)).expect("late payload");
+    assert_eq!(delivered.sequence_number, 3);
+    assert!(delivered.payload.eq(&b"late"[..]));
+    for packet in &late_member2 {
+        feed_member(&mut receiver, 2, packet, ts(300_001));
+    }
+    assert!(next_data(&mut receiver, ts(300_001)).is_none());
+
+    sender.send(b"via-late", ts(310_000)).unwrap();
+    let member1_packets = packets_from(sender.member_mut(1).unwrap().connection_mut());
+    let member2_packets = packets_from(sender.member_mut(2).unwrap().connection_mut());
+    assert_eq!(data_sequences_from(&member2_packets), vec![4]);
+    drop(member1_packets);
+    for packet in &member2_packets {
+        feed_member(&mut receiver, 2, packet, ts(310_000));
+    }
+    let delivered = next_data(&mut receiver, ts(310_000)).expect("late leg carries");
+    assert_eq!(delivered.sequence_number, 4);
+    assert!(delivered.payload.eq(&b"via-late"[..]));
+    assert!(next_data(&mut receiver, ts(310_001)).is_none());
+    assert_eq!(receiver.skipped_receive_packets(), 0);
+}
+
+#[test]
+fn backup_failover_around_sequence_wrap_replays_and_delivers_once() {
+    const MASK: u32 = 0x7fff_ffff;
+    const ISN: u32 = MASK - 1;
+    let options = ConnectionOptions {
+        initial_seq: Some(ISN),
+        tsbpd_delay: 0,
+        ..Default::default()
+    };
+    let (caller_a, listener_a) = establish_pair_with_options(options.clone());
+    let (caller_b, listener_b) = establish_pair_with_options(options);
+    let mut sender = SrtGroup::new(0x4000_0108, GroupMode::Backup).unwrap();
+    sender.add_member(1, 100, caller_a).unwrap();
+    sender.add_member(2, 1, caller_b).unwrap();
+    let mut receiver = SrtGroup::new(0x4000_0109, GroupMode::Backup).unwrap();
+    receiver.add_member(1, 100, listener_a).unwrap();
+    receiver.add_member(2, 1, listener_b).unwrap();
+
+    sender.send(b"p0", ts(100_000)).unwrap();
+    sender.send(b"p1", ts(101_000)).unwrap();
+    let _primary_flight = packets_from(sender.member_mut(1).unwrap().connection_mut());
+    assert!(sender.mark_member_broken(1));
+    sender.refresh_member_states();
+    assert_eq!(sender.member(2).unwrap().state(), GroupMemberState::Active);
+    sender.send(b"p2", ts(110_000)).unwrap();
+    let takeover = packets_from(sender.member_mut(2).unwrap().connection_mut());
+    assert_eq!(
+        data_sequences_from(&takeover),
+        vec![ISN, MASK, 0],
+        "the unacknowledged flight crosses the wrap before the new payload"
+    );
+    for packet in &takeover {
+        feed_member(&mut receiver, 2, packet, ts(110_000));
+    }
+    let delivered = collect_payloads(&mut receiver, ts(110_000));
+    let expected: Vec<(u32, Vec<u8>)> = vec![
+        (ISN, b"p0".to_vec()),
+        (MASK, b"p1".to_vec()),
+        (0, b"p2".to_vec()),
+    ];
+    assert_eq!(delivered, expected);
+    assert!(collect_payloads(&mut receiver, ts(111_000)).is_empty());
+    assert_eq!(receiver.skipped_receive_packets(), 0);
+
+    sender.send(b"p3", ts(120_000)).unwrap();
+    let next = packets_from(sender.member_mut(2).unwrap().connection_mut());
+    assert_eq!(data_sequences_from(&next), vec![1]);
+    for packet in &next {
+        feed_member(&mut receiver, 2, packet, ts(120_000));
+    }
+    assert_eq!(
+        collect_payloads(&mut receiver, ts(120_000)),
+        vec![(1, b"p3".to_vec())]
+    );
+}
+
+fn establish_plain_pair(options: ConnectionOptions) -> (SrtConnection, SrtConnection) {
+    let mut caller = SrtConnection::new_caller(options.clone());
+    let mut listener = SrtConnection::new_listener(options);
+    caller.connect(ts(0)).expect("caller connects");
+    for _ in 0..10 {
+        transfer(&mut caller, &mut listener, ts(0));
+        transfer(&mut listener, &mut caller, ts(0));
+        if caller.state() == ConnectionState::Connected
+            && listener.state() == ConnectionState::Connected
+        {
+            return (caller, listener);
+        }
+    }
+    panic!("plain pair did not connect");
+}
+
+#[test]
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "one scenario drives repeated active/standby oscillation and checks at-most-once delivery"
+)]
+fn backup_roles_oscillate_repeatedly_without_duplicate_delivery() {
+    let options = ConnectionOptions {
+        tsbpd_delay: 0,
+        ..Default::default()
+    };
+    let (caller_a, listener_a) = establish_plain_pair(options.clone());
+    let (caller_b, listener_b) = establish_plain_pair(options);
+    let mut sender = SrtGroup::new(0x4000_0110, GroupMode::Backup).unwrap();
+    sender.add_member(1, 100, caller_a).unwrap();
+    sender.add_member(2, 1, caller_b).unwrap();
+    let mut receiver = SrtGroup::new(0x4000_0111, GroupMode::Backup).unwrap();
+    receiver.add_member(1, 100, listener_a).unwrap();
+    receiver.add_member(2, 1, listener_b).unwrap();
+
+    let timeout = sender
+        .backup_stability_timeout_micros(1)
+        .unwrap()
+        .max(sender.backup_stability_timeout_micros(2).unwrap());
+    let t0 = 100_000u64;
+    let gap = timeout + 1_000;
+
+    fn deliver_from_leg(
+        group: &mut SrtGroup,
+        member_id: u32,
+        packets: Vec<Vec<u8>>,
+        now: Timestamp,
+    ) -> Vec<(u32, Vec<u8>)> {
+        for packet in packets {
+            feed_member(group, member_id, &packet, now);
+        }
+        collect_payloads(group, now)
+    }
+
+    sender.send(b"p0", ts(t0)).unwrap();
+    let a_flight = packets_from(sender.member_mut(1).unwrap().connection_mut());
+    assert_eq!(
+        deliver_from_leg(&mut receiver, 1, a_flight, ts(t0)),
+        vec![(0, b"p0".to_vec())]
+    );
+
+    let t1 = t0 + gap;
+    sender.send(b"p1", ts(t1)).unwrap();
+    assert_eq!(
+        sender.member(1).unwrap().state(),
+        GroupMemberState::Unstable
+    );
+    assert_eq!(sender.member(2).unwrap().state(), GroupMemberState::Active);
+    let b_flight = packets_from(sender.member_mut(2).unwrap().connection_mut());
+    assert_eq!(
+        deliver_from_leg(&mut receiver, 2, b_flight, ts(t1)),
+        vec![(1, b"p1".to_vec())],
+        "B's replay of p0 is deduplicated"
+    );
+
+    receiver
+        .member_mut(1)
+        .unwrap()
+        .connection_mut()
+        .handle_timer(TimerId::Ack, ts(t1 + 1_000))
+        .unwrap();
+    let acks_a = packets_from(receiver.member_mut(1).unwrap().connection_mut());
+    for packet in acks_a {
+        sender
+            .member_mut(1)
+            .unwrap()
+            .connection_mut()
+            .feed_recv_buf(&packet, ts(t1 + 1_000))
+            .unwrap();
+    }
+    sender.refresh_member_states();
+    assert_eq!(sender.member(1).unwrap().state(), GroupMemberState::Standby);
+    assert_eq!(sender.member(2).unwrap().state(), GroupMemberState::Active);
+
+    let t2 = t1 + gap;
+    sender.send(b"p2", ts(t2)).unwrap();
+    assert_eq!(sender.member(1).unwrap().state(), GroupMemberState::Active);
+    assert_eq!(
+        sender.member(2).unwrap().state(),
+        GroupMemberState::Unstable
+    );
+    let a_flight = packets_from(sender.member_mut(1).unwrap().connection_mut());
+    assert_eq!(
+        deliver_from_leg(&mut receiver, 1, a_flight, ts(t2)),
+        vec![(2, b"p2".to_vec())]
+    );
+
+    receiver
+        .member_mut(2)
+        .unwrap()
+        .connection_mut()
+        .handle_timer(TimerId::Ack, ts(t2 + 1_000))
+        .unwrap();
+    let acks_b = packets_from(receiver.member_mut(2).unwrap().connection_mut());
+    for packet in acks_b {
+        sender
+            .member_mut(2)
+            .unwrap()
+            .connection_mut()
+            .feed_recv_buf(&packet, ts(t2 + 1_000))
+            .unwrap();
+    }
+    sender.refresh_member_states();
+    assert_eq!(sender.member(2).unwrap().state(), GroupMemberState::Standby);
+    assert_eq!(sender.member(1).unwrap().state(), GroupMemberState::Active);
+
+    let t3 = t2 + gap;
+    sender.send(b"p3", ts(t3)).unwrap();
+    assert_eq!(
+        sender.member(1).unwrap().state(),
+        GroupMemberState::Unstable
+    );
+    assert_eq!(sender.member(2).unwrap().state(), GroupMemberState::Active);
+    let b_flight = packets_from(sender.member_mut(2).unwrap().connection_mut());
+    assert_eq!(
+        deliver_from_leg(&mut receiver, 2, b_flight, ts(t3)),
+        vec![(3, b"p3".to_vec())]
+    );
+    assert!(collect_payloads(&mut receiver, ts(t3 + 1)).is_empty());
+    assert_eq!(receiver.skipped_receive_packets(), 0);
+}
+
+#[test]
+fn all_members_failing_preserves_queued_application_data() {
+    let (mut source_a, listener_a) = establish_pair_with_options(removal_options(0));
+    let (mut source_b, listener_b) = establish_pair_with_options(removal_options(1));
+    let mut group = SrtGroup::new(0x4000_0112, GroupMode::Broadcast).unwrap();
+    group.add_member(1, 1, listener_a).unwrap();
+    group.add_member(2, 1, listener_b).unwrap();
+
+    source_a.send(b"first", ts(100_000)).unwrap();
+    source_b.send(b"second", ts(100_000)).unwrap();
+    let first = packets_from(&mut source_a);
+    let second = packets_from(&mut source_b);
+    for packet in &first {
+        feed_member(&mut group, 1, packet, ts(100_000));
+    }
+    for packet in &second {
+        feed_member(&mut group, 2, packet, ts(100_000));
+    }
+    source_a.disconnect(ts(100_000));
+    source_b.disconnect(ts(100_000));
+    let shutdown_a = shutdown_packet(&mut source_a);
+    let shutdown_b = shutdown_packet(&mut source_b);
+    feed_member(&mut group, 1, &shutdown_a, ts(100_000));
+    feed_member(&mut group, 2, &shutdown_b, ts(100_000));
+
+    let delivered = collect_payloads(&mut group, ts(101_000));
+    assert_eq!(
+        delivered,
+        vec![(0, b"first".to_vec()), (1, b"second".to_vec())],
+        "queued application DATA drains once even after every member fails"
+    );
+    assert!(collect_payloads(&mut group, ts(102_000)).is_empty());
+    assert_eq!(group.member(1).unwrap().state(), GroupMemberState::Broken);
+    assert_eq!(group.member(2).unwrap().state(), GroupMemberState::Broken);
+    assert!(group.send(b"after", ts(110_000)).is_err());
+    assert_eq!(group.skipped_receive_packets(), 0);
+}
+
+#[test]
+fn caller_and_listener_group_teardown_races_complete_at_ownership_boundary() {
+    // Two independent group pairs: the sender group has unacknowledged calls
+    // queued, the receiver group holds collected logical DATA behind a gap.
+    let (caller_a, _peer_a) = establish_pair_with_options(removal_options(0));
+    let (caller_b, _peer_b) = establish_pair_with_options(removal_options(0));
+    let mut sender = SrtGroup::new(0x4000_0113, GroupMode::Broadcast).unwrap();
+    sender.add_member(1, 1, caller_a).unwrap();
+    sender.add_member(2, 1, caller_b).unwrap();
+    sender.send(b"zero", ts(100_000)).unwrap();
+    sender.send(b"one", ts(101_000)).unwrap();
+
+    let (mut gap_source, listener_gap) = establish_pair_with_options(removal_options(0));
+    let (mut pending_source, listener_pending) = establish_pair_with_options(removal_options(1));
+    let mut receiver = SrtGroup::new(0x4000_0114, GroupMode::Broadcast).unwrap();
+    receiver.add_member(2, 1, listener_gap).unwrap();
+    receiver.add_member(1, 1, listener_pending).unwrap();
+    pending_source.send(b"held", ts(100_000)).unwrap();
+    for packet in packets_from(&mut pending_source) {
+        feed_member(&mut receiver, 1, &packet, ts(100_000));
+    }
+    assert!(receiver.poll_data(ts(110_000)).is_none());
+    assert!(
+        receiver.has_pending_data(),
+        "the receiver holds collected DATA behind the missing first sequence"
+    );
+    gap_source.send(b"gap", ts(100_000)).unwrap();
+    let _unfed_gap = packets_from(&mut gap_source);
+
+    sender.disconnect(ts(120_000));
+    receiver.disconnect(ts(120_000));
+    // Drain shutdown/control output from both groups at the boundary, but do
+    // not finish either side's logical teardown first.
+    for member_id in [1u32, 2] {
+        let _ = packets_from(sender.member_mut(member_id).unwrap().connection_mut());
+        let _ = packets_from(receiver.member_mut(member_id).unwrap().connection_mut());
+    }
+
+    let mut sender_retirement = sender.into_retirement();
+    let mut receiver_retirement = receiver.into_retirement();
+    assert_eq!(sender_retirement.reclaim(0), 0);
+    assert_eq!(receiver_retirement.reclaim(0), 0);
+    let mut reclaimed = 0;
+    for _ in 0..100_000 {
+        if sender_retirement.is_complete() && receiver_retirement.is_complete() {
+            break;
+        }
+        let step = sender_retirement.reclaim(3) + receiver_retirement.reclaim(3);
+        assert!(step > 0, "interleaved retirement must always make progress");
+        reclaimed += step;
+    }
+    assert!(sender_retirement.is_complete());
+    assert!(receiver_retirement.is_complete());
+    assert!(reclaimed > 0);
+}

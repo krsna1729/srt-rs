@@ -1,10 +1,10 @@
-name: Refresh Debian sid interop image
+name: Refresh libsrt interop images
 
 on:
   pull_request:
     branches: ["main"]
     paths:
-      - ".github/containers/interop-sid.Dockerfile"
+      - ".github/containers/**"
       - ".github/workflows/interop-image.yml"
       - "crates/srt-bench/tests/**"
       - "crates/srt-protocol/**"
@@ -12,7 +12,7 @@ on:
   push:
     branches: ["main"]
     paths:
-      - ".github/containers/interop-sid.Dockerfile"
+      - ".github/containers/**"
       - ".github/workflows/interop-image.yml"
       - "crates/srt-bench/tests/**"
       - "crates/srt-protocol/**"
@@ -54,6 +54,41 @@ jobs:
           local/srt-rs-interop-sid:ci
           cargo test -p srt-bench --test libsrt_interop
 
+  validate-pinned:
+    name: Build and test pinned libsrt ${{ matrix.label }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: v1.5.4
+            ref: a8c6b65520f814c5bd8f801be48c33ceece7c4a6
+          - label: v1.5.7
+            ref: 899348d8318eb9a3c5a5b6ec43c4a1114288773a
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: .github/containers/interop-libsrt.Dockerfile
+          load: true
+          tags: local/srt-rs-interop-libsrt:${{ matrix.label }}
+          build-args: |
+            LIBSRT_REF=${{ matrix.ref }}
+            LIBSRT_LABEL=${{ matrix.label }}
+          cache-from: type=gha,scope=libsrt-publish-validate-${{ matrix.label }}
+          cache-to: type=gha,mode=max,scope=libsrt-publish-validate-${{ matrix.label }}
+      - run: >-
+          docker run --rm
+          --security-opt seccomp=unconfined
+          -v "$GITHUB_WORKSPACE:/workspace:ro"
+          -w /workspace
+          -e CARGO_TARGET_DIR=/tmp/target
+          local/srt-rs-interop-libsrt:${{ matrix.label }}
+          cargo test -p srt-bench --test libsrt_matrix -- --test-threads=1
+
   publish:
     name: Publish ghcr interop image
     if: github.event_name != 'pull_request'
@@ -79,3 +114,40 @@ jobs:
           tags: ghcr.io/${{ github.repository_owner }}/srt-rs-interop-sid:latest
           cache-from: type=gha,scope=debian-sid-libsrt-interop
           cache-to: type=gha,mode=max,scope=debian-sid-libsrt-interop
+
+  publish-pinned:
+    name: Publish pinned libsrt ${{ matrix.label }} image
+    if: github.event_name != 'pull_request'
+    needs: validate-pinned
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: v1.5.4
+            ref: a8c6b65520f814c5bd8f801be48c33ceece7c4a6
+          - label: v1.5.7
+            ref: 899348d8318eb9a3c5a5b6ec43c4a1114288773a
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: .github/containers/interop-libsrt.Dockerfile
+          push: true
+          tags: ghcr.io/${{ github.repository_owner }}/srt-rs-interop-libsrt-${{ matrix.label }}:latest
+          build-args: |
+            LIBSRT_REF=${{ matrix.ref }}
+            LIBSRT_LABEL=${{ matrix.label }}
+          cache-from: type=gha,scope=libsrt-publish-${{ matrix.label }}
+          cache-to: type=gha,mode=max,scope=libsrt-publish-${{ matrix.label }}

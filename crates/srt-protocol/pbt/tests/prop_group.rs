@@ -537,3 +537,365 @@ proptest! {
         prop_assert!(receiver.poll_data(ts(400_000)).is_none());
     }
 }
+
+const GROUP_MODEL_WINDOW: u32 = 32;
+const GROUP_MODEL_MASK: u32 = 0x7fff_ffff;
+
+fn model_data_packet(packet: &[u8]) -> Option<(u32, Vec<u8>)> {
+    match srt_proto::wire::SrtPacket::decode(packet).expect("wire packet decodes") {
+        srt_proto::wire::SrtPacket::Data(data) => {
+            Some((data.sequence_number, data.payload.to_vec()))
+        }
+        _ => None,
+    }
+}
+
+struct GroupModel {
+    sender_live: std::collections::BTreeSet<u32>,
+    receiver_live: std::collections::BTreeSet<u32>,
+    broken: std::collections::BTreeSet<u32>,
+    broken_baseline: std::collections::BTreeMap<u32, u64>,
+    retired_senders: Vec<(u32, SrtConnection, u64)>,
+    known_payloads: std::collections::BTreeMap<u32, Vec<u8>>,
+    pending: std::collections::BTreeMap<u32, Option<u32>>,
+    reserved: std::collections::BTreeMap<u32, u32>,
+    delivered_seqs: std::collections::BTreeSet<u32>,
+    last_delivered: Option<u32>,
+    next_send: u32,
+    next_receive: u32,
+    wire: std::collections::BTreeMap<u32, std::collections::VecDeque<Vec<u8>>>,
+}
+
+impl GroupModel {
+    fn new() -> Self {
+        Self {
+            sender_live: [1, 2].into_iter().collect(),
+            receiver_live: [1, 2].into_iter().collect(),
+            broken: Default::default(),
+            broken_baseline: Default::default(),
+            retired_senders: Vec::new(),
+            known_payloads: Default::default(),
+            pending: Default::default(),
+            reserved: Default::default(),
+            delivered_seqs: Default::default(),
+            last_delivered: None,
+            next_send: 0,
+            next_receive: 0,
+            wire: [(1, Default::default()), (2, Default::default())]
+                .into_iter()
+                .collect(),
+        }
+    }
+
+    fn send(&mut self, sender: &mut SrtGroup, payload: &[u8], now: Timestamp) {
+        let result = sender.send(payload, now);
+        let mut new_seqs = std::collections::BTreeMap::new();
+        for leg in [1u32, 2] {
+            let Some(member) = sender.member_mut(leg) else {
+                continue;
+            };
+            for packet in drain(member.connection_mut()) {
+                let Some((sequence, bytes)) = model_data_packet(&packet) else {
+                    continue;
+                };
+                assert!(
+                    !self.broken.contains(&leg),
+                    "Broken member {leg} must never emit DATA without explicit re-add"
+                );
+                if let Some(existing) = self.known_payloads.get(&sequence) {
+                    assert_eq!(
+                        existing, &bytes,
+                        "a logical sequence changed payload on retransmission"
+                    );
+                } else if let Some(existing) = new_seqs.get(&sequence) {
+                    assert_eq!(
+                        existing, &bytes,
+                        "one logical send emitted different payloads on two legs"
+                    );
+                } else {
+                    new_seqs.insert(sequence, bytes);
+                }
+                self.wire.entry(leg).or_default().push_back(packet);
+            }
+        }
+        if result.is_ok() {
+            assert_eq!(
+                new_seqs.len(),
+                1,
+                "one successful logical send creates exactly one new sequence"
+            );
+            let (sequence, bytes) = new_seqs.into_iter().next().unwrap();
+            assert_eq!(
+                sequence, self.next_send,
+                "logical send sequence regressed or skipped"
+            );
+            assert_eq!(bytes, payload, "wire payload differs from logical payload");
+            self.known_payloads.insert(sequence, bytes);
+            self.next_send = (sequence + 1) & GROUP_MODEL_MASK;
+        } else {
+            assert!(
+                new_seqs.is_empty(),
+                "a failed send must not emit an unaccounted new logical sequence"
+            );
+        }
+    }
+
+    fn deliver(&mut self, receiver: &mut SrtGroup, leg: u32, duplicate: bool, now: Timestamp) {
+        let Some(queue) = self.wire.get_mut(&leg) else {
+            return;
+        };
+        let packet = if duplicate {
+            queue.front().cloned()
+        } else {
+            queue.pop_front()
+        };
+        let Some(packet) = packet else {
+            return;
+        };
+        let Some((sequence, _)) = model_data_packet(&packet) else {
+            return;
+        };
+        if !self.receiver_live.contains(&leg) {
+            return;
+        }
+        receiver
+            .member_mut(leg)
+            .expect("live receiver member")
+            .connection_mut()
+            .feed_recv_buf(&packet, now)
+            .expect("queued DATA decodes for the live member");
+        if !self.pending.contains_key(&sequence) && sequence >= self.next_receive {
+            self.pending.insert(sequence, Some(leg));
+            *self.reserved.entry(leg).or_default() += 1;
+        }
+    }
+
+    fn poll(&mut self, receiver: &mut SrtGroup, now: Timestamp) {
+        let mut empty_rounds = 0usize;
+        while empty_rounds < receiver.members().len().max(1) + 1 {
+            let Some(event) = receiver.poll_event(now) else {
+                empty_rounds += 1;
+                continue;
+            };
+            empty_rounds = 0;
+            let srt_proto::GroupEvent::DataReceived(packet) = event else {
+                continue;
+            };
+            let sequence = packet.sequence_number;
+            let actual: Vec<u8> = packet
+                .payload
+                .chunks()
+                .flat_map(|chunk| chunk.to_vec())
+                .collect();
+            let expected = self
+                .known_payloads
+                .get(&sequence)
+                .expect("delivered sequence was previously sent");
+            assert_eq!(
+                &actual, expected,
+                "logical DATA delivered with the wrong payload"
+            );
+            assert!(
+                self.delivered_seqs.insert(sequence),
+                "logical DATA sequence {sequence} delivered more than once"
+            );
+            if let Some(last) = self.last_delivered {
+                assert!(
+                    sequence > last,
+                    "logical sequence regressed from {last} to {sequence}"
+                );
+            }
+            self.last_delivered = Some(sequence);
+            if sequence != self.next_receive {
+                assert!(
+                    self.receiver_live.is_empty(),
+                    "logical stream skipped {:#x} while members remained",
+                    self.next_receive
+                );
+            }
+            self.next_receive = (sequence + 1) & GROUP_MODEL_MASK;
+            let owner = self
+                .pending
+                .remove(&sequence)
+                .expect("delivered sequence was pending");
+            if let Some(owner_id) = owner {
+                let count = self
+                    .reserved
+                    .get_mut(&owner_id)
+                    .expect("owner had a reservation");
+                assert!(*count > 0, "reservation count underflowed");
+                *count -= 1;
+            }
+        }
+    }
+
+    fn mark_broken(&mut self, sender: &mut SrtGroup, leg: u32) {
+        if !self.sender_live.contains(&leg) {
+            return;
+        }
+        assert!(
+            sender.mark_member_broken(leg),
+            "live sender member is marked Broken"
+        );
+        sender.refresh_member_states();
+        assert_eq!(
+            sender.member(leg).unwrap().state(),
+            GroupMemberState::Broken
+        );
+        let baseline = sender
+            .member(leg)
+            .unwrap()
+            .connection()
+            .sender_stats()
+            .expect("sender stats")
+            .total_sent;
+        self.broken.insert(leg);
+        self.broken_baseline.insert(leg, baseline);
+    }
+
+    fn remove(&mut self, sender: &mut SrtGroup, receiver: &mut SrtGroup, leg: u32) {
+        // The property calls this only at a quiescent point after poll, so
+        // old wire queues belong to the removed ownership generation.
+        if let Some(connection) = sender.remove_member_connection(leg) {
+            let baseline = connection.sender_stats().expect("sender stats").total_sent;
+            self.retired_senders.push((leg, connection, baseline));
+        }
+        if let Some(connection) = receiver.remove_member_connection(leg) {
+            assert_eq!(
+                connection
+                    .receiver_stats()
+                    .expect("receiver stats")
+                    .available_buffer_packets,
+                GROUP_MODEL_WINDOW,
+                "removed receiver member returned every group reservation"
+            );
+        }
+        self.sender_live.remove(&leg);
+        self.receiver_live.remove(&leg);
+        self.broken.remove(&leg);
+        self.broken_baseline.remove(&leg);
+        for owner in self.pending.values_mut() {
+            if *owner == Some(leg) {
+                *owner = None;
+            }
+        }
+        self.reserved.remove(&leg);
+        self.wire.entry(leg).or_default().clear();
+    }
+
+    fn assert_invariants(&self, sender: &SrtGroup, receiver: &SrtGroup) {
+        assert_eq!(
+            receiver.members().len(),
+            self.receiver_live.len(),
+            "member set diverged from receiver model"
+        );
+        for leg in &self.receiver_live {
+            let member = receiver.member(*leg).expect("live receiver member");
+            let available = member
+                .connection()
+                .receiver_stats()
+                .expect("receiver stats")
+                .available_buffer_packets;
+            let reserved = *self.reserved.get(leg).unwrap_or(&0);
+            assert_eq!(
+                available,
+                GROUP_MODEL_WINDOW - reserved,
+                "live member {leg} holds a physical reservation not owned by group state"
+            );
+        }
+        for leg in &self.broken {
+            let member = sender.member(*leg).expect("broken member remains");
+            assert_eq!(
+                member.state(),
+                GroupMemberState::Broken,
+                "Broken member {leg} became eligible without explicit re-add"
+            );
+            assert_eq!(
+                member.connection().sender_stats().unwrap().total_sent,
+                *self.broken_baseline.get(leg).unwrap(),
+                "Broken member {leg} emitted DATA"
+            );
+        }
+        for (leg, connection, baseline) in &self.retired_senders {
+            assert_eq!(
+                connection.sender_stats().unwrap().total_sent,
+                *baseline,
+                "removed sender leg {leg} kept emitting after ownership moved on"
+            );
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+    #[test]
+    fn adversarial_group_state_machine_preserves_invariants(
+        backup in any::<bool>(),
+        actions in prop::collection::vec(any::<u8>(), 8..=36),
+    ) {
+        let mode = if backup { GroupMode::Backup } else { GroupMode::Broadcast };
+        let options = || ConnectionOptions {
+            initial_seq: Some(0),
+            tsbpd_delay: 0,
+            flow_window_packets: GROUP_MODEL_WINDOW,
+            receive_buffer_packets: GROUP_MODEL_WINDOW,
+            delivery_queue_packets: GROUP_MODEL_WINDOW,
+            congestion_control: "file".to_owned(),
+            ..Default::default()
+        };
+        let (caller_a, listener_a) = establish_pair(options());
+        let (caller_b, listener_b) = establish_pair(options());
+        let mut sender = SrtGroup::new(0x4000_0200, mode).unwrap();
+        let mut receiver = SrtGroup::new(0x4000_0201, mode).unwrap();
+        sender.add_member(1, 100, caller_a).unwrap();
+        sender.add_member(2, 1, caller_b).unwrap();
+        receiver.add_member(1, 100, listener_a).unwrap();
+        receiver.add_member(2, 1, listener_b).unwrap();
+        let _ = drain(sender.member_mut(1).unwrap().connection_mut());
+        let _ = drain(sender.member_mut(2).unwrap().connection_mut());
+        let _ = drain(receiver.member_mut(1).unwrap().connection_mut());
+        let _ = drain(receiver.member_mut(2).unwrap().connection_mut());
+        let mut model = GroupModel::new();
+        for (step, action) in actions.into_iter().enumerate() {
+            let now = ts(1_000_000 + step as u64 * 10_000);
+            match action % 8 {
+                0..=2 => {
+                    let payload = vec![action, step as u8, 0x5a];
+                    model.send(&mut sender, &payload, now);
+                }
+                3..=4 => {
+                    let leg = if action & 0x08 == 0 { 1 } else { 2 };
+                    let duplicate = action & 0x10 != 0;
+                    model.deliver(&mut receiver, leg, duplicate, now);
+                }
+                5 => {
+                    let leg = if action & 0x08 == 0 { 1 } else { 2 };
+                    model.mark_broken(&mut sender, leg);
+                }
+                6 => {
+                    let leg = if action & 0x08 == 0 { 1 } else { 2 };
+                    model.remove(&mut sender, &mut receiver, leg);
+                }
+                _ => {
+                    let leg = if action & 0x08 == 0 { 1 } else { 2 };
+                    model.deliver(&mut receiver, leg, false, now);
+                }
+            }
+            sender.refresh_member_states();
+            model.poll(&mut receiver, now);
+            model.assert_invariants(&sender, &receiver);
+        }
+        // Remove remaining live members in ascending order; each removal is
+        // quiescent because poll has run after the last delivery. Once no
+        // member remains, the group may advance past any abandoned gap.
+        for leg in [1u32, 2] {
+            model.poll(&mut receiver, ts(9_100_000));
+            model.remove(&mut sender, &mut receiver, leg);
+            sender.refresh_member_states();
+            model.poll(&mut receiver, ts(9_100_000));
+            model.assert_invariants(&sender, &receiver);
+        }
+        assert!(sender.members().is_empty());
+        assert!(receiver.members().is_empty());
+    }
+}
