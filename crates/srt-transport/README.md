@@ -7,7 +7,9 @@ The session tables (`advanced::admission::PeerTable` and
 portable and run without the built-in I/O adapters. On non-Linux targets,
 supply your own sockets, event loop and clock. The built-in runtime
 adapters, socket-binding methods, `advanced::native_io` and
-`advanced::platform` are Linux-only.
+`advanced::platform` are Linux-only. A runnable `std::net::UdpSocket`
+example using both tables is in
+[`examples/portable_tables.rs`](examples/portable_tables.rs).
 
 ## Which adapter shape an application builds against
 

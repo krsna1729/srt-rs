@@ -1,25 +1,62 @@
-//! Differential tests of srt-proto's receive buffer against libsrt 1.5.7.
+//! Differential tests of srt-proto against libsrt 1.5.7's own code.
 //!
-//! The same synthetic packet and time sequence drives srt-proto's
-//! [`ReceiverBuffer`](srt_proto::receiver::ReceiverBuffer) and libsrt's own
-//! `CRcvBuffer`, `CTsbpdTime` and `CRcvLossList`, compiled from a libsrt source
-//! checkout named by `LIBSRT_SRC` (see `docs/live-interop-validation.md`). After
-//! every step the normalized observations ([`model`]) must be equal.
+//! The same synthetic streams drive srt-proto and libsrt compiled from a
+//! libsrt source checkout named by `LIBSRT_SRC` (see
+//! `docs/live-interop-validation.md`):
+//! - receiver: [`ReceiverBuffer`](srt_proto::receiver::ReceiverBuffer) against
+//!   libsrt `CRcvBuffer`, `CTsbpdTime` and `CRcvLossList` ([`model`]);
+//! - sender: [`SenderBuffer`](srt_proto::sender::SenderBuffer) against libsrt
+//!   `CSndBuffer`, `CSndLossList` and the mirrored sender CUDT glue
+//!   ([`sender_model`]). This covers buffer state, ACK/NAK/retransmission and
+//!   split TLPKTDROP expiry (`Expire`/`DropReqSubmitted`/`RetireDrops`), not
+//!   CUDT worker threads, pacing/RTO timers or crypto. TLPKTDROP's relative
+//!   flow-window credit and its interaction with Lite/Full ACKs (including an
+//!   ACK before DROPREQ submission/retirement) match libsrt's
+//!   `min(m_iFlowWindowSize, cwnd)` accounting, with stale ACKs below the
+//!   virtual physical front ignored. Tombstone DROPREQ outcomes are
+//!   deterministic-tested for full message ranges, with the fragmented
+//!   subrange divergence and incremental-vs-all-or-none invalid-tail NAK
+//!   divergence documented and pinned, with libsrt prefix DROPREQ ranges
+//!   exposed in the rejected NAK outcome.
+//! - handshake: HSv4/HSv5 [`HandshakePacket`](srt_proto::handshake::HandshakePacket)
+//!   encode/decode and extensions against libsrt `CHandShake` and
+//!   `SrtExtractHandshakeExtensions` ([`handshake_model`]). Peer address family
+//!   is explicit on the shim load path because the CIF has no family tag;
+//!   srt-proto's standalone wire decoder retains its bit heuristic for the
+//!   ambiguous low-96-zero IPv6 pattern. This is wire/field shape coverage,
+//!   not full CUDT negotiation state transitions.
 //!
-//! Without `LIBSRT_SRC` no native code is built: [`libsrt_receiver`] returns
-//! `None` and the tests report that they were skipped.
+//! Without `LIBSRT_SRC` no native code is built: the libsrt constructors and
+//! comparison entry points return `None` and tests report that they were
+//! skipped.
 
+pub mod handshake_model;
 pub mod model;
 pub mod scenario;
+pub mod sender_model;
 mod srt_rs;
+mod srt_rs_sender;
 
 #[cfg(libsrt_oracle)]
 mod libsrt;
+#[cfg(libsrt_oracle)]
+mod libsrt_handshake;
+#[cfg(libsrt_oracle)]
+mod libsrt_sender;
 
 use std::fmt;
 
+pub use handshake_model::{
+    HandshakeDivergence, HandshakeFields, ParsedExtension, ParsedExtensions, compare_handshake,
+    libsrt_handshake_valid, libsrt_load_handshake, libsrt_parse_extensions, libsrt_store_handshake,
+};
 pub use model::{Admission, Delivered, Packet, Profile, Receiver, SeqRange, Snapshot};
+pub use sender_model::{
+    NakOutcome, Position, Sender, SenderAction, SenderDivergence, SenderExpiry, SenderProfile,
+    SenderSnapshot, SenderStepOutcome, SenderTrace, SentPacket, run_sender, run_sender_fresh,
+};
 pub use srt_rs::SrtRsReceiver;
+pub use srt_rs_sender::SrtRsSender;
 
 /// Set to `1` to make a missing oracle a test failure instead of a skip
 /// (the dedicated CI job does).
@@ -31,6 +68,20 @@ pub fn libsrt_receiver(profile: Profile) -> Option<Box<dyn Receiver>> {
     #[cfg(libsrt_oracle)]
     {
         Some(Box::new(libsrt::LibsrtReceiver::new(profile)))
+    }
+    #[cfg(not(libsrt_oracle))]
+    {
+        let _ = profile;
+        None
+    }
+}
+
+/// libsrt's sender for `profile`, if this build compiled the oracle.
+#[must_use]
+pub fn libsrt_sender(profile: SenderProfile) -> Option<Box<dyn Sender>> {
+    #[cfg(libsrt_oracle)]
+    {
+        Some(Box::new(libsrt_sender::LibsrtSender::new(profile)))
     }
     #[cfg(not(libsrt_oracle))]
     {

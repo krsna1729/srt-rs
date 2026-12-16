@@ -92,10 +92,16 @@ fuzz_target!(|data: &[u8]| {
             2 => {
                 let span = sender.retained_span();
                 let distance = first.wrapping_sub(oldest_unacked) & SEQUENCE_MASK;
+                // TLPKTDROP keeps tombstones as a contiguous prefix above
+                // `oldest_unacked`; ACKs below that virtual physical front are
+                // stale and retire nothing (libsrt's fake-ACK gating).
+                let physical_front =
+                    oldest_unacked.wrapping_add(tombstones.len() as u32) & SEQUENCE_MASK;
+                let ack_is_current = !behind(first, physical_front);
                 sender.handle_ack(first);
                 // Only an ACK the sender actually acted on retires anything:
                 // the same rule its own `discard_acked` applies.
-                if distance != 0 && distance <= span {
+                if ack_is_current && distance != 0 && distance <= span {
                     oldest_unacked = first;
                     tombstones.retain(|&sequence| !behind(sequence, first));
                     pushed.retain(|&sequence| !behind(sequence, first));

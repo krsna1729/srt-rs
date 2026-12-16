@@ -1,9 +1,6 @@
 name: Bench nightly
 
 on:
-  schedule:
-    # 05:00 UTC daily.
-    - cron: "0 5 * * *"
   workflow_dispatch:
 
 permissions:
@@ -50,8 +47,9 @@ jobs:
       # cc=2 for bonded, tokio-demux-aes256 at cc=1 for unbonded), kept
       # out of CI-gating because they don't reliably finish within the
       # default 8s window on shared runners -- but still worth exercising
-      # daily. --secs raised well past their connection count (bottleneck
-      # is sequential/near-sequential ramp-up time, not compute) so this
+      # when manually dispatched. --secs raised well past their connection
+      # count (bottleneck is sequential/near-sequential ramp-up time, not
+      # compute) so this
       # run measures whether they complete at all, not how fast.
       - name: Run sequential-ramp perf-sentinel plans (raised duration)
         run: |
@@ -68,8 +66,8 @@ jobs:
             echo "::endgroup::"
           done
       # The charted trend: docs/plans/throughput-trend.plan, a fixed 48-cell
-      # subset of the sweep below sized to finish every night (about 30-45
-      # minutes). It has no time box: a chart point is always the same cells
+      # subset of the sweep below sized to finish in one manually dispatched
+      # run (about 30-45 minutes). It has no time box: a chart point is always the same cells
       # measured to completion, and any non-zero status fails the job.
       - name: Run throughput-trend.plan (charted)
         id: trend

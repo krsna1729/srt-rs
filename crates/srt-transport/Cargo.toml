@@ -47,6 +47,9 @@ proptest = "1.11"
 srt_proto = { package = "srt-proto", path = "../srt-protocol", features = ["test-support"] }
 
 [[example]]
+name = "portable_tables"
+
+[[example]]
 name = "mio_owner_echo"
 required-features = ["mio"]
 

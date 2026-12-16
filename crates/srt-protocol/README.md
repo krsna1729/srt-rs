@@ -250,6 +250,11 @@ Packets carry what libsrt 1.5.7 emits:
   configured with one refuses callers with `SRT_REJ_CONGESTION`. Received
   handshakes with an empty SID, or an empty or over-16-byte congestion
   block, fail to decode, as libsrt refuses them.
+- `"file"` is accepted as a congestion-control name for wire compatibility
+  with libsrt's File API: it advertises STREAM mode and omits the
+  TSBPD/TLPKTDROP flags. This crate does not implement FileCC or a
+  byte-stream/file-transfer API; `send`/`send_message` remain
+  message-oriented. Use the live mode for supported streaming.
 - An outbound GROUP extension must carry an `SRTGROUP_MASK` ID and a group
   type libsrt defines (undefined, broadcast, backup):
   `GroupExtensionData::is_valid_for_libsrt`. `connect`,

@@ -500,6 +500,51 @@ impl RangeBitset {
     }
 }
 
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    const CAPACITY: usize = 128;
+
+    /// Fixed 128-bit range-update trace: set `[1, 65)`, clear `[32, 50)`,
+    /// clear `[1, 65)`, then set `[0, 128)`. The returned change count and
+    /// population are checked after each update; concrete next-set/next-clear
+    /// queries are checked on the populated, cleared, and full states; final
+    /// membership is checked for every position via a symbolic probe. The
+    /// cover requires the full state.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn range_assignments_match_membership_population_and_searches() {
+        let mut bits = RangeBitset::new(CAPACITY);
+        assert_eq!(bits.capacity(), CAPACITY);
+        assert_eq!(bits.len(), 0);
+
+        assert_eq!(bits.assign(1, 65, true), 64);
+        assert_eq!(bits.assign(32, 50, false), 18);
+        assert_eq!(bits.len(), 46);
+
+        let probe: usize = kani::any();
+        kani::assume(probe < CAPACITY);
+        let expected = (1..32).contains(&probe) || (50..65).contains(&probe);
+        assert_eq!(bits.get(probe), expected);
+
+        assert_eq!(bits.next_one(0, CAPACITY), Some(1));
+        assert_eq!(bits.next_one(32, CAPACITY), Some(50));
+        assert_eq!(bits.next_one(65, CAPACITY), None);
+        assert_eq!(bits.next_zero(0, CAPACITY), Some(0));
+        assert_eq!(bits.next_zero(1, CAPACITY), Some(32));
+        assert_eq!(bits.next_zero(50, CAPACITY), Some(65));
+
+        assert_eq!(bits.assign(1, 65, false), 46);
+        assert_eq!(bits.len(), 0);
+        assert_eq!(bits.next_one(0, CAPACITY), None);
+        assert_eq!(bits.assign(0, CAPACITY, true), 128);
+        assert_eq!(bits.len(), 128);
+        assert_eq!(bits.next_zero(0, CAPACITY), None);
+        kani::cover!(bits.len() == 128, "the bitset can become completely full");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

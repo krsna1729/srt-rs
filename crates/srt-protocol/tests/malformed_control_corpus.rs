@@ -294,10 +294,17 @@ fn malformed_control_corpus_classes_replay_with_semantic_assertions() {
                             after.total_sent, before_sender.total_sent,
                             "{name}: accepted stale ACK changed total sent"
                         );
+                        // libsrt initializes m_iSndLastFullAck to the ISN and
+                        // ignores a Full ACK whose cumulative position has not
+                        // advanced past it (seqoff <= 0), so a duplicate ACK
+                        // at the initial sequence carries no new RTT feedback.
                         assert_eq!(
-                            after.peer_rtt_micros,
-                            Some(1_000),
-                            "{name}: accepted duplicate ACK carries RTT feedback"
+                            after.peer_rtt_micros, None,
+                            "{name}: repeated initial ACK must not carry RTT feedback"
+                        );
+                        assert_eq!(
+                            after.peer_rtt_variance_micros, None,
+                            "{name}: repeated initial ACK must not carry RTT variance"
                         );
                     }
                     Err(error) => {
@@ -622,8 +629,10 @@ fn invalid_ack_cannot_retire_unsent_or_unacknowledgeable_data() {
                 let after = caller.sender_stats().expect("sender stats");
                 assert_eq!(after.packets_in_buffer, before.packets_in_buffer);
                 assert_eq!(after.total_sent, before.total_sent);
-                assert_eq!(after.peer_rtt_micros, Some(1_000));
-                assert_eq!(after.peer_rtt_variance_micros, Some(100));
+                // Repeated/non-advancing Full ACK at the ISN: no feedback
+                // processing (libsrt m_iSndLastFullAck starts at the ISN).
+                assert_eq!(after.peer_rtt_micros, None);
+                assert_eq!(after.peer_rtt_variance_micros, None);
             }
             Err(error) => {
                 assert_eq!(error.kind, ErrorKind::InvalidData, "{name}");

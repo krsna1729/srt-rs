@@ -171,6 +171,7 @@ const RX_KEYS: &[&str] = &[
 /// value.
 const RX_DIAG_KEYS: &[&str] = &[
     "diag_conns",
+    "diag_expected_ticks",
     "diag_fences_seen",
     "diag_data_at_fence",
     "diag_missing_at_fence",
@@ -1031,6 +1032,17 @@ mod tests {
     /// This exercises the mechanism (drop kills and reaps whatever it owns)
     /// rather than trying to provoke a production failure: if `Drop` did not
     /// kill, the children below would still be alive when the assertion runs.
+    #[test]
+    fn scaling_schema_includes_diagnostic_expected_ticks() {
+        let columns = column_names();
+        assert!(
+            columns
+                .iter()
+                .any(|column| column == "rx_diag_expected_ticks"),
+            "scaling TSV must retain the receiver's expected diagnostic tick count"
+        );
+    }
+
     #[test]
     fn children_guard_kills_and_reaps_every_child() {
         let mut receivers: Vec<Child> = Vec::new();

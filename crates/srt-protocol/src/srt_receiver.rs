@@ -3043,6 +3043,39 @@ pub struct ReceiverStats {
     pub tsbpd_delay_micros: u64,
 }
 
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    const WINDOW: u32 = 64;
+    const BASE: u32 = SEQUENCE_MASK - 2;
+
+    fn sequence(offset: u32) -> u32 {
+        BASE.wrapping_add(offset) & SEQUENCE_MASK
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn loss_bitmap_tracks_circular_membership_across_sequence_wrap() {
+        let mut losses = LossBitmap::new(BASE, WINDOW);
+        assert_eq!(losses.insert_range(sequence(0), 8), 8);
+        assert_eq!(losses.len(), 8);
+
+        assert!(losses.remove(sequence(2)));
+        assert!(!losses.remove(sequence(2)));
+        assert_eq!(losses.len(), 7);
+
+        let probe: u32 = kani::any();
+        kani::assume(probe < WINDOW);
+        let expected = probe < 8 && probe != 2;
+        assert_eq!(losses.contains(sequence(probe)), expected);
+        kani::cover!(
+            losses.contains(sequence(3)),
+            "a loss range can span the 31-bit sequence wrap"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

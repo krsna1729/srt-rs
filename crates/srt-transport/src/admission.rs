@@ -116,6 +116,14 @@ pub struct AdmissionPeer {
 }
 
 impl AdmissionPeer {
+    /// Stable logical identity of this physical peer, for bench-side
+    /// per-peer accounting keyed on the same identity admission events use.
+    #[cfg(any(test, feature = "bench-internals"))]
+    #[must_use]
+    pub fn logical_peer_id(&self) -> LogicalPeerId {
+        self.logical_peer
+    }
+
     /// Apply one protocol event to this peer's bookkeeping. Returns
     /// `true` exactly once per peer: on the event that is its first-ever
     /// `Connected`, which is the caller's cue to arm `stream_deadline` and
@@ -1166,6 +1174,15 @@ pub struct PeerTable {
     /// so the Owner can close a promoted session's connected socket without
     /// scanning. An address another live peer still holds is not freed.
     freed_addresses: Vec<std::net::SocketAddr>,
+    /// Logical peers removed internally (idle/half-open retirement, rejected
+    /// admission, or explicit retire) for bench diagnostic-map cleanup.
+    ///
+    /// Compiled only for bench consumers and drained on every runtime loop
+    /// iteration, so listener-side diagnostic state cannot accumulate for
+    /// peers whose row will never be produced. Production tables carry no
+    /// extra field or bookkeeping.
+    #[cfg(feature = "bench-internals")]
+    retired_logical_peers_for_bench: Vec<LogicalPeerId>,
 }
 /// The bond-group affinity a peer's handshake claims, if any; the same
 /// identity `adopt_bonded_peer` groups legs by.
@@ -1343,7 +1360,28 @@ impl PeerTable {
             pending_promotions: Vec::new(),
             released_slots: Vec::new(),
             freed_addresses: Vec::new(),
+            #[cfg(feature = "bench-internals")]
+            retired_logical_peers_for_bench: Vec::new(),
         }
+    }
+
+    /// Record a logical peer that left the table so bench diagnostics can
+    /// drop any per-peer state that will never reach a stats row.
+    #[cfg(feature = "bench-internals")]
+    fn trace_retired_logical(&mut self, logical_peer: LogicalPeerId) {
+        self.retired_logical_peers_for_bench.push(logical_peer);
+    }
+
+    #[cfg(not(feature = "bench-internals"))]
+    #[inline]
+    fn trace_retired_logical(&mut self, _logical_peer: LogicalPeerId) {}
+
+    /// Drain logical peers removed since the previous call. Bench listeners
+    /// invoke this at loop cadence (and before final collection) to prune
+    /// per-peer diagnostic state that has no remaining stats row.
+    #[cfg(feature = "bench-internals")]
+    pub fn take_retired_logical_peers_for_bench(&mut self) -> Vec<LogicalPeerId> {
+        std::mem::take(&mut self.retired_logical_peers_for_bench)
     }
 
     // Built only by `owner_layout::listener_table`, which every Linux build compiles.
@@ -2604,7 +2642,9 @@ impl PeerTable {
             // This physical leg was briefly a direct peer only while its
             // handshake completed. The existing group's handle remains the
             // sole application-visible logical identity.
-            self.logical_peers.remove(&logical_peer);
+            if self.logical_peers.remove(&logical_peer).is_some() {
+                self.trace_retired_logical(logical_peer);
+            }
         }
 
         let entry = self
@@ -4499,10 +4539,27 @@ impl PeerTable {
         stream_len: Duration,
         newly_connected: &mut Vec<NewlyConnectedPeer>,
     ) {
+        self.drain_events_observed(stream_len, newly_connected, |_| {});
+    }
+
+    /// [`Self::drain_events`] with an observer for every drained
+    /// [`AdmissionEvent`], so a benchmark can classify each delivered payload
+    /// against its own logical peer without the transport knowing about
+    /// benchmark diagnostics.
+    #[cfg(any(test, feature = "bench-internals"))]
+    pub fn drain_events_observed(
+        &mut self,
+        stream_len: Duration,
+        newly_connected: &mut Vec<NewlyConnectedPeer>,
+        mut observe: impl FnMut(&AdmissionEvent),
+    ) {
         newly_connected.clear();
         let mut events = Vec::new();
         self.poll_events(&mut events);
         let deadline = Instant::now() + stream_len;
+        for admission_event in &events {
+            observe(admission_event);
+        }
         for admission_event in events {
             let peer = admission_event.representative_peer;
             let connected = matches!(&admission_event.event, ConnectionEvent::Connected);
@@ -4558,6 +4615,18 @@ impl PeerTable {
                 });
             }
         }
+    }
+
+    /// Bench-side reverse lookup from a bonded group's logical key to the
+    /// [`LogicalPeerId`] its events carry, so collected rows can be matched to
+    /// per-peer diagnostic state.
+    #[cfg(feature = "bench-internals")]
+    #[must_use]
+    pub fn logical_peer_id_for_group_key(
+        &self,
+        key: &srt_lifecycle::LogicalGroupKey,
+    ) -> Option<LogicalPeerId> {
+        self.groups.get(key).map(|group| group.logical_peer)
     }
 
     /// Return the steady-state view for either an ordinary connection or an
@@ -4784,6 +4853,9 @@ impl PeerTable {
             let routed = entry.conn.peer_group_extension().is_some();
             self.note_slot_freed(slot_idx, peer.address, routed);
         }
+        if !relocating {
+            self.trace_retired_logical(entry.logical_peer);
+        }
         self.logical_peers.remove(&entry.logical_peer);
         if entry.admission_established {
             self.established_peers = self.established_peers.saturating_sub(1);
@@ -4802,6 +4874,7 @@ impl PeerTable {
 
     fn detach_group(&mut self, key: srt_lifecycle::LogicalGroupKey) -> Option<InboundGroup> {
         let group = self.groups.remove(&key)?;
+        self.trace_retired_logical(group.logical_peer);
         self.logical_peers.remove(&group.logical_peer);
         let token = GroupReadyKey {
             key,
@@ -7702,6 +7775,89 @@ pub(crate) mod tests {
             table.get_peer(&physical).expect("peer entry").data_events,
             1,
             "one DataReceived event must count as exactly one data_events increment"
+        );
+    }
+
+    /// The observer seam used by benchmark diagnostics sees the delivered
+    /// application payload together with the logical identity its per-peer
+    /// state is keyed on, and `AdmissionPeer::logical_peer_id` agrees.
+    #[test]
+    fn drain_events_observed_exposes_payload_and_logical_id() {
+        let peer = "127.0.0.1:11043".parse().expect("address");
+        let options = AdmissionOptions::basic(0x7777, 20, false);
+        let telemetry = IngressTelemetry::new();
+        let mut table = PeerTable::new();
+
+        let (mut caller, conclusion) =
+            admit_up_to_conclusion(&mut table, peer, 0x8888, &options, &telemetry);
+        admit_conclusion(
+            &mut table,
+            peer,
+            &mut caller,
+            &conclusion,
+            &options,
+            &telemetry,
+        );
+        let mut newly_connected = Vec::new();
+        table.drain_events_observed(Duration::from_secs(30), &mut newly_connected, |_| {});
+
+        caller
+            .send(b"observed-payload", Timestamp::from_micros(4))
+            .expect("caller sends");
+        let data_packet = next_packet(&mut caller);
+        assert_eq!(
+            table.admit(
+                peer,
+                &data_packet,
+                Timestamp::from_micros(5),
+                &options,
+                0,
+                1,
+                &telemetry,
+            ),
+            Admit::Fed
+        );
+        let mut outbound = Vec::new();
+        table.poll_outbound(Timestamp::from_micros(125_000), &mut outbound);
+
+        let mut observed = Vec::new();
+        table.drain_events_observed(Duration::from_secs(30), &mut newly_connected, |event| {
+            if let ConnectionEvent::DataReceived { payload, .. } = &event.event {
+                observed.push((event.logical_peer, payload.clone()));
+            }
+        });
+        assert_eq!(observed.len(), 1, "one delivered payload observed");
+        let (logical_peer, payload) = &observed[0];
+        assert!(payload.eq(&b"observed-payload"[..]));
+        let physical = table.physical_for_address(peer).expect("peer admitted");
+        assert_eq!(
+            table
+                .get_peer(&physical)
+                .expect("peer entry")
+                .logical_peer_id(),
+            *logical_peer,
+            "peer id accessor must match the event identity"
+        );
+    }
+
+    /// Bench listeners prune per-peer diagnostic state through this trace when
+    /// a peer retires internally rather than through a promotion handoff.
+    #[cfg(feature = "bench-internals")]
+    #[test]
+    fn retiring_a_peer_reports_its_logical_id_for_bench_cleanup() {
+        let peer = "127.0.0.1:11043".parse().expect("address");
+        let options = AdmissionOptions::basic(0x7777, 20, false);
+        let telemetry = IngressTelemetry::new();
+        let mut table = PeerTable::new();
+        let _caller = established_at(&mut table, peer, 0x8889, &options, &telemetry);
+        let physical = table.physical_for_address(peer).expect("peer admitted");
+        let logical = table.get_peer(&physical).expect("peer entry").logical_peer;
+        assert!(table.take_retired_logical_peers_for_bench().is_empty());
+        drop(table.remove(logical).expect("retire the peer"));
+        assert_eq!(table.take_retired_logical_peers_for_bench(), vec![logical]);
+        assert!(
+            table.take_retired_logical_peers_for_bench().is_empty(),
+            "the bench trace drains once per runtime loop"
         );
     }
 

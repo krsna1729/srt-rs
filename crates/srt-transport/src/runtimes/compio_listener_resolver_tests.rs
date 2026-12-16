@@ -401,7 +401,7 @@ fn per_streamid_crypto_and_latency_apply_through_owner_rx() {
             200,
         )
         .await;
-        let b_up = b_up.expect("stream b connects with its credential");
+        let _b_up = b_up.expect("stream b connects with its credential");
 
         // Latency: the negotiated TSBPD delay is the max of caller (20 ms) and
         // the resolved policy, so a=400 ms and b=60 ms hold data differently.
@@ -409,7 +409,10 @@ fn per_streamid_crypto_and_latency_apply_through_owner_rx() {
         let a_arrived = deliver(&mut listener, &mut a, &a_id, a_sent, b"payload-a")
             .await
             .expect("a payload arrives");
-        let b_sent = b_up + 10_000;
+        // The synthetic clock must keep moving forward: stream a's delivery
+        // advanced the shared listener past b's own connect time, so start
+        // b's send after that observation rather than rewinding the listener.
+        let b_sent = a_arrived + 10_000;
         let b_arrived = deliver(&mut listener, &mut b, &b_id, b_sent, b"payload-b")
             .await
             .expect("b payload arrives");

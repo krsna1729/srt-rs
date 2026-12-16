@@ -263,6 +263,94 @@ impl SenderRto {
     }
 }
 
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// For any peer-reported RTT sample, the base timeout stays positive and
+    /// within the ceiling; consecutive expiries back off monotonically and
+    /// cap after the sixth shift; `start` resets accumulated backoffs and
+    /// `stop` disarms while clearing backoff state.
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn timeouts_stay_bounded_and_backoff_caps() {
+        let reported: Option<(u32, u32)> = kani::any();
+        let base = SenderRto::base_timeout_micros(reported);
+        assert!(base > 0 && base <= MAX_RTO_MICROS);
+
+        let mut rto = SenderRto::new();
+        assert!(!rto.is_armed());
+        assert_eq!(rto.backoffs(), 0);
+        assert_eq!(rto.timeout_micros(base), base);
+
+        assert_eq!(rto.start(base), base);
+        assert!(rto.is_armed());
+        assert_eq!(rto.backoffs(), 0);
+
+        let mut previous = base;
+        let mut capped = 0;
+        for step in 1..=8u32 {
+            let timeout = rto.expire(base);
+            assert_eq!(rto.backoffs(), step);
+            assert!(rto.is_armed());
+            assert!(timeout >= previous && timeout <= MAX_RTO_MICROS);
+            if step == 6 {
+                capped = timeout;
+            } else if step > 6 {
+                assert_eq!(timeout, capped);
+            }
+            previous = timeout;
+        }
+        assert_eq!(previous, capped);
+        assert_eq!(rto.rearm(base), previous);
+        assert_eq!(rto.backoffs(), 8);
+        assert_eq!(rto.start(base), base);
+        assert!(rto.is_armed());
+        assert_eq!(rto.backoffs(), 0);
+        let restarted = rto.expire(base);
+        assert_eq!(rto.backoffs(), 1);
+        assert!(restarted >= base && restarted <= MAX_RTO_MICROS);
+        rto.stop();
+        assert!(!rto.is_armed());
+        assert_eq!(rto.backoffs(), 0);
+        assert_eq!(rto.probe_pending(), None);
+        assert_eq!(rto.timeout_micros(base), base);
+    }
+
+    /// A pending probe is cleared only by confirmation of its own sequence;
+    /// rearm preserves the pending marker, and stop clears it.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn pending_probe_is_owned_by_its_sequence() {
+        let pending: u32 = kani::any();
+        let submitted: u32 = kani::any();
+        let mut rto = SenderRto::new();
+        rto.start(320_000);
+        rto.expire(320_000);
+        rto.set_probe_pending(pending);
+        assert_eq!(rto.probe_pending(), Some(pending));
+
+        let cleared = rto.confirm_probe_submitted(submitted);
+        assert_eq!(cleared, submitted == pending);
+        assert_eq!(
+            rto.probe_pending(),
+            if submitted == pending {
+                None
+            } else {
+                Some(pending)
+            }
+        );
+
+        rto.set_probe_pending(pending);
+        assert_eq!(rto.rearm(320_000), rto.timeout_micros(320_000));
+        assert_eq!(rto.probe_pending(), Some(pending));
+        rto.stop();
+        assert!(!rto.is_armed());
+        assert_eq!(rto.backoffs(), 0);
+        assert_eq!(rto.probe_pending(), None);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

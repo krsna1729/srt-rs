@@ -840,6 +840,12 @@ pub struct SrtConnection {
     /// Cumulative evidence from this leg's validated wire ACKs, never from
     /// sender reconciliation or group sequence alignment.
     validated_peer_ack: Option<u32>,
+    /// libsrt `m_iSndLastFullAck`: newest cumulative position whose
+    /// Full/Small ACK feedback (RTT/RTTVar/rate) has been processed. Tracked
+    /// separately from [`SenderBuffer`]'s flow-window/physical-front gate
+    /// because TLPKTDROP's fake ACK advances the send buffer but not this
+    /// counter (`core.cpp:8843-8861`).
+    last_full_ack: u32,
 
     /// Encryption context.
     /// Boxed: only encrypted sessions pay the context and expanded key
@@ -990,6 +996,14 @@ pub struct SrtConnection {
     /// ([`Self::install_wire_checker`]); absent from production builds.
     #[cfg(any(test, feature = "test-support"))]
     wire_checker: Option<Box<crate::test_support::wire_checker::WireChecker>>,
+}
+
+/// Parsed Full/Small ACK feedback fields.
+struct AckFeedback {
+    rtt_micros: u32,
+    rtt_variance_micros: u32,
+    available_buffer_packets: u32,
+    rate_feedback: Option<PeerRateFeedback>,
 }
 
 /// Observable connection work a timer callback can produce.
@@ -1517,6 +1531,7 @@ impl SrtConnection {
             initial_seq,
             peer_initial_seq: None,
             validated_peer_ack: None,
+            last_full_ack: initial_seq,
             crypto: None,
             km_control: None,
             sender: None,
@@ -1588,6 +1603,7 @@ impl SrtConnection {
             initial_seq,
             peer_initial_seq: None,
             validated_peer_ack: None,
+            last_full_ack: initial_seq,
             crypto: None,
             km_control: None,
             sender: None,
@@ -2031,6 +2047,7 @@ impl SrtConnection {
     fn init_buffers(&mut self, now: Timestamp, peer_initial_seq: u32, tsbpd_time_base: i64) {
         self.peer_initial_seq = Some(peer_initial_seq & 0x7FFF_FFFF);
         self.validated_peer_ack = None;
+        self.last_full_ack = self.initial_seq & 0x7FFF_FFFF;
         let negotiated_window = self.negotiated_flow_window();
         let mut sender = SenderBuffer::new_with_encryption_overhead(
             self.initial_seq,
@@ -3315,6 +3332,7 @@ impl SrtConnection {
             // ring; a previously used position cannot be sent again.
             crypto.skip_tx_sequences(sequence_number.wrapping_sub(previous) & 0x7FFF_FFFF);
         }
+        self.last_full_ack = sequence_number & 0x7FFF_FFFF;
         #[cfg(any(test, feature = "test-support"))]
         if let Some(checker) = self.wire_checker.as_deref_mut() {
             checker.note_send_sequence_override(sequence_number);
@@ -5068,13 +5086,19 @@ impl SrtConnection {
         if let Some(ref mut sender) = self.sender {
             let before = sender.packets_in_buffer();
             let oldest_before = sender.oldest_unacked_sequence();
+            // libsrt's sndDropTooLate advances its virtual m_iSndLastAck past
+            // pending TLPKTDROP tombstones immediately. Use that physical
+            // front, not the still-retained logical oldest_unacked, for both
+            // ACK staleness inside handle_ack and the Full/Small advertisement
+            // gate below.
+            let physical_before = sender.physical_front_sequence();
             sender.handle_ack(ack_seq);
             ack_progressed = sender.oldest_unacked_sequence() != oldest_before;
             // A stale or duplicate ACK carries an old cumulative position.
             // It must not move the advertised receive window: doing so would
             // reopen a window the peer has already closed (libsrt keeps this
             // behind `CSeqNo::seqcmp(ackdata_seqno, m_iSndLastAck) >= 0`).
-            ack_is_current = !sequence_less_than(ack_seq, oldest_before);
+            ack_is_current = !sequence_less_than(ack_seq, physical_before);
             let after = sender.packets_in_buffer();
             tracing::debug!("sender buffer: {} -> {} packets", before, after);
         }
@@ -5087,55 +5111,20 @@ impl SrtConnection {
         // RTT, RTTVar, and the advertised receive-buffer size are present in
         // every non-Light ACK size this crate accepts: 16 (Small), 24, 28
         // (Full), and 32 bytes. The pinned Haivision reference
-        // (`CUDT::processCtrlAck`, `core.cpp`) folds a Small ACK's RTT into
-        // its own estimator exactly the same way, so gating this on the
-        // draft's 28-byte Full ACK alone would silently starve the RTO
-        // estimator whenever a peer (or a future local encoder) uses the
-        // Small form. Applying the window update only when the ACK is
-        // current is what stops the stale-credit overrun: the window is an
-        // absolute boundary (`ack_seq + free`), so the flight this ACK
-        // acknowledges consumes credit rather than restoring it.
-        if pkt.control_info.len() >= 16
-            && ack_is_current
-            && let Some(sender) = self.sender.as_mut()
-        {
-            let mut feedback = &pkt.control_info[4..16];
-            let rtt_micros = crate::buf::read_u32(&mut feedback)?;
-            let rtt_variance_micros = crate::buf::read_u32(&mut feedback)?;
-            let available_buffer_packets = crate::buf::read_u32(&mut feedback)?;
-            sender.set_peer_window(ack_seq, available_buffer_packets);
-            // Packet rate / link capacity (24+ bytes) and the legacy
-            // receiving byte rate (28+ bytes) are a rate section this ACK
-            // either carries in full or not at all -- a 16-byte Small ACK
-            // has none, and `record_peer_feedback` preserves whatever rate
-            // snapshot is already on file rather than zeroing it; a 24-byte
-            // ACK replaces the snapshot but has no byte-rate field to give
-            // it, represented honestly as `None` rather than a fabricated
-            // zero.
-            let rate_feedback = if pkt.control_info.len() >= 24 {
-                let mut rates = &pkt.control_info[16..24];
-                let receiving_rate_packets_per_second = crate::buf::read_u32(&mut rates)?;
-                let link_capacity_packets_per_second = crate::buf::read_u32(&mut rates)?;
-                let receiving_rate_bytes_per_second = if pkt.control_info.len() >= 28 {
-                    Some(crate::buf::read_u32(&mut &pkt.control_info[24..28])?)
-                } else {
-                    None
-                };
-                Some(PeerRateFeedback {
-                    receiving_rate_packets_per_second,
-                    link_capacity_packets_per_second,
-                    receiving_rate_bytes_per_second,
-                })
-            } else {
-                None
-            };
-            sender.record_peer_feedback(
-                rtt_micros,
-                rtt_variance_micros,
-                available_buffer_packets,
-                rate_feedback,
-            );
-        }
+        // (`CUDT::processCtrlAck`, `core.cpp:8759-8763,8821-8834,8851-8930`)
+        // gates these fields by two independent sequence states:
+        //   * the advertised window (`set_peer_window`) uses `m_iSndLastAck`,
+        //     which sndDropTooLate advances to the virtual physical front
+        //     (our `ack_is_current`);
+        //   * RTT/RTTVar/rate feedback uses `m_iSndLastFullAck`, which
+        //     sndDropTooLate does NOT advance. A first Full/Small ACK below
+        //     the physical front therefore still feeds RTT/rate telemetry
+        //     and the RTO estimator once, while its advertisement is ignored.
+        // Repeated or older Full ACKs (`seqoff(last_full_ack, ack) <= 0`) do
+        // not reprocess feedback.
+        // Feedback uses `m_iSndLastFullAck` independently of the physical
+        // front advertisement gate above (see `apply_ack_feedback`).
+        self.apply_ack_feedback(&pkt, ack_seq, ack_is_current)?;
 
         // ACKACK acknowledges receipt of any ACK that named an ACK number.
         // The draft's Full ACK (28 bytes) always does; the pinned Haivision
@@ -5160,6 +5149,93 @@ impl SrtConnection {
         }
 
         Ok(())
+    }
+
+    /// RTT, RTTVar, and the advertised receive-buffer size are present in
+    /// every non-Light ACK size this crate accepts: 16 (Small), 24, 28
+    /// (Full), and 32 bytes. The pinned Haivision reference
+    /// (`CUDT::processCtrlAck`, `core.cpp:8759-8763,8821-8834,8851-8930`)
+    /// gates these fields by two independent sequence states:
+    ///   * the advertised window (`set_peer_window`) uses `m_iSndLastAck`,
+    ///     which sndDropTooLate advances to the virtual physical front
+    ///     (our `ack_is_current`);
+    ///   * RTT/RTTVar/rate feedback uses `m_iSndLastFullAck`, which
+    ///     sndDropTooLate does NOT advance. A first Full/Small ACK below
+    ///     the physical front therefore still feeds RTT/rate telemetry
+    ///     and the RTO estimator once, while its advertisement is ignored.
+    ///
+    /// Repeated or older Full ACKs (`seqoff(last_full_ack, ack) <= 0`) do
+    /// not reprocess feedback.
+    fn apply_ack_feedback(
+        &mut self,
+        pkt: &ControlPacket,
+        ack_seq: u32,
+        ack_is_current: bool,
+    ) -> Result<(), Error> {
+        if self.sender.is_none() {
+            return Ok(());
+        }
+        let Some(feedback) = Self::parse_ack_feedback(&pkt.control_info)? else {
+            return Ok(());
+        };
+        let full_ack_advanced = sequence_less_than(self.last_full_ack, ack_seq);
+        if full_ack_advanced {
+            self.last_full_ack = ack_seq;
+        }
+        if let Some(sender) = self.sender.as_mut() {
+            if ack_is_current {
+                sender.set_peer_window(ack_seq, feedback.available_buffer_packets);
+            }
+            if full_ack_advanced {
+                sender.record_peer_feedback(
+                    feedback.rtt_micros,
+                    feedback.rtt_variance_micros,
+                    feedback.available_buffer_packets,
+                    feedback.rate_feedback,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_ack_feedback(control_info: &[u8]) -> Result<Option<AckFeedback>, Error> {
+        if control_info.len() < 16 {
+            return Ok(None);
+        }
+        let mut feedback = &control_info[4..16];
+        let rtt_micros = crate::buf::read_u32(&mut feedback)?;
+        let rtt_variance_micros = crate::buf::read_u32(&mut feedback)?;
+        let available_buffer_packets = crate::buf::read_u32(&mut feedback)?;
+        // Packet rate / link capacity (24+ bytes) and the legacy receiving
+        // byte rate (28+ bytes) are a rate section this ACK either carries in
+        // full or not at all -- a 16-byte Small ACK has none, and
+        // `record_peer_feedback` preserves whatever rate snapshot is already
+        // on file rather than zeroing it; a 24-byte ACK replaces the snapshot
+        // but has no byte-rate field to give it, represented honestly as
+        // `None` rather than a fabricated zero.
+        let rate_feedback = if control_info.len() >= 24 {
+            let mut rates = &control_info[16..24];
+            let receiving_rate_packets_per_second = crate::buf::read_u32(&mut rates)?;
+            let link_capacity_packets_per_second = crate::buf::read_u32(&mut rates)?;
+            let receiving_rate_bytes_per_second = if control_info.len() >= 28 {
+                Some(crate::buf::read_u32(&mut &control_info[24..28])?)
+            } else {
+                None
+            };
+            Some(PeerRateFeedback {
+                receiving_rate_packets_per_second,
+                link_capacity_packets_per_second,
+                receiving_rate_bytes_per_second,
+            })
+        } else {
+            None
+        };
+        Ok(Some(AckFeedback {
+            rtt_micros,
+            rtt_variance_micros,
+            available_buffer_packets,
+            rate_feedback,
+        }))
     }
 
     fn record_validated_peer_ack(&mut self, sequence: u32) {
@@ -8767,10 +8843,12 @@ mod tests {
     fn a_nak_storm_while_tx_is_blocked_queues_each_retransmission_once() {
         let (mut caller, first, last) = sent_unacknowledged(64, 100);
         let id = caller.socket_id();
-        // An RTT report of 1 us puts the hold-back at its 20 ms floor.
+        // An RTT report of 1 us puts the hold-back at its 20 ms floor. Name
+        // the first acknowledged position (first + 1): an ACK at the initial
+        // sequence is a repeated Full ACK under libsrt's m_iSndLastFullAck.
         caller
             .feed_recv_buf(
-                &ack_datagram_with_feedback(id, first, 1, &[1, 1, 64, 0, 0, 0]),
+                &ack_datagram_with_feedback(id, first.wrapping_add(1), 1, &[1, 1, 64, 0, 0, 0]),
                 Timestamp::from_micros(10_000),
             )
             .expect("a current ACK is accepted");
@@ -8784,8 +8862,9 @@ mod tests {
         assert_eq!(srtt, 1);
 
         // Reports every millisecond for 200 ms (ten hold-back intervals), TX
-        // blocked.
-        let nak = nak_datagram(id, &[first, last]);
+        // blocked. The ACK at first + 1 retired the first packet, leaving 63.
+        let unacked_first = first.wrapping_add(1);
+        let nak = nak_datagram(id, &[unacked_first, last]);
         let mut at = 20_000;
         for _ in 0..200 {
             at += 1_000;
@@ -8802,7 +8881,7 @@ mod tests {
             queued.len(),
             "each retransmission waits once"
         );
-        assert_eq!(queued.len(), 64);
+        assert_eq!(queued.len(), 63);
 
         drain_outputs(&mut caller);
         caller
@@ -9095,7 +9174,12 @@ mod tests {
         for number in 1..=200 {
             caller
                 .feed_recv_buf(
-                    &ack_datagram_with_feedback(id, first, number, &[1, 1, 64, 0, 0, 0]),
+                    &ack_datagram_with_feedback(
+                        id,
+                        first.wrapping_add(1),
+                        number,
+                        &[1, 1, 64, 0, 0, 0],
+                    ),
                     Timestamp::from_micros(10_000),
                 )
                 .expect("a duplicate ACK is accepted");
@@ -9109,14 +9193,19 @@ mod tests {
             .0;
         assert!(srtt <= 1, "estimate {srtt} us");
 
-        let nak = nak_datagram(id, &[first, last]);
+        let unacked_first = first.wrapping_add(1);
+        let nak = nak_datagram(id, &[unacked_first, last]);
         let mut at = 20_000;
         caller
             .feed_recv_buf(&nak, Timestamp::from_micros(at))
             .expect("a credible NAK is accepted");
         let burst = drain_retransmissions(&mut caller, &mut at);
-        assert_eq!(burst.len(), 64, "the first NAK repairs every loss");
-        let (first_copy, last_copy) = (burst[0].0, burst[63].0);
+        assert_eq!(
+            burst.len(),
+            63,
+            "the first NAK repairs every remaining loss"
+        );
+        let (first_copy, last_copy) = (burst[0].0, burst[62].0);
         for repeat in [last_copy + 10, last_copy + 10_000, first_copy + 19_999] {
             assert_eq!(
                 resent_after_nak(&mut caller, &nak, repeat),
@@ -9127,7 +9216,7 @@ mod tests {
         }
         assert_eq!(
             resent_after_nak(&mut caller, &nak, last_copy + 20_000).len(),
-            64,
+            63,
             "20 ms after the last copy, every loss re-sends"
         );
     }
@@ -9145,14 +9234,21 @@ mod tests {
         let id = caller.socket_id();
         caller
             .feed_recv_buf(
-                &ack_datagram_with_feedback(id, first, 1, &[1_000, 500, 64, 0, 0, 0]),
+                &ack_datagram_with_feedback(
+                    id,
+                    first.wrapping_add(1),
+                    1,
+                    &[1_000, 500, 64, 0, 0, 0],
+                ),
                 Timestamp::from_micros(10_000),
             )
             .expect("a current ACK is accepted");
         drain_outputs(&mut caller);
 
-        let nak = nak_datagram(id, &[first, first]);
-        assert_eq!(resent_after_nak(&mut caller, &nak, 20_000), [first]);
+        // first is acknowledged by the feedback ACK; exercise the next one.
+        let target = first.wrapping_add(1);
+        let nak = nak_datagram(id, &[target, target]);
+        assert_eq!(resent_after_nak(&mut caller, &nak, 20_000), [target]);
         assert_eq!(
             resent_after_nak(&mut caller, &nak, 30_000),
             Vec::<u32>::new(),
@@ -9160,7 +9256,7 @@ mod tests {
         );
         assert_eq!(
             resent_after_nak(&mut caller, &nak, 45_000),
-            [first],
+            [target],
             "the report after the lost retransmission re-sends it"
         );
     }
@@ -11443,14 +11539,26 @@ mod tests {
         let (mut caller, _listener) = connected_pair();
         let socket_id = caller.socket_id();
         let now = Timestamp::from_micros(1_000_000);
-        let ack_seq = caller.sender.as_ref().unwrap().oldest_unacked_sequence();
+        let first = caller.next_sequence_number().expect("connected sender");
+        for _ in 0..4 {
+            caller
+                .send(b"feedback probe", now)
+                .expect("window admits probe data");
+        }
+        for _ in 0..4 {
+            drain_until_one_data_packet_submitted(&mut caller);
+        }
+        let ack_one = first.wrapping_add(1);
+        let ack_two = first.wrapping_add(2);
+        let ack_three = first.wrapping_add(3);
+        let ack_four = first.wrapping_add(4);
 
         // 1. A 28-byte ACK populates the complete rate snapshot.
         caller
             .feed_recv_buf(
                 &ack_datagram_with_feedback(
                     socket_id,
-                    ack_seq,
+                    ack_one,
                     1,
                     &[10_000, 500, 60, 1_000, 2_000, 1_500_000],
                 ),
@@ -11469,7 +11577,7 @@ mod tests {
         // 2. A later numbered 16-byte Small ACK updates RTT/window only.
         caller
             .feed_recv_buf(
-                &ack_datagram_with_feedback(socket_id, ack_seq, 2, &[20_000, 800, 70]),
+                &ack_datagram_with_feedback(socket_id, ack_two, 2, &[20_000, 800, 70]),
                 now,
             )
             .expect("a numbered 16-byte Small ACK is accepted");
@@ -11493,7 +11601,7 @@ mod tests {
             .feed_recv_buf(
                 &ack_datagram_with_feedback(
                     socket_id,
-                    ack_seq,
+                    ack_three,
                     3,
                     &[20_000, 800, 70, 4_000, 8_000],
                 ),
@@ -11516,7 +11624,7 @@ mod tests {
             .feed_recv_buf(
                 &ack_datagram_with_feedback(
                     socket_id,
-                    ack_seq,
+                    ack_four,
                     4,
                     &[20_000, 800, 70, 5_000, 9_000, 2_500_000],
                 ),
@@ -17399,6 +17507,167 @@ mod tests {
         assert_eq!(
             ack_timer_duration(outputs),
             Some(crate::receiver::ACK_INTERVAL_MICROS)
+        );
+    }
+
+    /// After TLPKTDROP tombstones the oldest message, libsrt's virtual
+    /// `m_iSndLastDataAck`/`m_iSndLastAck` has already moved past it. A
+    /// Full/Small ACK naming the pre-drop logical base is stale and must not
+    /// replace the advertised receive window.
+    #[test]
+    fn stale_full_ack_at_pre_drop_base_does_not_replace_window_after_expire() {
+        let (mut caller, _listener) = connected_pair();
+        let socket_id = caller.socket_id();
+        let first = caller.next_sequence_number().expect("connected sender");
+        caller
+            .send(b"older", Timestamp::from_micros(0))
+            .expect("accepted");
+        caller
+            .send(b"newer", Timestamp::from_micros(900_000))
+            .expect("accepted");
+
+        let expired = Timestamp::from_micros(1_000_001);
+        caller
+            .handle_timer(TimerId::Ack, expired)
+            .expect("ACK tick tombstones the older message");
+        let sender = caller.sender.as_ref().expect("sender");
+        assert_eq!(sender.oldest_unacked_sequence(), first);
+        assert_eq!(sender.physical_front_sequence(), first.wrapping_add(1));
+        let before_window = sender.remaining_window_packets();
+        let before_end = sender.peer_window_end();
+
+        caller
+            .feed_recv_buf(&ack_datagram(socket_id, first, Some(1)), expired)
+            .expect("stale Full ACK is accepted as input but ignored");
+        let sender = caller.sender.as_ref().expect("sender");
+        assert_eq!(sender.oldest_unacked_sequence(), first);
+        assert_eq!(sender.physical_front_sequence(), first.wrapping_add(1));
+        assert_eq!(sender.remaining_window_packets(), before_window);
+        assert_eq!(sender.peer_window_end(), before_end);
+    }
+
+    /// Pending TLPKTDROP tombstones move the virtual physical front to 2.
+    /// A Full/Small ACK at sequence 1 is stale for the advertised window
+    /// (libsrt's m_iSndLastAck is already 2), but its RTT/RTTVar/rate feedback
+    /// is separately gated on m_iSndLastFullAck (still 0). The first such ACK
+    /// must update feedback exactly once; duplicate, older, and then-current
+    /// ACKs must not double-process or regress it.
+    #[test]
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "one end-to-end gate scenario with assertions for every feedback phase"
+    )]
+    fn full_ack_below_pending_tombstones_updates_feedback_once_not_window() {
+        let (mut caller, _listener) = connected_pair();
+        let socket_id = caller.socket_id();
+        let first = caller.next_sequence_number().expect("connected sender");
+        let now = Timestamp::from_micros(0);
+        caller.send(b"older", now).expect("accepted");
+        caller.send(b"newer", now).expect("accepted");
+        drain_until_one_data_packet_submitted(&mut caller);
+        drain_until_one_data_packet_submitted(&mut caller);
+
+        let expired = Timestamp::from_micros(1_000_001);
+        caller
+            .handle_timer(TimerId::Ack, expired)
+            .expect("ACK tick tombstones both messages");
+        {
+            let sender = caller.sender.as_ref().expect("sender");
+            assert_eq!(sender.oldest_unacked_sequence(), first);
+            assert_eq!(sender.physical_front_sequence(), first.wrapping_add(2));
+        }
+        let before_window = caller.sender.as_ref().unwrap().remaining_window_packets();
+        let before_end = caller.sender.as_ref().unwrap().peer_window_end();
+
+        let ack_one = first.wrapping_add(1);
+        caller
+            .feed_recv_buf(
+                &ack_datagram_with_feedback(
+                    socket_id,
+                    ack_one,
+                    1,
+                    &[12_345, 678, 60, 1_000, 2_000, 1_250_000],
+                ),
+                expired,
+            )
+            .expect("stale Full ACK is accepted for feedback");
+
+        let sender = caller.sender.as_ref().expect("sender");
+        assert_eq!(sender.oldest_unacked_sequence(), first);
+        assert_eq!(sender.physical_front_sequence(), first.wrapping_add(2));
+        assert_eq!(sender.remaining_window_packets(), before_window);
+        assert_eq!(sender.peer_window_end(), before_end);
+        assert_eq!(sender.rtt_estimate_micros(), (12_345, 678));
+        let stats = caller.sender_stats().expect("sender stats");
+        assert_eq!(stats.peer_rtt_micros, Some(12_345));
+        assert_eq!(stats.peer_rtt_variance_micros, Some(678));
+        assert_eq!(stats.peer_available_buffer_packets, Some(60));
+        assert_eq!(
+            rate_snapshot(&stats),
+            (Some(1_000), Some(2_000), Some(1_250_000), Some(2_500_000))
+        );
+
+        // Same cumulative position: repeated Full ACK must not double-process
+        // feedback or apply its advertisement.
+        caller
+            .feed_recv_buf(
+                &ack_datagram_with_feedback(
+                    socket_id,
+                    ack_one,
+                    2,
+                    &[20_000, 800, 70, 4_000, 8_000, 2_000_000],
+                ),
+                expired,
+            )
+            .expect("duplicate Full ACK is accepted");
+        // Older position: stale for both gates.
+        caller
+            .feed_recv_buf(
+                &ack_datagram_with_feedback(socket_id, first, 3, &[30_000, 900, 80]),
+                expired,
+            )
+            .expect("older Full ACK is accepted");
+        let stats = caller.sender_stats().expect("sender stats");
+        assert_eq!(stats.peer_rtt_micros, Some(12_345));
+        assert_eq!(stats.peer_rtt_variance_micros, Some(678));
+        assert_eq!(stats.peer_available_buffer_packets, Some(60));
+        assert_eq!(
+            rate_snapshot(&stats),
+            (Some(1_000), Some(2_000), Some(1_250_000), Some(2_500_000))
+        );
+        assert_eq!(
+            caller.sender.as_ref().unwrap().rtt_estimate_micros(),
+            (12_345, 678)
+        );
+        assert_eq!(
+            caller.sender.as_ref().unwrap().remaining_window_packets(),
+            before_window
+        );
+
+        // Now the ACK reaches the virtual physical front: flow/base and the
+        // separate full-ACK progress both advance, feedback updates once.
+        let ack_two = first.wrapping_add(2);
+        caller
+            .feed_recv_buf(
+                &ack_datagram_with_feedback(
+                    socket_id,
+                    ack_two,
+                    4,
+                    &[20_000, 800, 70, 4_000, 8_000, 2_000_000],
+                ),
+                expired,
+            )
+            .expect("current Full ACK advances flow and feedback");
+        let sender = caller.sender.as_ref().expect("sender");
+        assert_eq!(sender.oldest_unacked_sequence(), ack_two);
+        assert_eq!(sender.physical_front_sequence(), ack_two);
+        let stats = caller.sender_stats().expect("sender stats");
+        assert_eq!(stats.peer_rtt_micros, Some(20_000));
+        assert_eq!(stats.peer_rtt_variance_micros, Some(800));
+        assert_eq!(stats.peer_available_buffer_packets, Some(70));
+        assert_eq!(
+            rate_snapshot(&stats),
+            (Some(4_000), Some(8_000), Some(2_000_000), Some(4_000_000))
         );
     }
 }

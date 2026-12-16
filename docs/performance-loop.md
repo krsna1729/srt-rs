@@ -34,7 +34,8 @@ admission cell, one lower-connection datapath-load cell, and one
 production-listener cell (`owner-ingest`: 100 publishers into a two-member
 `SO_REUSEPORT` group of compio `Owner`s). All must satisfy
 `srt-bench check-clean`. The higher-rate plans below are performance/stress
-measurements and run nightly; they are not assumed to be clean on shared CI.
+measurements and run in the manually dispatched Bench nightly workflow; they
+are not assumed to be clean on shared CI.
 
 Each file is one deliberate cell, so its result is attributable. Run all four
 for a general hot-path change; run the directly affected subset for a narrowly

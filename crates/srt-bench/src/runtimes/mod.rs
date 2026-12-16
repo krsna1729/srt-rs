@@ -108,6 +108,53 @@ pub mod owner;
 pub mod tokio;
 
 use crate::{BenchConfig, Runtime};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+
+/// Diagnostic state that travels beside a connection handoff.
+///
+/// `srt-transport` owns the connection/socket transfer (`Handoff`), so bench
+/// diagnostics stay out of that type and travel through this sideband map
+/// keyed by the connected peer address. Entries exist only between acceptor
+/// stash and destination take (or explicit cleanup on a failed send).
+pub(crate) type HandoffDiagnostics =
+    Arc<Mutex<HashMap<SocketAddr, crate::qual_payload::PeerDiagnostics>>>;
+
+pub(crate) fn new_handoff_diagnostics() -> HandoffDiagnostics {
+    Arc::new(Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn stash_handoff_diagnostics(
+    handoffs: &HandoffDiagnostics,
+    peer: SocketAddr,
+    diagnostics: Option<crate::qual_payload::PeerDiagnostics>,
+) {
+    if let Some(diagnostics) = diagnostics
+        && let Ok(mut map) = handoffs.lock()
+    {
+        map.insert(peer, diagnostics);
+    }
+}
+
+pub(crate) fn take_handoff_diagnostics(
+    handoffs: &HandoffDiagnostics,
+    peer: SocketAddr,
+) -> Option<crate::qual_payload::PeerDiagnostics> {
+    handoffs.lock().ok().and_then(|mut map| map.remove(&peer))
+}
+
+/// Drop per-peer diagnostic state for peers that left the admission table
+/// internally (idle/half-open retirement, rejected admission, explicit
+/// retire) instead of through a runtime promotion/removal path.
+pub(crate) fn prune_retired_diagnostics(
+    diagnostics: &mut crate::qual_payload::ListenerDiagnostics,
+    peers: &mut srt_transport::advanced::admission::PeerTable,
+) {
+    for logical_peer in peers.take_retired_logical_peers_for_bench() {
+        diagnostics.remove(&logical_peer);
+    }
+}
 
 /// Does `runtime` actually implement `ingress` on the receiving side?
 ///
@@ -157,4 +204,38 @@ pub fn report_drain_error<T, E: std::fmt::Display>(label: &str, result: Result<T
 
 pub fn sender_endpoint(cfg: &BenchConfig, i: usize) -> std::net::SocketAddr {
     cfg.addr_for(i)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use srt_proto::{ConnectionEvent, ReceivedPayload, Timestamp};
+
+    #[test]
+    fn handoff_diagnostics_transfer_and_preserve_canonical_data_events() {
+        let handoffs = new_handoff_diagnostics();
+        let peer: SocketAddr = "127.0.0.1:41000".parse().expect("address");
+        let mut diagnostics = crate::qual_payload::PeerDiagnostics::new(4);
+        diagnostics.note_event(&ConnectionEvent::DataReceived {
+            payload: ReceivedPayload::from(crate::qual_payload::measured_payload(64, 0)),
+            sequence_number: 0,
+            message_number: 0,
+            timestamp: 0,
+            source_time: Timestamp::from_micros(0),
+            packet_count: 1,
+        });
+        stash_handoff_diagnostics(&handoffs, peer, Some(diagnostics));
+        let state = take_handoff_diagnostics(&handoffs, peer).expect("state travels");
+        assert!(take_handoff_diagnostics(&handoffs, peer).is_none());
+
+        let mut stats = crate::ConnStats {
+            data_events: 17,
+            ..Default::default()
+        };
+        let mut diag = Some(state.stats);
+        crate::qual_payload::finish_diag_stats(&mut diag, &mut stats);
+        assert_eq!(stats.data_events, 17);
+        assert_eq!(stats.diag_expected_ticks, 4);
+        assert_eq!(stats.diag_missing_final, 3);
+    }
 }

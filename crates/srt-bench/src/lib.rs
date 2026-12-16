@@ -1042,6 +1042,15 @@ pub struct ConnStats {
     /// quarter of its connections were torn down while streaming, and the
     /// only trace is a line on stderr.
     pub torn_down: bool,
+    /// Canonical receive accounting for the path that produced this row: raw
+    /// received datagrams on datagram-driven sockets (mio shared/pooled
+    /// paths and tokio promoted sockets), and delivered application payload
+    /// events on `DataReceived`/admission-event paths (all single-connection
+    /// paths and PeerTable-backed shared rows). Fences, repeated measured
+    /// ticks and non-diagnostic traffic remain part of this count. Diagnostic
+    /// payload classification is tracked separately and never overwrites it;
+    /// measured tick/fence/duplicate counts live only in the `diag_*` fields
+    /// and the `[diag]` stderr summary.
     pub data_events: u64,
     pub core_total: u64,
     pub secondary_a: u64,
@@ -1069,6 +1078,9 @@ pub struct ConnStats {
     /// Distinguishes "nothing missing" from "not instrumented" -- without it a
     /// canonical run and a diagnostic run are indistinguishable in the row.
     pub diag_active: bool,
+    /// Ticks the diagnostic window expects for this connection, from the
+    /// shared offer arithmetic. Zero when diagnostics are inactive.
+    pub diag_expected_ticks: u64,
     /// Fences this connection actually received.
     pub diag_fences_seen: u64,
     /// Measured payloads confirmed when the first fence arrived.
@@ -2565,31 +2577,48 @@ pub(crate) fn bind_shared_sender_socket(
 pub fn collect_listener_stats(
     peers: srt_transport::advanced::admission::PeerTable,
 ) -> Vec<ConnStats> {
-    let mut stats = peers
-        .bonded_stats()
-        .into_iter()
-        .map(|group| {
-            let aggregate = group.connection.aggregate;
-            let duplicates = group
-                .connection
-                .legs
-                .iter()
-                .filter_map(|leg| leg.connection.receiver.as_ref())
-                .map(|receiver| receiver.total_duplicates)
-                .sum();
-            ConnStats {
-                connected: group.ever_connected,
-                torn_down: group.torn_down,
-                data_events: aggregate.logical_payloads_received,
-                has_stats: !group.connection.legs.is_empty(),
-                core_total: aggregate.wire_unique_packets_received,
-                secondary_a: aggregate.wire_receiver_packets_lost,
-                secondary_b: duplicates,
-                ..Default::default()
-            }
-        })
-        .collect::<Vec<_>>();
+    let mut diagnostics = crate::qual_payload::ListenerDiagnostics::new(None);
+    collect_listener_stats_with_diagnostics(peers, &mut diagnostics)
+}
+
+/// Diagnostics-aware counterpart to [`collect_listener_stats`]: every logical
+/// peer row is finalized against the shared ingress diagnostic map and carries
+/// the per-peer missing-tick result into its `diag_*` row fields; canonical
+/// `data_events` accounting is left exactly as the runtime produced it.
+pub(crate) fn collect_listener_stats_with_diagnostics(
+    mut peers: srt_transport::advanced::admission::PeerTable,
+    diagnostics: &mut crate::qual_payload::ListenerDiagnostics,
+) -> Vec<ConnStats> {
+    for logical_peer in peers.take_retired_logical_peers_for_bench() {
+        diagnostics.remove(&logical_peer);
+    }
+    let mut stats = Vec::new();
+    for group in peers.bonded_stats() {
+        let aggregate = group.connection.aggregate;
+        let duplicates = group
+            .connection
+            .legs
+            .iter()
+            .filter_map(|leg| leg.connection.receiver.as_ref())
+            .map(|receiver| receiver.total_duplicates)
+            .sum();
+        let mut s = ConnStats {
+            connected: group.ever_connected,
+            torn_down: group.torn_down,
+            data_events: aggregate.logical_payloads_received,
+            has_stats: !group.connection.legs.is_empty(),
+            core_total: aggregate.wire_unique_packets_received,
+            secondary_a: aggregate.wire_receiver_packets_lost,
+            secondary_b: duplicates,
+            ..Default::default()
+        };
+        if let Some(logical_peer) = peers.logical_peer_id_for_group_key(&group.key) {
+            diagnostics.finish_into(&logical_peer, &mut s);
+        }
+        stats.push(s);
+    }
     stats.extend(peers.into_iter().map(|(_peer, p)| {
+        let logical_peer = p.logical_peer_id();
         let mut s = ConnStats {
             connected: p.stream_deadline.is_some(),
             torn_down: p.torn_down,
@@ -2603,8 +2632,12 @@ pub fn collect_listener_stats(
             s.secondary_b = st.total_duplicates;
             s.rtt_us = st.rtt as u64;
         }
+        diagnostics.finish_into(&logical_peer, &mut s);
         s
     }));
+    // Every live row has been finalized; any entries left belong to peers
+    // that retired internally and will never produce a row.
+    diagnostics.clear();
     stats
 }
 
@@ -2775,6 +2808,7 @@ pub struct Aggregate {
     /// actually observed, the missing measured set at the first fence and at the
     /// end, and how many connections ended with a suffix rather than scatter.
     pub diag_connections: u64,
+    pub diag_expected_ticks: u64,
     pub diag_fences_seen: u64,
     pub diag_data_at_fence: u64,
     pub diag_missing_at_fence: u64,
@@ -2805,6 +2839,7 @@ impl Aggregate {
             outbound_retry: crate::scheduling::RetryStats::default(),
             per_conn_data: Vec::with_capacity(per_conn_capacity),
             diag_connections: 0,
+            diag_expected_ticks: 0,
             diag_fences_seen: 0,
             diag_data_at_fence: 0,
             diag_missing_at_fence: 0,
@@ -2818,6 +2853,7 @@ impl Aggregate {
     pub fn add(&mut self, s: ConnStats) {
         if s.diag_active {
             self.diag_connections += 1;
+            self.diag_expected_ticks += s.diag_expected_ticks;
             self.diag_fences_seen += s.diag_fences_seen;
             self.diag_data_at_fence += s.diag_data_at_fence;
             self.diag_missing_at_fence += s.diag_missing_at_fence;
@@ -2902,11 +2938,12 @@ impl Aggregate {
         // padded with zeros that would read as measurements.
         let diag = if self.diag_connections > 0 {
             format!(
-                " diag_conns={} diag_fences_seen={} diag_data_at_fence={} \
+                " diag_conns={} diag_expected_ticks={} diag_fences_seen={} diag_data_at_fence={} \
                  diag_missing_at_fence={} diag_missing_final={} \
                  diag_missing_suffix_peers={} diag_missing_scatter_peers={} \
                  diag_duplicate_payloads={}",
                 self.diag_connections,
+                self.diag_expected_ticks,
                 self.diag_fences_seen,
                 self.diag_data_at_fence,
                 self.diag_missing_at_fence,
@@ -2927,7 +2964,7 @@ impl Aggregate {
         if c.connections == 1 {
             println!(
                 "STATS role={} backend={} pkt_sent={} core_total={} sec_a={} sec_b={} \
-                 rtt_ms={:.3} elapsed_s={:.3} cpu_user_ms={:.1} cpu_sys_ms={:.1} peak_rss_kb={}",
+                 rtt_ms={:.3} elapsed_s={:.3} cpu_user_ms={:.1} cpu_sys_ms={:.1} peak_rss_kb={}{}",
                 role,
                 c.runtime.name(),
                 self.data_events,
@@ -2939,6 +2976,7 @@ impl Aggregate {
                 p.cpu_user_ms,
                 p.cpu_sys_ms,
                 p.peak_rss_kb,
+                diag,
             );
         } else {
             // `connections` is what was *asked for*; `established` is how
@@ -3383,21 +3421,96 @@ fn parse_link(cli: &Cli) -> Link {
 }
 
 /// Parse the unified CLI into a BenchConfig, exiting on bad usage.
-/// Expected tick count for a diagnostic run, or `None` when the run is not a
-/// diagnostic run.
+/// Expected tick count for a diagnostic run, or `None` when no diagnostic
+/// flag was supplied.
 ///
 /// All three parameters must be present: a partial set is a caller error, and
 /// silently defaulting one of them would produce a tick count that disagrees
-/// with the sender's.
-fn diag_offer(cli: &Cli) -> Option<u64> {
-    let payload_bytes = cli.flags.get("diag-payload-bytes")?.parse::<usize>().ok()?;
-    let rate_bps = cli.flags.get("diag-rate-bps")?.parse::<u64>().ok()?;
-    let window_ms = cli.flags.get("diag-window-ms")?.parse::<u64>().ok()?;
-    let interval = crate::source_schedule::interval_us(payload_bytes, rate_bps);
-    Some(crate::source_schedule::expected_ticks(
-        window_ms * 1000,
-        interval,
-    ))
+/// with the sender's. A zero tick count is likewise refused rather than
+/// emitting an empty measurement.
+fn diag_offer(cli: &Cli) -> Result<Option<u64>, String> {
+    const FLAGS: [&str; 3] = ["diag-payload-bytes", "diag-rate-bps", "diag-window-ms"];
+    const MAX_PAYLOAD_BYTES: u64 = 1_048_576;
+    const MAX_RATE_BPS: u64 = 1_000_000_000_000;
+    const MAX_WINDOW_MS: u64 = 86_400_000;
+    let present: Vec<&str> = FLAGS
+        .iter()
+        .copied()
+        .filter(|flag| cli.flags.contains_key(*flag))
+        .collect();
+    if present.is_empty() {
+        return Ok(None);
+    }
+    let missing: Vec<&str> = FLAGS
+        .iter()
+        .copied()
+        .filter(|flag| !cli.flags.contains_key(*flag))
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "diagnostic flags must be supplied together; missing {}",
+            missing
+                .iter()
+                .map(|flag| format!("--{flag}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    let parse = |flag: &str| -> Result<u64, String> {
+        let raw = cli.flags.get(flag).expect("presence checked above");
+        raw.parse::<u64>()
+            .map_err(|_| format!("--{flag} must be an unsigned integer (got '{raw}')"))
+    };
+    let payload_bytes = parse("diag-payload-bytes")?;
+    let rate_bps = parse("diag-rate-bps")?;
+    let window_ms = parse("diag-window-ms")?;
+    if payload_bytes < crate::qual_payload::HEADER_LEN as u64 {
+        return Err(format!(
+            "--diag-payload-bytes must be at least {} for the identity header (got {payload_bytes})",
+            crate::qual_payload::HEADER_LEN
+        ));
+    }
+    if payload_bytes > MAX_PAYLOAD_BYTES {
+        return Err(format!(
+            "--diag-payload-bytes={payload_bytes} exceeds maximum {MAX_PAYLOAD_BYTES}"
+        ));
+    }
+    if rate_bps == 0 {
+        return Err("--diag-rate-bps must be positive".to_string());
+    }
+    if rate_bps > MAX_RATE_BPS {
+        return Err(format!(
+            "--diag-rate-bps={rate_bps} exceeds maximum {MAX_RATE_BPS}"
+        ));
+    }
+    if window_ms == 0 {
+        return Err("--diag-window-ms must be positive".to_string());
+    }
+    if window_ms > MAX_WINDOW_MS {
+        return Err(format!(
+            "--diag-window-ms={window_ms} exceeds maximum {MAX_WINDOW_MS}"
+        ));
+    }
+    let window_us = window_ms
+        .checked_mul(1000)
+        .ok_or_else(|| "--diag-window-ms overflows microseconds".to_string())?;
+    let payload_bytes = usize::try_from(payload_bytes)
+        .map_err(|_| "--diag-payload-bytes exceeds usize".to_string())?;
+    let interval = crate::source_schedule::try_interval_us(payload_bytes, rate_bps)
+        .ok_or_else(|| "diagnostic offer interval overflows u64".to_string())?;
+    let expected = crate::source_schedule::expected_ticks(window_us, interval);
+    if expected == 0 {
+        return Err(format!(
+            "diagnostic offer contains zero ticks (window_us={window_us}, interval_us={interval})"
+        ));
+    }
+    if expected > crate::qual_payload::MAX_DIAG_EXPECTED_TICKS {
+        return Err(format!(
+            "diagnostic offer contains {expected} ticks, exceeding maximum {}",
+            crate::qual_payload::MAX_DIAG_EXPECTED_TICKS
+        ));
+    }
+    Ok(Some(expected))
 }
 
 pub fn bench_config_from_args() -> BenchConfig {
@@ -3492,7 +3605,10 @@ pub fn bench_config_from_args() -> BenchConfig {
         // cannot disagree about how many ticks the offer contains. Receiver
         // lifetime is deliberately window + drain/grace and must not be used
         // here.
-        diag_expected_ticks: diag_offer(&cli),
+        diag_expected_ticks: diag_offer(&cli).unwrap_or_else(|error| {
+            eprintln!("error: {error}");
+            usage()
+        }),
         egress,
         ingress,
         bond_mode,
@@ -3527,11 +3643,134 @@ pub(crate) mod tests {
     use super::{
         Batching, BenchConfig, BondMode, Cli, ConnectLimiter, Egress, Encryption,
         HandshakeAdmission, HandshakePermit, Ingress, Link, Mode, PeerTopology, Promotion, Runtime,
-        SharedSender, parse_required_positionals,
+        SharedSender, diag_offer, parse_required_positionals,
     };
     use srt_proto::ConnectionOptions;
     use srt_proto::crypto::KeyLength;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn diagnostic_offer_requires_all_flags_and_derives_shared_tick_count() {
+        let parse = |args: &[&str]| {
+            let mut argv = vec!["srt-bench"];
+            argv.extend_from_slice(args);
+            let argv = argv.into_iter().map(str::to_string).collect::<Vec<_>>();
+            Cli::parse(&argv)
+        };
+        assert_eq!(diag_offer(&parse(&[])), Ok(None));
+        assert!(
+            diag_offer(&parse(&[
+                "--diag-payload-bytes",
+                "8",
+                "--diag-rate-bps",
+                "18446744073709551615",
+                "--diag-window-ms",
+                "10000",
+            ]))
+            .is_err()
+        );
+        assert_eq!(
+            diag_offer(&parse(&[
+                "--diag-payload-bytes",
+                "1316",
+                "--diag-rate-bps",
+                "8000000",
+                "--diag-window-ms",
+                "10000",
+            ])),
+            Ok(Some(7_598))
+        );
+        let partial = diag_offer(&parse(&["--diag-payload-bytes", "1316"]))
+            .expect_err("partial diagnostic flags are a caller error");
+        assert!(partial.contains("--diag-rate-bps") && partial.contains("--diag-window-ms"));
+        assert!(
+            diag_offer(&parse(&[
+                "--diag-payload-bytes",
+                "4",
+                "--diag-rate-bps",
+                "8000000",
+                "--diag-window-ms",
+                "10000",
+            ]))
+            .is_err()
+        );
+        assert!(
+            diag_offer(&parse(&[
+                "--diag-payload-bytes",
+                "1316",
+                "--diag-rate-bps",
+                "0",
+                "--diag-window-ms",
+                "10000",
+            ]))
+            .is_err()
+        );
+        assert!(
+            diag_offer(&parse(&[
+                "--diag-payload-bytes",
+                "1316",
+                "--diag-rate-bps",
+                "8000000",
+                "--diag-window-ms",
+                "0",
+            ]))
+            .is_err()
+        );
+        assert!(
+            diag_offer(&parse(&[
+                "--diag-payload-bytes",
+                "1316",
+                "--diag-rate-bps",
+                "not-a-rate",
+                "--diag-window-ms",
+                "10000",
+            ]))
+            .is_err()
+        );
+        assert!(
+            diag_offer(&parse(&[
+                "--diag-payload-bytes",
+                "1048577",
+                "--diag-rate-bps",
+                "8000000",
+                "--diag-window-ms",
+                "10000",
+            ]))
+            .is_err()
+        );
+        assert!(
+            diag_offer(&parse(&[
+                "--diag-payload-bytes",
+                "1316",
+                "--diag-rate-bps",
+                "1000000000001",
+                "--diag-window-ms",
+                "10000",
+            ]))
+            .is_err()
+        );
+        assert!(
+            diag_offer(&parse(&[
+                "--diag-payload-bytes",
+                "1316",
+                "--diag-rate-bps",
+                "8000000",
+                "--diag-window-ms",
+                "86400001",
+            ]))
+            .is_err()
+        );
+        let too_many_ticks = diag_offer(&parse(&[
+            "--diag-payload-bytes",
+            "8",
+            "--diag-rate-bps",
+            "1000000000",
+            "--diag-window-ms",
+            "1000001",
+        ]))
+        .expect_err("expected ticks above the bound must be rejected");
+        assert!(too_many_ticks.contains("maximum"));
+    }
 
     #[test]
     fn encryption_axis_values_round_trip() {
