@@ -1410,7 +1410,7 @@ dependencies = [
 
 [[package]]
 name = "srt-lifecycle"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "hmac",
  "proptest",
@@ -1420,7 +1420,7 @@ dependencies = [
 
 [[package]]
 name = "srt-proto"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1442,7 +1442,7 @@ dependencies = [
 
 [[package]]
 name = "srt-transport"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "bytes",
  "compio",
