@@ -5592,7 +5592,13 @@ impl SrtConnection {
             self.queue_event(ConnectionEvent::Connected);
             self.enqueue_ready_data(now);
         }
-        self.check_km_refresh(now);
+        if self
+            .crypto
+            .as_deref()
+            .is_some_and(|crypto| !crypto.has_tx_sequence_space(1))
+        {
+            self.check_km_refresh(now);
+        }
         Ok(())
     }
 
