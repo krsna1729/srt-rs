@@ -422,7 +422,7 @@ impl SrtGroup {
         if !self.backup_replay_ready(index, first, packets, gap) {
             return Err(refused());
         }
-        self.preflight_backup_replay(index, first, packets, live_payload_len, gap.is_some())?;
+        self.preflight_backup_replay(index, first, packets, live_payload_len, gap.is_some(), now)?;
         let connection = &mut self.members[index].connection;
         match gap {
             Some(gap) => {
@@ -444,14 +444,15 @@ impl SrtGroup {
     }
 
     fn preflight_backup_replay(
-        &self,
+        &mut self,
         index: usize,
         first: u32,
         packets: usize,
         live_payload_len: Option<usize>,
         dropreq: bool,
+        now: Timestamp,
     ) -> Result<(), Error> {
-        let connection = &self.members[index].connection;
+        let connection = &mut self.members[index].connection;
         let limit = connection.effective_max_payload_size();
         let mut bytes = live_payload_len.unwrap_or_default();
         if bytes <= limit {
@@ -463,7 +464,7 @@ impl SrtGroup {
                 }
                 bytes += payload.len();
             }
-            if connection.can_admit_group_replay(first, packets, bytes, dropreq) {
+            if connection.can_admit_group_replay(first, packets, bytes, dropreq, now) {
                 return Ok(());
             }
         }

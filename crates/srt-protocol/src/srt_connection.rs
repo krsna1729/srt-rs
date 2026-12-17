@@ -2815,7 +2815,7 @@ impl SrtConnection {
     /// Send data.
     pub fn send(&mut self, payload: &[u8], now: Timestamp) -> Result<(), Error> {
         self.last_now = now;
-        self.validate_send_request(payload.len(), None)?;
+        self.validate_send_request(payload.len(), None, now)?;
         self.send_internal(payload.to_vec(), None, now)
     }
 
@@ -2862,7 +2862,7 @@ impl SrtConnection {
         now: Timestamp,
     ) -> Result<(), Error> {
         self.last_now = now;
-        self.validate_send_request(payload.len(), Some(sequence_number))?;
+        self.validate_send_request(payload.len(), Some(sequence_number), now)?;
         self.send_internal(payload.to_vec(), Some(sequence_number), now)
     }
 
@@ -2888,7 +2888,8 @@ impl SrtConnection {
         let timestamp = self.relative_timestamp(now);
         let peer_socket_id = self.peer_socket_id;
         let max_payload_size = self.effective_max_payload_size();
-        self.check_can_encrypt(|| payload.len().div_ceil(max_payload_size.max(1)))?;
+        let packet_count = payload.len().div_ceil(max_payload_size.max(1));
+        self.ensure_encryption_can_admit(packet_count, now)?;
 
         let packets = {
             let sender = self
@@ -2924,7 +2925,7 @@ impl SrtConnection {
         now: Timestamp,
     ) -> Result<(), Error> {
         self.last_now = now;
-        self.validate_send_request(payload.len(), sequence_number)?;
+        self.validate_send_request(payload.len(), sequence_number, now)?;
 
         let timestamp = self.relative_timestamp(now);
         let peer_socket_id = self.peer_socket_id;
@@ -2971,9 +2972,10 @@ impl SrtConnection {
     }
 
     fn validate_send_request(
-        &self,
+        &mut self,
         payload_len: usize,
         sequence_number: Option<u32>,
+        now: Timestamp,
     ) -> Result<(), Error> {
         if self.state != ConnectionState::Connected {
             return Err(Error::invalid_state("not connected"));
@@ -2982,13 +2984,12 @@ impl SrtConnection {
             return Err(Error::invalid_state("send buffer full"));
         }
         self.check_explicit_sequence(sequence_number)?;
-        self.check_can_encrypt(|| 1)?;
         if payload_len > self.effective_max_payload_size() {
             return Err(Error::invalid_state(
                 "payload exceeds the maximum single-packet size; use send_message to fragment it",
             ));
         }
-        Ok(())
+        self.ensure_encryption_can_admit(1, now)
     }
 
     fn send_shared_internal(
@@ -3007,12 +3008,12 @@ impl SrtConnection {
         }
 
         self.check_explicit_sequence(sequence_number)?;
-        self.check_can_encrypt(|| 1)?;
         if payload.len() > self.effective_max_payload_size() {
             return Err(Error::invalid_state(
                 "payload exceeds the maximum single-packet size; use send_message to fragment it",
             ));
         }
+        self.ensure_encryption_can_admit(1, now)?;
 
         let timestamp = self.relative_timestamp(source_time);
         let peer_socket_id = self.peer_socket_id;
@@ -3070,13 +3071,38 @@ impl SrtConnection {
         Ok(())
     }
 
+    /// Admit encryption for a send, first giving KM refresh a chance when the
+    /// active key has no sequence/nonce space left. `check_km_refresh` may
+    /// switch an already-acknowledged replacement (so the resend can succeed)
+    /// or start/notify the next rotation before the send is rejected.
+    fn ensure_encryption_can_admit(
+        &mut self,
+        packet_count: usize,
+        now: Timestamp,
+    ) -> Result<(), Error> {
+        match self.check_can_encrypt(packet_count) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let exhausted = self
+                    .crypto
+                    .as_deref()
+                    .is_some_and(|crypto| !crypto.has_tx_sequence_space(packet_count));
+                if !exhausted {
+                    return Err(error);
+                }
+                self.check_km_refresh_for(now, packet_count as u64);
+                self.check_can_encrypt(packet_count)
+            }
+        }
+    }
+
     /// Reject a send before it reaches the sender buffer if encryption
     /// under the current key would fail (S02: the buffer already commits
     /// the packet -- sequence advance, retained payload, retransmit
     /// eligibility -- before `encrypt_to_wire` runs; a mid-rotation key
     /// gap must not become an accepted-then-silently-failed send that a
     /// plain `Err` return can't distinguish from an outright rejection).
-    fn check_can_encrypt(&self, packet_count: impl FnOnce() -> usize) -> Result<(), Error> {
+    fn check_can_encrypt(&self, packet_count: usize) -> Result<(), Error> {
         if self.initial_tx_pending() {
             return Err(Error::invalid_state(
                 "directional encryption key is not confirmed",
@@ -3090,7 +3116,7 @@ impl SrtConnection {
                 "encryption key schedule not ready for current key",
             ));
         }
-        if self.automatic_key_refresh && !crypto.has_tx_sequence_space(packet_count()) {
+        if !crypto.has_tx_sequence_space(packet_count) {
             return Err(Error::crypto_error(
                 "active transmit key has exhausted its safe packet sequence space",
             ));
@@ -3102,31 +3128,44 @@ impl SrtConnection {
     /// or admitting its first DATA packet; `dropreq` reserves room for the
     /// DROPREQ of a takeover that skips part of the flight.
     pub(crate) fn can_admit_group_replay(
-        &self,
+        &mut self,
         first_sequence: u32,
         packets: usize,
         payload_bytes: usize,
         dropreq: bool,
+        now: Timestamp,
     ) -> bool {
-        let Some(sender) = self.sender.as_ref() else {
-            return false;
+        let (current, room, sender_empty) = {
+            let Some(sender) = self.sender.as_ref() else {
+                return false;
+            };
+            (
+                sender.next_sequence_number(),
+                sender.remaining_window_packets().min(
+                    sender
+                        .negotiated_window()
+                        .saturating_sub(sender.retained_span()),
+                ),
+                sender.is_empty(),
+            )
         };
-        let current = sender.next_sequence_number();
-        let room = sender.remaining_window_packets().min(
-            sender
-                .negotiated_window()
-                .saturating_sub(sender.retained_span()),
-        );
         if self.state != ConnectionState::Connected
             || packets > room as usize
-            || (first_sequence != current && !sender.is_empty())
-            || self.check_can_encrypt(|| packets).is_err()
+            || (first_sequence != current && !sender_empty)
         {
             return false;
         }
         let skipped = first_sequence.wrapping_sub(current) & 0x7fff_ffff;
-        if self.automatic_key_refresh
-            && let Some(crypto) = self.crypto.as_deref()
+        if let Some(crypto) = self.crypto.as_deref()
+            && !crypto.has_tx_sequence_space_after_skip(packets, skipped)
+        {
+            let needed = crypto.tx_sequence_space_needed_after_skip(packets, skipped);
+            self.check_km_refresh_for(now, needed);
+        }
+        if self.check_can_encrypt(packets).is_err() {
+            return false;
+        }
+        if let Some(crypto) = self.crypto.as_deref()
             && !crypto.has_tx_sequence_space_after_skip(packets, skipped)
         {
             return false;
@@ -3325,9 +3364,7 @@ impl SrtConnection {
         if !moved {
             return Err(Error::invalid_state("sender buffer has in-flight packets"));
         }
-        if self.automatic_key_refresh
-            && let Some(crypto) = self.crypto.as_deref_mut()
-        {
+        if let Some(crypto) = self.crypto.as_deref_mut() {
             // Count a rewind as the long forward path around the sequence
             // ring; a previously used position cannot be sent again.
             crypto.skip_tx_sequences(sequence_number.wrapping_sub(previous) & 0x7FFF_FFFF);
@@ -4247,8 +4284,8 @@ impl SrtConnection {
             return Err(self.fail_caller_handshake("unsupported SRT version in induction response"));
         }
         self.reject_unusable_peer_flow_window(&hs, now)?;
-        if let Some(passphrase) = &self.options.passphrase {
-            self.init_caller_crypto(&hs, passphrase.clone())?;
+        if self.options.passphrase.is_some() {
+            self.init_caller_crypto(&hs)?;
         }
 
         self.syn_cookie = hs.syn_cookie;
@@ -4265,11 +4302,10 @@ impl SrtConnection {
         Ok(())
     }
 
-    fn init_caller_crypto(
-        &mut self,
-        hs: &HandshakePacket,
-        passphrase: String,
-    ) -> Result<(), Error> {
+    fn init_caller_crypto(&mut self, hs: &HandshakePacket) -> Result<(), Error> {
+        let Some(passphrase) = self.options.passphrase.as_deref() else {
+            return Ok(());
+        };
         let key_length = hs.key_length().unwrap_or(self.options.key_length);
         let salt = match self.options.crypto_salt {
             Some(salt) => salt,
@@ -4287,13 +4323,9 @@ impl SrtConnection {
                 generated_sek.as_slice()
             }
         };
-        self.crypto = Some(Box::new(CryptoContext::new_sender(
-            &passphrase,
-            key_length,
-            salt,
-            sek,
-            self.options.cipher_mode,
-        )?));
+        let crypto =
+            CryptoContext::new_sender(passphrase, key_length, salt, sek, self.options.cipher_mode)?;
+        self.crypto = Some(Box::new(crypto));
         self.km_control = Some(Box::new(KmControlState::default()));
         Ok(())
     }
@@ -4947,7 +4979,12 @@ impl SrtConnection {
         hs: &HandshakePacket,
         now: Timestamp,
     ) -> Result<(), Error> {
-        if let Some(passphrase) = self.options.passphrase.clone() {
+        if let Some(passphrase) = self
+            .options
+            .passphrase
+            .as_ref()
+            .map(|passphrase| Zeroizing::new(passphrase.clone()))
+        {
             let Some(km_result) = hs.get_km_request() else {
                 return Err(self.fail_listener_km(
                     hs,
@@ -4969,7 +5006,7 @@ impl SrtConnection {
                 ));
             };
             let mut crypto = match CryptoContext::new_receiver(
-                &passphrase,
+                passphrase.as_str(),
                 km.salt,
                 &km.wrapped_key,
                 key_flag,
@@ -5555,6 +5592,7 @@ impl SrtConnection {
             self.queue_event(ConnectionEvent::Connected);
             self.enqueue_ready_data(now);
         }
+        self.check_km_refresh(now);
         Ok(())
     }
 
@@ -5609,11 +5647,11 @@ impl SrtConnection {
     /// install a fresh SEK when automatic refresh is enabled, otherwise ask the
     /// application once. Returns `false` when there is no crypto context or a
     /// failed automatic refresh closed the connection.
-    fn start_due_key_refresh(&mut self, now: Timestamp) -> bool {
+    fn start_due_key_refresh(&mut self, now: Timestamp, needed: u64) -> bool {
         let Some(ref crypto) = self.crypto else {
             return false;
         };
-        if !crypto.should_pre_announce() || self.key_refresh_notified {
+        if !crypto.should_pre_announce_for(needed) || self.key_refresh_notified {
             return true;
         }
         let key_length = crypto.key_length().len();
@@ -5636,7 +5674,11 @@ impl SrtConnection {
 
     /// Check whether KM Refresh needs to happen and act accordingly.
     fn check_km_refresh(&mut self, now: Timestamp) {
-        if !self.start_due_key_refresh(now) {
+        self.check_km_refresh_for(now, 1);
+    }
+
+    fn check_km_refresh_for(&mut self, now: Timestamp, needed: u64) {
+        if !self.start_due_key_refresh(now, needed) {
             return;
         }
 
@@ -5649,7 +5691,7 @@ impl SrtConnection {
                 .km_control
                 .as_ref()
                 .is_none_or(|state| state.pending.is_none());
-            if rotation_acknowledged && crypto.should_switch_key() {
+            if rotation_acknowledged && crypto.should_switch_key_for(needed) {
                 crypto.switch_key();
             }
 
@@ -17668,6 +17710,367 @@ mod tests {
         assert_eq!(
             rate_snapshot(&stats),
             (Some(4_000), Some(8_000), Some(2_000_000), Some(4_000_000))
+        );
+    }
+
+    /// A manual-key-refresh sender still holds one GCM key across the
+    /// 31-bit sequence ring, so its Backup replay admission must reject
+    /// both an exhausted ring and a rewind charged to the key's nonce space.
+    #[test]
+    fn manual_key_refresh_enforces_group_replay_sequence_space() {
+        let (mut exhausted, _listener) = encrypted_pair(CipherMode::Gcm);
+        assert!(
+            !exhausted.automatic_key_refresh,
+            "this test covers the default manual refresh mode"
+        );
+        exhausted
+            .seed_encrypted_packet_count_for_test((1 << 31) - 1)
+            .unwrap();
+        let current = exhausted.next_sequence_number().expect("sender");
+        assert!(
+            exhausted.can_admit_group_replay(current, 1, 16, false, Timestamp::default()),
+            "the last unique sequence still fits"
+        );
+        assert!(
+            !exhausted.can_admit_group_replay(current, 2, 16, false, Timestamp::default()),
+            "a multi-packet replay exceeds the remaining nonce space"
+        );
+
+        let (mut rewound, _listener) = encrypted_pair(CipherMode::Gcm);
+        rewound.seed_encrypted_packet_count_for_test(1).unwrap();
+        let current = rewound.next_sequence_number().expect("sender");
+        let used = current.wrapping_sub(1) & 0x7FFF_FFFF;
+        rewound.synchronize_send_sequence(used).unwrap();
+        assert!(
+            !rewound.can_admit_group_replay(used, 1, 16, false, Timestamp::default()),
+            "the rewind must charge the manual sender's nonce space"
+        );
+    }
+
+    /// Send one encrypted packet, acknowledge it so the sender can be
+    /// rebased, then skip the other 2^31 - 1 positions of the active key's
+    /// sequence space.
+    fn exhaust_by_skipping_after_one_packet(caller: &mut SrtConnection, now: Timestamp) -> u32 {
+        let start = caller.next_sequence_number().expect("connected sender");
+        let first = capture_data_datagram(caller, b"first protected packet", now);
+        assert!(matches!(SrtPacket::decode(&first), Ok(SrtPacket::Data(_))));
+        let ack = ack_datagram(
+            caller.socket_id(),
+            start.wrapping_add(1) & 0x7FFF_FFFF,
+            Some(8192),
+        );
+        caller
+            .feed_recv_buf(&ack, now.add_micros(1))
+            .expect("ACK clears the one-packet flight");
+        assert!(
+            caller.sender.as_ref().expect("sender").is_empty(),
+            "the sender must be empty before rebasing its sequence"
+        );
+        // The strict wire checker treats any repeated sequence number as a
+        // retransmission; this synthetic rebase deliberately reuses the
+        // sequence space after the active key generation is exhausted.
+        caller.wire_checker = None;
+        caller
+            .synchronize_send_sequence(start)
+            .expect("rebase across the rest of the sequence ring");
+        let crypto = caller.crypto.as_ref().expect("secured sender");
+        assert_eq!(crypto.key_state_for_test().tx_count, 1);
+        assert!(
+            !crypto.has_tx_sequence_space(1),
+            "one packet plus a 2^31 - 1 skip exhausts the active key"
+        );
+        start
+    }
+
+    /// Skip-only exhaustion in manual refresh mode must ask the application
+    /// for a replacement, and its acknowledged KMRSP must switch immediately
+    /// so the next DATA can be encrypted under the new key.
+    #[test]
+    #[cfg_attr(
+        all(miri, not(feature = "miri-extended")),
+        ignore = "a real KM handshake derives its KEK via 2048 PBKDF2-HMAC-SHA1 iterations   \
+                  (per the SRT spec) on each side under Miri, which dominates this job's     \
+                  time; correctness is proven outside Miri, and this property is unrelated   \
+                  to PBKDF2's own iteration count. Run in the miri-extended scheduled job."
+    )]
+    fn skip_only_exhaustion_manual_rotation_switches_after_kmrsp() {
+        let (mut caller, mut listener) = quiet_encrypted_pair(CipherMode::Gcm, KeyLength::Aes256);
+        let now = Timestamp::from_micros(10_000_000);
+        let start = exhaust_by_skipping_after_one_packet(&mut caller, now);
+        let error = caller
+            .send(b"exhausted old key", now.add_micros(2))
+            .expect_err("an exhausted manual key rejects DATA before acknowledgement");
+        assert_eq!(error.kind, crate::ErrorKind::CryptoError);
+        assert_eq!(
+            caller.next_sequence_number(),
+            Some(start),
+            "a rejected send consumes no sequence"
+        );
+        assert!(
+            matches!(
+                caller.poll_event(),
+                Some(ConnectionEvent::KeyRefreshNeeded { .. })
+            ),
+            "the rejected send must notify manual refresh"
+        );
+
+        caller
+            .provide_new_sek(
+                &fixture_key_vec(0x6D, KeyLength::Aes256.len()),
+                now.add_micros(3),
+            )
+            .expect("announce a replacement key");
+        let request = take_user_defined_datagram(&mut caller, SRT_CMD_KMREQ);
+        listener
+            .feed_recv_buf(&request, now.add_micros(4))
+            .expect("listener installs the replacement key");
+        let response = take_user_defined_datagram(&mut listener, SRT_CMD_KMRSP);
+        caller
+            .feed_recv_buf(&response, now.add_micros(5))
+            .expect("KMRSP switches the exhausted key");
+        assert_eq!(
+            caller
+                .crypto
+                .as_ref()
+                .expect("secured caller")
+                .current_key(),
+            KeyFlag::Odd
+        );
+
+        let datagram = capture_data_datagram(
+            &mut caller,
+            b"manual rotation after skip exhaustion",
+            now.add_micros(6),
+        );
+        let Ok(SrtPacket::Data(packet)) = SrtPacket::decode(&datagram) else {
+            panic!("replacement key DATA must decode");
+        };
+        assert_eq!(packet.encryption_flag, KeyFlag::Odd.to_kk_field());
+        let received_before = listener
+            .receiver_stats()
+            .expect("connected listener")
+            .total_received;
+        listener
+            .feed_recv_buf(&datagram, now.add_micros(7))
+            .expect("listener decrypts replacement key DATA");
+        assert_eq!(
+            listener
+                .receiver_stats()
+                .expect("connected listener")
+                .total_received,
+            received_before + 1
+        );
+    }
+
+    /// In automatic refresh mode, a send rejected only because skips
+    /// exhausted the active key must still start KM refresh; the acknowledged
+    /// rotation then switches the key and the next DATA succeeds.
+    #[test]
+    #[cfg_attr(
+        all(miri, not(feature = "miri-extended")),
+        ignore = "a real KM handshake derives its KEK via 2048 PBKDF2-HMAC-SHA1 iterations   \
+                  (per the SRT spec) on each side under Miri, which dominates this job's     \
+                  time; correctness is proven outside Miri, and this property is unrelated   \
+                  to PBKDF2's own iteration count. Run in the miri-extended scheduled job."
+    )]
+    fn skip_only_exhaustion_automatic_rotation_restarts_and_succeeds() {
+        let (mut caller, mut listener) = quiet_encrypted_pair(CipherMode::Gcm, KeyLength::Aes256);
+        caller.enable_automatic_key_refresh();
+        let now = Timestamp::from_micros(20_000_000);
+        let start = exhaust_by_skipping_after_one_packet(&mut caller, now);
+        let error = caller
+            .send(b"exhausted old key", now.add_micros(2))
+            .expect_err("automatic rotation starts but cannot send under the old key");
+        assert_eq!(error.kind, crate::ErrorKind::CryptoError);
+        assert_eq!(caller.next_sequence_number(), Some(start));
+
+        let request = take_user_defined_datagram(&mut caller, SRT_CMD_KMREQ);
+        listener
+            .feed_recv_buf(&request, now.add_micros(3))
+            .expect("listener installs the automatic replacement key");
+        let response = take_user_defined_datagram(&mut listener, SRT_CMD_KMRSP);
+        caller
+            .feed_recv_buf(&response, now.add_micros(4))
+            .expect("automatic KMRSP switches the exhausted key");
+        assert_eq!(
+            caller
+                .crypto
+                .as_ref()
+                .expect("secured caller")
+                .current_key(),
+            KeyFlag::Odd
+        );
+
+        let datagram = capture_data_datagram(
+            &mut caller,
+            b"automatic rotation after skip exhaustion",
+            now.add_micros(5),
+        );
+        let Ok(SrtPacket::Data(packet)) = SrtPacket::decode(&datagram) else {
+            panic!("rotated DATA must decode");
+        };
+        assert_eq!(packet.encryption_flag, KeyFlag::Odd.to_kk_field());
+        listener
+            .feed_recv_buf(&datagram, now.add_micros(6))
+            .expect("listener decrypts the automatically rotated DATA");
+    }
+
+    /// An acknowledged manual rotation must switch off an exhausted key
+    /// immediately: the next DATA uses the announced key instead of being
+    /// rejected by the sequence-space guard before `check_km_refresh` runs.
+    #[test]
+    #[cfg_attr(
+        all(miri, not(feature = "miri-extended")),
+        ignore = "a real KM handshake derives its KEK via 2048 PBKDF2-HMAC-SHA1 iterations   \
+                  (per the SRT spec) on each side under Miri, which dominates this job's     \
+                  time; correctness is proven outside Miri, and this property is unrelated   \
+                  to PBKDF2's own iteration count. Run in the miri-extended scheduled job."
+    )]
+    fn acknowledged_km_response_switches_exhausted_key_before_next_send() {
+        let (mut caller, mut listener) = quiet_encrypted_pair(CipherMode::Gcm, KeyLength::Aes256);
+        let now = Timestamp::from_micros(10_000_000);
+        caller
+            .seed_encrypted_packet_count_for_test(1 << 31)
+            .expect("seed exhausted sequence space");
+        let next = caller.next_sequence_number();
+        let error = caller
+            .send(b"old key is exhausted", now)
+            .expect_err("the exhausted key must reject DATA");
+        assert_eq!(error.kind, crate::ErrorKind::CryptoError);
+        assert_eq!(caller.next_sequence_number(), next, "no partial admission");
+
+        caller
+            .provide_new_sek(&fixture_key_vec(0x6B, KeyLength::Aes256.len()), now)
+            .expect("announce a replacement key");
+        let request = take_user_defined_datagram(&mut caller, SRT_CMD_KMREQ);
+        listener
+            .feed_recv_buf(&request, now)
+            .expect("listener installs the replacement key");
+        let response = take_user_defined_datagram(&mut listener, SRT_CMD_KMRSP);
+        caller
+            .feed_recv_buf(&response, now.add_micros(1))
+            .expect("listener acknowledges the replacement key");
+        assert_eq!(
+            caller
+                .crypto
+                .as_ref()
+                .expect("secured caller")
+                .current_key(),
+            KeyFlag::Odd,
+            "the acknowledged KMRSP switches the exhausted key"
+        );
+
+        let payload = b"data after acknowledged rotation";
+        let datagram = capture_data_datagram(&mut caller, payload, now.add_micros(2));
+        let Ok(SrtPacket::Data(packet)) = SrtPacket::decode(&datagram) else {
+            panic!("encrypted send must emit DATA");
+        };
+        assert_eq!(
+            packet.encryption_flag,
+            KeyFlag::Odd.to_kk_field(),
+            "the first DATA after acknowledgement uses the replacement key"
+        );
+        let received_before = listener
+            .receiver_stats()
+            .expect("connected listener")
+            .total_received;
+        listener
+            .feed_recv_buf(&datagram, now.add_micros(3))
+            .expect("listener decrypts the replacement key's DATA");
+        assert_eq!(
+            listener
+                .receiver_stats()
+                .expect("connected listener")
+                .total_received,
+            received_before + 1
+        );
+    }
+
+    /// An acknowledged rotation must also switch when a multi-packet send
+    /// needs more positions than the active key has left, even though one
+    /// packet would still fit.
+    #[test]
+    #[cfg_attr(
+        all(miri, not(feature = "miri-extended")),
+        ignore = "a real KM handshake derives its KEK via 2048 PBKDF2-HMAC-SHA1 iterations   \
+                  (per the SRT spec) on each side under Miri, which dominates this job's     \
+                  time; correctness is proven outside Miri, and this property is unrelated   \
+                  to PBKDF2's own iteration count. Run in the miri-extended scheduled job."
+    )]
+    fn acknowledged_km_response_switches_for_multipacket_send() {
+        let (mut caller, mut listener) = quiet_encrypted_pair(CipherMode::Gcm, KeyLength::Aes256);
+        let now = Timestamp::from_micros(20_000_000);
+        let start = caller.next_sequence_number().expect("connected sender");
+        let first = capture_data_datagram(&mut caller, b"first protected packet", now);
+        assert!(matches!(SrtPacket::decode(&first), Ok(SrtPacket::Data(_))));
+        let ack = ack_datagram(
+            caller.socket_id(),
+            start.wrapping_add(1) & 0x7fff_ffff,
+            Some(8192),
+        );
+        caller
+            .feed_recv_buf(&ack, now.add_micros(1))
+            .expect("ACK clears the one-packet flight");
+        caller.wire_checker = None;
+        caller
+            .synchronize_send_sequence(start.wrapping_sub(1) & 0x7fff_ffff)
+            .expect("leave one remaining sequence position");
+        let crypto = caller.crypto.as_ref().expect("secured sender");
+        assert_eq!(crypto.key_state_for_test().tx_count, 1);
+        assert!(crypto.has_tx_sequence_space(1));
+        assert!(!crypto.has_tx_sequence_space(2));
+
+        caller
+            .provide_new_sek(
+                &fixture_key_vec(0x6B, KeyLength::Aes256.len()),
+                now.add_micros(2),
+            )
+            .expect("announce a replacement key");
+        let request = take_user_defined_datagram(&mut caller, SRT_CMD_KMREQ);
+        listener
+            .feed_recv_buf(&request, now.add_micros(2))
+            .expect("listener installs the replacement key");
+        let response = take_user_defined_datagram(&mut listener, SRT_CMD_KMRSP);
+        caller
+            .feed_recv_buf(&response, now.add_micros(3))
+            .expect("listener acknowledges the replacement key");
+        assert_eq!(
+            caller
+                .crypto
+                .as_ref()
+                .expect("secured caller")
+                .current_key(),
+            KeyFlag::Even,
+            "one remaining position keeps the active key for a single-packet send"
+        );
+
+        let max_payload = caller.effective_max_payload_size();
+        let payload = vec![0x5A; max_payload * 2];
+        caller
+            .send_message(&payload, now.add_micros(4))
+            .expect("the acknowledged replacement key admits the multi-packet send");
+        assert_eq!(
+            caller
+                .crypto
+                .as_ref()
+                .expect("secured caller")
+                .current_key(),
+            KeyFlag::Odd,
+            "the multi-packet send switches to the announced key"
+        );
+
+        let mut data_packets = 0;
+        while let Some(output) = caller.poll_output().expect("output materializes") {
+            if let ConnectionOutput::SendPacket(bytes) = output
+                && let Ok(SrtPacket::Data(packet)) = SrtPacket::decode(&bytes)
+            {
+                assert_eq!(packet.encryption_flag, KeyFlag::Odd.to_kk_field());
+                data_packets += 1;
+            }
+        }
+        assert!(
+            data_packets >= 2,
+            "the payload fragments into multiple DATA packets"
         );
     }
 }

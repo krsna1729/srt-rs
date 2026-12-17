@@ -1165,8 +1165,13 @@ pub struct PeerTable {
     /// established peer on this table's listener (the default).
     relocation: Option<TableRelocation>,
     /// Established peers whose promotion decision the Owner must carry out
-    /// (bind a connected socket, maybe move the session).
-    pending_promotions: Vec<(PhysicalPeerKey, srt_lifecycle::PromotionDecision)>,
+    /// (bind a connected socket, maybe move the session), with the layout
+    /// route generation captured when the decision was made.
+    pending_promotions: Vec<(
+        PhysicalPeerKey,
+        srt_lifecycle::PromotionDecision,
+        Option<u64>,
+    )>,
     /// Adopted (foreign) slots this table has freed: `(home member, slot)`.
     /// The home member holds them lent until told.
     released_slots: Vec<(usize, u32)>,
@@ -1220,6 +1225,7 @@ pub struct RelocatedLeg {
     pub(crate) home: usize,
     pub(crate) address: std::net::SocketAddr,
     pub(crate) socket_id: u32,
+    pub(crate) route_generation: Option<u64>,
     pub(crate) entry: Box<AdmissionPeer>,
 }
 
@@ -1230,6 +1236,7 @@ impl std::fmt::Debug for RelocatedLeg {
             .field("home", &self.home)
             .field("address", &self.address)
             .field("socket_id", &self.socket_id)
+            .field("route_generation", &self.route_generation)
             .finish_non_exhaustive()
     }
 }
@@ -1883,7 +1890,7 @@ impl PeerTable {
             // Broken members still own their slots and receive reservations.
             occupied = existing.group.members().len();
         }
-        for (pending, _) in &self.pending_promotions {
+        for (pending, _, _) in &self.pending_promotions {
             if Some(*pending) == physical {
                 continue;
             }
@@ -2364,14 +2371,16 @@ impl PeerTable {
     #[cold]
     #[inline(never)]
     fn queue_promotion(&mut self, physical: PhysicalPeerKey) -> bool {
-        let decision = self.promotion_decision(physical);
+        let (decision, route_generation) = self.promotion_decision(physical);
         match decision {
             srt_lifecycle::PromotionDecision::RelocateTo(_) => {
-                self.pending_promotions.push((physical, decision));
+                self.pending_promotions
+                    .push((physical, decision, route_generation));
                 return true;
             }
             srt_lifecycle::PromotionDecision::PromoteHere => {
-                self.pending_promotions.push((physical, decision));
+                self.pending_promotions
+                    .push((physical, decision, route_generation));
             }
             srt_lifecycle::PromotionDecision::StayOnListener => {}
         }
@@ -2381,8 +2390,11 @@ impl PeerTable {
 
     /// The promotion ladder for a just-established peer. Without a layout
     /// policy, or with a poisoned router, the peer stays on the listener.
-    fn promotion_decision(&self, physical: PhysicalPeerKey) -> srt_lifecycle::PromotionDecision {
-        let stay = srt_lifecycle::PromotionDecision::StayOnListener;
+    fn promotion_decision(
+        &self,
+        physical: PhysicalPeerKey,
+    ) -> (srt_lifecycle::PromotionDecision, Option<u64>) {
+        let stay = (srt_lifecycle::PromotionDecision::StayOnListener, None);
         let Some(policy) = self.relocation.as_ref() else {
             return stay;
         };
@@ -2393,7 +2405,7 @@ impl PeerTable {
         let Ok(mut router) = policy.router.lock() else {
             return stay;
         };
-        srt_lifecycle::decide_promotion(
+        let decision = srt_lifecycle::decide_promotion(
             policy.mode,
             physical.address,
             group,
@@ -2401,7 +2413,11 @@ impl PeerTable {
             &mut router,
             srt_lifecycle::RoutingMode::RoundRobin,
             policy.exclusive,
-        )
+        );
+        let route_generation = matches!(decision, srt_lifecycle::PromotionDecision::RelocateTo(_))
+            .then(|| router.route_generation(&physical.address))
+            .flatten();
+        (decision, route_generation)
     }
 
     /// Attach this table to a layout's promotion policy.
@@ -2436,7 +2452,7 @@ impl PeerTable {
             return 0;
         };
         let mut failed = 0;
-        for (physical, decision) in std::mem::take(&mut self.pending_promotions) {
+        for (physical, decision, route_generation) in std::mem::take(&mut self.pending_promotions) {
             if self.get_peer(&physical).is_none() {
                 continue;
             }
@@ -2452,6 +2468,7 @@ impl PeerTable {
                             home: member,
                             address: physical.address,
                             socket_id: physical.local_socket_id,
+                            route_generation,
                             entry: Box::new(entry),
                         };
                         done(PromotionWork::Relocate(Box::new(leg)), socket);
@@ -2470,8 +2487,21 @@ impl PeerTable {
 
     /// Take in a session relocated from another member, at its own socket
     /// ID, joining its bond group here. Returns the leg if this table cannot
-    /// hold it (full, or its slot is unexpectedly taken).
+    /// hold it (full, over its per-IP limit, or its slot is unexpectedly
+    /// taken). A refused leg releases its pending layout route here, so a
+    /// failed relocation ends the session's router entry exactly once; a
+    /// successful one keeps it until the session retires.
     pub(crate) fn adopt(&mut self, leg: Box<RelocatedLeg>) -> Result<(), Box<RelocatedLeg>> {
+        match self.try_adopt(leg) {
+            Ok(()) => Ok(()),
+            Err(leg) => {
+                self.release_failed_relocation(&leg);
+                Err(leg)
+            }
+        }
+    }
+
+    fn try_adopt(&mut self, leg: Box<RelocatedLeg>) -> Result<(), Box<RelocatedLeg>> {
         let window_bytes = leg.entry.conn.window_memory_bound_bytes();
         if let Some(affinity) = group_affinity_of(&leg.entry.conn)
             && self
@@ -2492,6 +2522,7 @@ impl PeerTable {
             >= self.config.max_established_peers
             || self.len() + self.retired_protocols.established + self.retired_protocols.half_open
                 >= self.config.max_peers
+            || self.peers_for_ip(leg.address.ip()) >= self.config.max_peers_per_ip
             || self.config.max_window_memory_bytes.is_some_and(|max| {
                 self.reserved_window_memory_bytes()
                     .saturating_add(window_bytes)
@@ -2527,6 +2558,27 @@ impl PeerTable {
         self.adopt_bonded_peer(physical);
         self.mark_ready_physical(physical);
         Ok(())
+    }
+
+    /// Release the layout route reserved for a relocation that this table
+    /// refused. Its home kept the assignment for a successful move; on
+    /// failure no table owns the session, so only this path releases it (the
+    /// home member's later `reclaim_lent_slot` only returns the slot). The
+    /// release is generation-guarded so that a route reissued at the same
+    /// address while the leg was in handoff is left untouched.
+    fn release_failed_relocation(&self, leg: &RelocatedLeg) {
+        if leg.entry.conn.peer_group_extension().is_none() {
+            return;
+        }
+        let Some(policy) = self.relocation.as_ref() else {
+            return;
+        };
+        let Some(route_generation) = leg.route_generation else {
+            return;
+        };
+        if let Ok(mut router) = policy.router.lock() {
+            router.release_if_generation(&leg.address, route_generation);
+        }
     }
 
     /// Freed adopted slots to report to their home members: `(home, slot)`.

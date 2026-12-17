@@ -420,6 +420,7 @@ const RX_RETIRED_CAPACITY: usize = 4;
 const TX_RETIRED_CAPACITY: usize = 4;
 const RX_SEQUENCE_MASK: u32 = 0x7fff_ffff;
 const RX_SEQUENCE_SPACE: u64 = 1 << 31;
+const TX_SEQUENCE_SPACE: u64 = 1 << 31;
 // One maximum flight of reordered DATA plus the usual KM preannouncement
 // lead. This is a fallback budget, not a claim that the sender has switched.
 const RX_PRIOR_SPAN: u64 = MAX_FLOW_WINDOW as u64 + CryptoContext::KM_PRE_ANNOUNCE_PERIOD;
@@ -707,7 +708,7 @@ pub(crate) struct KeyStateForTest {
 /// connection replaces its local TX material before permitting DATA.
 pub struct CryptoContext {
     /// Key Encrypting Key (derived via PBKDF2).
-    kek: Vec<u8>,
+    kek: Zeroizing<Vec<u8>>,
     /// Stream Encrypting Key (even).
     sek_even: Vec<u8>,
     /// Stream Encrypting Key (odd).
@@ -852,7 +853,7 @@ impl CryptoContext {
     ) -> Result<Self, Error> {
         reject_unsupported_suite(key_length, cipher_mode)?;
         let kek = derive_kek(passphrase.as_bytes(), &salt, key_length);
-        let sek = Zeroizing::new(unwrap_sek(&kek, wrapped_sek, key_length)?);
+        let sek = unwrap_sek(&kek, wrapped_sek, key_length)?;
         if sek.iter().all(|byte| *byte == 0) {
             return Err(Error::crypto_error("unwrapped SEK must not be all zero"));
         }
@@ -870,7 +871,7 @@ impl CryptoContext {
     /// The initial context: `sek` under `key_flag` in both directions.
     fn seeded(
         passphrase: &str,
-        kek: Vec<u8>,
+        kek: Zeroizing<Vec<u8>>,
         salt: [u8; 16],
         sek: &[u8],
         key_flag: KeyFlag,
@@ -1303,26 +1304,47 @@ impl CryptoContext {
         self.km_refresh_state
     }
 
-    /// Whether pre-announcing is needed (2^25 - 4000 packets).
+    /// Whether pre-announcing is needed: either the periodic packet cadence
+    /// threshold, low remaining nonce/sequence space, or a requested send that
+    /// does not fit the active key.
     pub fn should_pre_announce(&self) -> bool {
+        self.should_pre_announce_for(1)
+    }
+
+    pub(crate) fn should_pre_announce_for(&self, needed: u64) -> bool {
         self.km_refresh_state == KmRefreshState::Idle
-            && self.encrypted_packet_count >= Self::KM_REFRESH_PERIOD - Self::KM_PRE_ANNOUNCE_PERIOD
+            && (self.encrypted_packet_count
+                >= Self::KM_REFRESH_PERIOD - Self::KM_PRE_ANNOUNCE_PERIOD
+                || self.remaining_tx_sequence_space() < Self::KM_PRE_ANNOUNCE_PERIOD
+                || !self.tx_sequence_space_fits(needed))
     }
 
     /// A key's nonce is derived from the 31-bit wire sequence number. Count
     /// every position since the first use of the active transmit generation,
     /// including gaps, so cycling back to a previously used nonce is impossible.
     pub(crate) fn has_tx_sequence_space(&self, packets: usize) -> bool {
-        self.has_tx_sequence_space_after_skip(packets, 0)
+        self.tx_sequence_space_fits(packets as u64)
     }
 
     pub(crate) fn has_tx_sequence_space_after_skip(&self, packets: usize, skipped: u32) -> bool {
-        const SEQUENCE_SPACE: u64 = 1 << 31;
+        self.tx_sequence_space_fits(self.tx_sequence_space_needed_after_skip(packets, skipped))
+    }
+
+    pub(crate) fn tx_sequence_space_needed_after_skip(&self, packets: usize, skipped: u32) -> u64 {
+        (packets as u64).saturating_add(self.tx_skip_charge(skipped))
+    }
+
+    fn tx_sequence_space_fits(&self, needed: u64) -> bool {
+        self.tx_sequence_positions_consumed().saturating_add(needed) <= TX_SEQUENCE_SPACE
+    }
+
+    fn tx_sequence_positions_consumed(&self) -> u64 {
         self.encrypted_packet_count
             .saturating_add(self.skipped_tx_sequences)
-            .saturating_add(self.tx_skip_charge(skipped))
-            .saturating_add(packets as u64)
-            <= SEQUENCE_SPACE
+    }
+
+    fn remaining_tx_sequence_space(&self) -> u64 {
+        TX_SEQUENCE_SPACE.saturating_sub(self.tx_sequence_positions_consumed())
     }
 
     pub(crate) fn skip_tx_sequences(&mut self, skipped: u32) {
@@ -1405,10 +1427,15 @@ impl CryptoContext {
         }
     }
 
-    /// Whether a key switch is needed (2^25 packets).
+    /// Whether a key switch is needed (2^25 packets or exhausted nonce space).
     pub fn should_switch_key(&self) -> bool {
+        self.should_switch_key_for(1)
+    }
+
+    pub(crate) fn should_switch_key_for(&self, needed: u64) -> bool {
         self.km_refresh_state == KmRefreshState::PreAnnounce
-            && self.encrypted_packet_count >= Self::KM_REFRESH_PERIOD
+            && (self.encrypted_packet_count >= Self::KM_REFRESH_PERIOD
+                || !self.tx_sequence_space_fits(needed))
     }
 
     /// Whether the old key needs to be disposed of (2^25 + 4000 packets).
@@ -1559,7 +1586,7 @@ impl CryptoContext {
     ) -> Result<RxKeyUpdate, Error> {
         let derived = self
             .needs_kek_derivation(&salt)
-            .then(|| Zeroizing::new(derive_kek(&self.passphrase, &salt, self.key_length)));
+            .then(|| derive_kek(&self.passphrase, &salt, self.key_length));
         let kek = match &derived {
             Some(kek) => kek.as_slice(),
             None => self
@@ -1568,7 +1595,7 @@ impl CryptoContext {
         };
         // AES-KW accepts any multiple of eight bytes, so the unwrapped
         // length is the wire's claim until checked here.
-        let plain = Zeroizing::new(unwrap_sek(kek, wrapped, self.key_length)?);
+        let plain = unwrap_sek(kek, wrapped, self.key_length)?;
         let len = self.key_length.len();
         if plain.len() != keys.key_count() * len {
             return Err(Error::crypto_error("invalid SEK length"));
@@ -1647,8 +1674,8 @@ fn reject_unsupported_suite(key_length: KeyLength, cipher_mode: CipherMode) -> R
 }
 
 /// Derive the KEK via PBKDF2.
-fn derive_kek(passphrase: &[u8], salt: &[u8; 16], key_length: KeyLength) -> Vec<u8> {
-    let mut kek = vec![0u8; key_length.len()];
+fn derive_kek(passphrase: &[u8], salt: &[u8; 16], key_length: KeyLength) -> Zeroizing<Vec<u8>> {
+    let mut kek = Zeroizing::new(vec![0u8; key_length.len()]);
     // Use the salt's low 64 bits (8 bytes).
     let salt_lsb = &salt[8..16];
     pbkdf2_hmac::<Sha1>(passphrase, salt_lsb, PBKDF2_ITERATIONS, &mut kek);
@@ -1682,12 +1709,16 @@ fn wrap_sek(kek: &[u8], sek: &[u8], key_length: KeyLength) -> Result<Vec<u8>, Er
 }
 
 /// Unwrap the SEK with AES Key Wrap (RFC 3394).
-fn unwrap_sek(kek: &[u8], wrapped: &[u8], key_length: KeyLength) -> Result<Vec<u8>, Error> {
+fn unwrap_sek(
+    kek: &[u8],
+    wrapped: &[u8],
+    key_length: KeyLength,
+) -> Result<Zeroizing<Vec<u8>>, Error> {
     if wrapped.len() < 8 {
         return Err(Error::crypto_error("wrapped key too short"));
     }
 
-    let mut unwrapped = vec![0u8; wrapped.len() - 8];
+    let mut unwrapped = Zeroizing::new(vec![0u8; wrapped.len() - 8]);
     match key_length {
         KeyLength::Aes128 => {
             let kw = KwAes128::new_from_slice(kek)
@@ -1904,7 +1935,7 @@ mod tests {
         let unwrapped = unwrap_sek(&kek, &wrapped, KeyLength::Aes128)
             .expect("ラップ済み SEK のアンラップは成功する想定");
 
-        assert_eq!(sek, unwrapped);
+        assert_eq!(sek.as_slice(), unwrapped.as_slice());
     }
 
     #[test]
@@ -1986,6 +2017,66 @@ mod tests {
     }
 
     #[test]
+    fn test_km_refresh_skip_only_exhaustion_drives_rotation() {
+        let mut crypto = CryptoContext::new_sender(
+            "passphrase",
+            KeyLength::Aes128,
+            [0; 16],
+            &[0x42; 16],
+            CipherMode::Ctr,
+        )
+        .expect("sender context");
+        crypto.encrypted_packet_count = 1;
+        crypto.skip_tx_sequences((1 << 31) - 1);
+        assert!(crypto.has_tx_sequence_space(0), "exact exhaustion is legal");
+        assert!(
+            !crypto.has_tx_sequence_space(1),
+            "no space for another DATA"
+        );
+        assert!(
+            crypto.should_pre_announce(),
+            "exhausted nonce space must trigger pre-announce"
+        );
+        assert!(!crypto.should_switch_key(), "nothing announced yet");
+        crypto
+            .start_pre_announce(&[0x43; 16])
+            .expect("announce replacement");
+        assert!(
+            crypto.should_switch_key(),
+            "acknowledged pre-announce switches when no sequence space remains"
+        );
+        crypto.switch_key();
+        assert_eq!(crypto.current_key(), KeyFlag::Odd);
+        assert_eq!(crypto.encrypted_packet_count, 0);
+        assert_eq!(crypto.skipped_tx_sequences, 0);
+    }
+
+    #[test]
+    fn test_km_refresh_skips_do_not_count_toward_periodic_cadence() {
+        let mut crypto = CryptoContext::new_sender(
+            "passphrase",
+            KeyLength::Aes128,
+            [0; 16],
+            &[0x42; 16],
+            CipherMode::Ctr,
+        )
+        .expect("sender context");
+        crypto.encrypted_packet_count = CryptoContext::KM_REFRESH_PERIOD / 2;
+        crypto.skip_tx_sequences(CryptoContext::KM_REFRESH_PERIOD as u32);
+        assert!(
+            !crypto.should_pre_announce(),
+            "skips must not satisfy the periodic packet cadence"
+        );
+        crypto
+            .start_pre_announce(&[0x43; 16])
+            .expect("announce replacement");
+        assert!(
+            !crypto.should_switch_key(),
+            "remaining sequence space above zero must not switch early"
+        );
+    }
+
+    #[test]
     fn test_key_flag_kk_field_mapping() {
         assert_eq!(KeyFlag::Even.to_kk_field(), 0b01);
         assert_eq!(KeyFlag::Odd.to_kk_field(), 0b10);
@@ -2040,6 +2131,38 @@ mod tests {
 
         assert!(unwrap_sek(&kek, &[], KeyLength::Aes128).is_err());
         assert!(unwrap_sek(&kek, &[0; 7], KeyLength::Aes128).is_err());
+    }
+
+    #[test]
+    fn receiver_rejects_corrupted_wrapped_sek() {
+        let salt = [0x42; 16];
+        let sek = [0x24; 16];
+        let sender =
+            CryptoContext::new_sender("passphrase", KeyLength::Aes128, salt, &sek, CipherMode::Ctr)
+                .expect("valid sender");
+        let wrapped = sender.wrap_sek(KeyFlag::Even).expect("wrapped SEK");
+        let mut corrupted = wrapped.clone();
+        corrupted[0] ^= 0x01;
+        let error = CryptoContext::new_receiver(
+            "passphrase",
+            salt,
+            &corrupted,
+            KeyFlag::Even,
+            KeyLength::Aes128,
+            CipherMode::Ctr,
+        )
+        .expect_err("a corrupted wrapped SEK must fail AES-KW integrity");
+        assert!(error.reason.contains("unwrap"), "{}", error.reason);
+        let receiver = CryptoContext::new_receiver(
+            "passphrase",
+            salt,
+            &wrapped,
+            KeyFlag::Even,
+            KeyLength::Aes128,
+            CipherMode::Ctr,
+        )
+        .expect("the intact wrapped SEK still installs after a failed unwrap");
+        assert!(receiver.can_encrypt_current_key());
     }
 
     #[test]

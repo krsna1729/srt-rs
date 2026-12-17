@@ -27,10 +27,12 @@ pub fn worker_count(requested: usize, available_parallelism: usize) -> usize {
 pub struct WorkerRouter<K> {
     tuple_workers: HashMap<K, usize>,
     tuple_groups: HashMap<K, LogicalGroupKey>,
+    tuple_generations: HashMap<K, u64>,
     group_workers: HashMap<LogicalGroupKey, usize>,
     group_tuple_counts: HashMap<LogicalGroupKey, usize>,
     worker_tuple_counts: Vec<usize>,
     next_worker: usize,
+    next_generation: u64,
 }
 
 impl<K> WorkerRouter<K>
@@ -43,16 +45,24 @@ where
         Self {
             tuple_workers: HashMap::new(),
             tuple_groups: HashMap::new(),
+            tuple_generations: HashMap::new(),
             group_workers: HashMap::new(),
             group_tuple_counts: HashMap::new(),
             worker_tuple_counts: vec![0; worker_count.max(1)],
             next_worker: 0,
+            next_generation: 0,
         }
     }
 
     /// Assign a transport key, preserving any existing tuple or group owner.
+    /// Every assignment refreshes the tuple's route generation so a delayed
+    /// release of an older session cannot remove a newer route at the same
+    /// key.
     pub fn assign(&mut self, key: K, group: Option<GroupAffinity>, mode: RoutingMode) -> usize {
+        self.next_generation = self.next_generation.wrapping_add(1);
+        let generation = self.next_generation;
         if let Some(worker) = self.tuple_workers.get(&key).copied() {
+            self.tuple_generations.insert(key.clone(), generation);
             if let Some(group) = group {
                 self.register_group(key, worker, group);
             }
@@ -64,6 +74,7 @@ where
             .and_then(|affinity| self.group_workers.get(&affinity.logical_key()).copied())
             .unwrap_or_else(|| self.select_worker(mode));
         self.tuple_workers.insert(key.clone(), worker);
+        self.tuple_generations.insert(key.clone(), generation);
         self.worker_tuple_counts[worker] = self.worker_tuple_counts[worker].saturating_add(1);
         if let Some(group) = group {
             self.register_group(key, worker, group);
@@ -71,10 +82,17 @@ where
         worker
     }
 
+    /// The current route generation for `key`, if the tuple is routed.
+    #[must_use]
+    pub fn route_generation(&self, key: &K) -> Option<u64> {
+        self.tuple_generations.get(key).copied()
+    }
+
     /// Release one transport key and drop its logical group when its final
     /// physical leg disconnects.
     pub fn release(&mut self, key: &K) -> Option<LogicalGroupKey> {
         let worker = self.tuple_workers.remove(key)?;
+        self.tuple_generations.remove(key);
         self.worker_tuple_counts[worker] = self.worker_tuple_counts[worker].saturating_sub(1);
         if let Some(group_key) = self.tuple_groups.remove(key)
             && let Some(count) = self.group_tuple_counts.get_mut(&group_key)
@@ -87,6 +105,17 @@ where
             }
         }
         None
+    }
+
+    /// Release `key` only if it still belongs to `generation`. Returns `None`
+    /// when the generation is stale or the tuple was already released, and
+    /// otherwise the released group key only when this tuple was its last
+    /// member, matching [`Self::release`].
+    pub fn release_if_generation(&mut self, key: &K, generation: u64) -> Option<LogicalGroupKey> {
+        if self.tuple_generations.get(key).copied() != Some(generation) {
+            return None;
+        }
+        self.release(key)
     }
 
     /// Number of currently owned transport keys.

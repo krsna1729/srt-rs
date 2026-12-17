@@ -395,6 +395,12 @@ impl EncryptionConfig {
     /// production; this method exists for controlled key management and tests.
     #[must_use]
     pub fn explicit_material(mut self, salt: [u8; 16], sek: Vec<u8>) -> Self {
+        if let Some(old_salt) = self.explicit_salt.as_mut() {
+            old_salt.zeroize();
+        }
+        if let Some(old_sek) = self.explicit_sek.as_mut() {
+            old_sek.zeroize();
+        }
         self.explicit_salt = Some(salt);
         self.explicit_sek = Some(sek);
         self
@@ -1130,13 +1136,18 @@ impl SessionConfig {
 
     fn materialized_options(&self) -> Result<ConnectionOptions, ConfigError> {
         self.validate()?;
+        let socket_id = if self.connection.socket_id == 0 {
+            random_nonzero_u32("session.socket_id")?
+        } else {
+            self.connection.socket_id
+        };
+        let initial_seq = match self.connection.initial_seq {
+            Some(initial_seq) => Some(initial_seq),
+            None => Some(random_u32("session.initial_seq")? & 0x7fff_ffff),
+        };
         let mut options = self.connection.clone();
-        if options.socket_id == 0 {
-            options.socket_id = random_nonzero_u32("session.socket_id")?;
-        }
-        if options.initial_seq.is_none() {
-            options.initial_seq = Some(random_u32("session.initial_seq")? & 0x7fff_ffff);
-        }
+        options.socket_id = socket_id;
+        options.initial_seq = initial_seq;
         Ok(options)
     }
 
@@ -1942,7 +1953,15 @@ impl ListenerConfig {
         let transport = self.transport.resolve(runtime.capabilities())?;
         check_socket_memory_budget(&self.admission, transport)?;
         let mut session = self.session.clone();
-        session.connection = session.materialized_options()?;
+        let options = match session.materialized_options() {
+            Ok(options) => options,
+            Err(error) => {
+                session.clear_owned_secrets();
+                return Err(error);
+            }
+        };
+        session.clear_owned_secrets();
+        session.connection = options;
         let cookie_routing = match self.admission.cookie_routing {
             CookieRoutingPolicy::Auto => transport.topology.uses_reuse_port(),
             CookieRoutingPolicy::Enabled => true,
@@ -2117,11 +2136,12 @@ impl CallerConfig {
     pub fn prepare(&self, runtime: RuntimeFlavor) -> Result<PreparedCaller, ConfigError> {
         self.session.validate()?;
         self.connect.validate()?;
+        let transport = self.transport.resolve(runtime.capabilities())?;
         Ok(PreparedCaller {
             remote: self.remote,
             local_bind: self.local_bind,
             session: self.session.clone(),
-            transport: self.transport.resolve(runtime.capabilities())?,
+            transport,
             connect: self.connect,
         })
     }
@@ -2731,6 +2751,15 @@ mod tests {
 
     fn address(port: u16) -> SocketAddr {
         SocketAddr::from(([127, 0, 0, 1], port))
+    }
+
+    #[test]
+    fn explicit_material_replacement_keeps_latest_material() {
+        let encryption = EncryptionConfig::new("production-secret")
+            .explicit_material([1; 16], vec![2; 32])
+            .explicit_material([3; 16], vec![4; 32]);
+        assert_eq!(encryption.explicit_salt, Some([3; 16]));
+        assert_eq!(encryption.explicit_sek, Some(vec![4; 32]));
     }
 
     #[test]
