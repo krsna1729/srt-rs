@@ -506,6 +506,28 @@ mod tests {
     }
 
     #[test]
+    fn route_generation_refreshes_on_reissue_and_guards_stale_release() {
+        let mut router = WorkerRouter::new(2);
+        let key = SocketAddr::from(([127, 0, 0, 1], 20_001));
+        let affinity = group(Some("publish:camera\0"));
+        router.assign(key, Some(affinity.clone()), RoutingMode::RoundRobin);
+        let first = router.route_generation(&key).expect("assigned route");
+
+        router.assign(key, Some(affinity.clone()), RoutingMode::RoundRobin);
+        let second = router.route_generation(&key).expect("reissued route");
+        assert_ne!(first, second, "reissuing a tuple advances its generation");
+        assert_eq!(router.release_if_generation(&key, first), None);
+        assert_eq!(router.active_tuple_count(), 1);
+        assert_eq!(router.active_group_count(), 1);
+        assert_eq!(
+            router.release_if_generation(&key, second),
+            Some(affinity.logical_key())
+        );
+        assert_eq!(router.active_tuple_count(), 0);
+        assert_eq!(router.active_group_count(), 0);
+    }
+
+    #[test]
     fn stream_id_is_part_of_logical_group_identity() {
         let mut router = WorkerRouter::new(2);
         let first = SocketAddr::from(([127, 0, 0, 1], 21_001));

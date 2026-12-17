@@ -4875,6 +4875,100 @@ mod tests {
         connection
     }
 
+    fn relocation_member(
+        limits: PeerTableConfig,
+        member: usize,
+        router: &crate::admission::SharedWorkerRouter,
+    ) -> PeerTable {
+        use crate::admission::TableRelocation;
+        let mut table = PeerTable::with_partition(limits, member, 2);
+        table.set_relocation(TableRelocation {
+            mode: srt_lifecycle::Promotion::Relocate,
+            member,
+            router: router.clone(),
+            exclusive: true,
+        });
+        table
+    }
+
+    fn router_counts(router: &crate::admission::SharedWorkerRouter) -> (usize, usize) {
+        let router = router.lock().expect("router lock");
+        (router.active_tuple_count(), router.active_group_count())
+    }
+
+    fn assign_route(
+        router: &crate::admission::SharedWorkerRouter,
+        address: std::net::SocketAddr,
+        extension: srt_proto::handshake::GroupExtensionData,
+    ) {
+        let affinity = srt_lifecycle::GroupAffinity {
+            group_id: extension.group_id,
+            stream_id: None,
+            extension,
+        };
+        router.lock().expect("router lock").assign(
+            address,
+            Some(affinity),
+            srt_lifecycle::RoutingMode::RoundRobin,
+        );
+    }
+
+    fn established_bonded_leg(
+        table: &mut PeerTable,
+        address: std::net::SocketAddr,
+        socket_id: u32,
+        extension: srt_proto::handshake::GroupExtensionData,
+        options: &AdmissionOptions,
+        telemetry: &IngressTelemetry,
+    ) -> SrtConnection {
+        let (mut caller, conclusion) = prepare_conclusion_with_options(
+            table,
+            address,
+            ConnectionOptions {
+                socket_id,
+                initial_seq: Some(1234),
+                group_extension: Some(extension),
+                ..ConnectionOptions::default()
+            },
+            options,
+            telemetry,
+        );
+        finish_conclusion(table, address, &mut caller, &conclusion, options, telemetry);
+        caller
+    }
+
+    fn take_relocation(source: &mut PeerTable) -> (Box<crate::admission::RelocatedLeg>, u32) {
+        use crate::admission::PromotionWork;
+        let mut moved = Vec::new();
+        assert_eq!(
+            source.take_promotions(|_| Some(()), |work, ()| moved.push(work)),
+            0
+        );
+        assert_eq!(moved.len(), 1, "one pending relocation");
+        let PromotionWork::Relocate(leg) = moved.pop().expect("relocation work") else {
+            panic!("expected a relocation")
+        };
+        let slot = source.slot_index_for_socket_id(leg.socket_id) as u32;
+        (leg, slot)
+    }
+
+    fn relocation_extension() -> srt_proto::handshake::GroupExtensionData {
+        srt_proto::handshake::GroupExtensionData {
+            group_id: srt_proto::handshake::SRTGROUP_MASK | 83,
+            group_type: srt_proto::handshake::GroupType::Broadcast,
+            flags: 0,
+            weight: 1,
+        }
+    }
+
+    fn new_relocation_router() -> crate::admission::SharedWorkerRouter {
+        std::sync::Arc::new(std::sync::Mutex::new(srt_lifecycle::WorkerRouter::new(2)))
+    }
+
+    fn relocation_address(index: usize) -> std::net::SocketAddr {
+        std::net::SocketAddr::from(([127, 0, 0, 1], 31_000 + index as u16))
+    }
+
     /// Two members of a `Relocate` layout with a shared router, and one
     /// Broadcast publisher whose legs the "kernel" (`route`) hashes to
     /// different members. Returns the members, the route after the run, how
@@ -5338,6 +5432,325 @@ mod tests {
             "a release applies once"
         );
         assert_eq!(members[source].lent_slot_count(), 0);
+    }
+
+    /// Repeated failed relocations on one shared router must not grow its
+    /// tuple or group maps when the target's per-IP limit refuses them, and
+    /// the home slot release must not release a route replaced in between.
+    #[test]
+    #[expect(
+        clippy::cognitive_complexity,
+        reason = "linear relocation accounting scenario with one assertion per invariant"
+    )]
+    fn failed_relocation_releases_router_once_without_per_ip_leak() {
+        let extension = relocation_extension();
+        let options = bonded_listener_options(0x2222);
+        let telemetry = IngressTelemetry::new();
+        let failed_router = new_relocation_router();
+        let limits = PeerTableConfig {
+            max_peers_per_ip: 1,
+            ..PeerTableConfig::default()
+        };
+        let mut target = relocation_member(limits, 0, &failed_router);
+        let mut source = relocation_member(limits, 1, &failed_router);
+        let seed = relocation_address(0);
+        let _seed =
+            established_bonded_leg(&mut target, seed, 0x5100, extension, &options, &telemetry);
+        assert_eq!(router_counts(&failed_router), (1, 1));
+        for attempt in 0..4usize {
+            let leg = relocation_address(attempt + 1);
+            let _caller = established_bonded_leg(
+                &mut source,
+                leg,
+                0x5101 + attempt as u32,
+                extension,
+                &options,
+                &telemetry,
+            );
+            assert_eq!(
+                router_counts(&failed_router),
+                (2, 1),
+                "the seed and the pending leg are both routed"
+            );
+            let (relocated, slot) = take_relocation(&mut source);
+            let returned = target
+                .adopt(relocated)
+                .expect_err("the target already holds one peer from this source IP");
+            assert_eq!(
+                returned.entry.conn.state(),
+                srt_proto::ConnectionState::Connected
+            );
+            assert_eq!(returned.home, 1);
+            assert_eq!(
+                router_counts(&failed_router),
+                (1, 1),
+                "repeated failures retain only the seed route"
+            );
+            assert_eq!(
+                (
+                    source.len(),
+                    source.established_count(),
+                    source.lent_slot_count()
+                ),
+                (0, 0, 1)
+            );
+            assert_eq!(source.peers_for_ip(seed.ip()), 0);
+            assert_eq!(
+                (target.len(), target.established_count()),
+                (1, 1),
+                "failed adoption charged nothing to the target"
+            );
+            assert_eq!(target.peers_for_ip(seed.ip()), 1);
+
+            // A new session reuses the failed leg's address before the home
+            // member processes the slot release: reclaiming the slot must not
+            // release that new route as well.
+            assign_route(&failed_router, leg, extension);
+            assert_eq!(router_counts(&failed_router), (2, 1));
+            assert!(source.reclaim_lent_slot(slot));
+            assert!(!source.reclaim_lent_slot(slot), "a release applies once");
+            assert_eq!(
+                router_counts(&failed_router),
+                (2, 1),
+                "the home slot release double-released the reissued route"
+            );
+            failed_router.lock().expect("router lock").release(&leg);
+            assert_eq!(router_counts(&failed_router), (1, 1));
+        }
+        let group = target
+            .logical_peer_ids_for_test()
+            .into_iter()
+            .next()
+            .expect("seed group");
+        assert!(matches!(
+            target.remove(group),
+            Some(RemovedLogicalPeer::Group(legs)) if legs.len() == 1
+        ));
+        assert_eq!(router_counts(&failed_router), (0, 0));
+        assert_eq!(target.peers_for_ip(seed.ip()), 0);
+    }
+
+    /// A failed adoption must not release a route reissued at the same tuple
+    /// while the relocated leg was in handoff.
+    #[test]
+    #[expect(
+        clippy::cognitive_complexity,
+        reason = "linear relocation accounting scenario with one assertion per invariant"
+    )]
+    fn failed_relocation_does_not_release_route_reissued_during_handoff() {
+        let extension = relocation_extension();
+        let options = bonded_listener_options(0x2222);
+        let telemetry = IngressTelemetry::new();
+        let router = new_relocation_router();
+        let limits = PeerTableConfig {
+            max_peers_per_ip: 1,
+            ..PeerTableConfig::default()
+        };
+        let mut target = relocation_member(limits, 0, &router);
+        let mut source = relocation_member(limits, 1, &router);
+        let seed = relocation_address(210);
+        let leg = relocation_address(211);
+        let _seed =
+            established_bonded_leg(&mut target, seed, 0x6200, extension, &options, &telemetry);
+        let _source =
+            established_bonded_leg(&mut source, leg, 0x6201, extension, &options, &telemetry);
+        let old_generation = router
+            .lock()
+            .expect("router lock")
+            .route_generation(&leg)
+            .expect("old route generation");
+        let (relocated, slot) = take_relocation(&mut source);
+
+        // Reissue the tuple for a new leg before the old failed adopt runs.
+        assign_route(&router, leg, extension);
+        let new_generation = router
+            .lock()
+            .expect("router lock")
+            .route_generation(&leg)
+            .expect("reissued route generation");
+        assert_ne!(
+            old_generation, new_generation,
+            "reissuing the same tuple must advance its route generation"
+        );
+        assert_eq!(router_counts(&router), (2, 1));
+
+        let returned = target
+            .adopt(relocated)
+            .expect_err("the target already holds one peer from this source IP");
+        assert_eq!(returned.home, 1);
+        assert_eq!(
+            router_counts(&router),
+            (2, 1),
+            "the stale failed adoption must not remove the reissued route"
+        );
+        assert_eq!(target.peers_for_ip(seed.ip()), 1);
+        assert_eq!(source.peers_for_ip(seed.ip()), 0);
+        assert!(source.reclaim_lent_slot(slot));
+        assert_eq!(
+            router_counts(&router),
+            (2, 1),
+            "the home slot release remains inert for the reissued route"
+        );
+
+        let stale_release = {
+            let mut guard = router.lock().expect("router lock");
+            guard.release_if_generation(&leg, old_generation)
+        };
+        assert!(stale_release.is_none());
+        assert_eq!(
+            router_counts(&router),
+            (2, 1),
+            "a stale generation release must decrement nothing"
+        );
+        {
+            let mut guard = router.lock().expect("router lock");
+            let _ = guard.release_if_generation(&leg, new_generation);
+        }
+        assert_eq!(
+            router_counts(&router),
+            (1, 1),
+            "the current generation releases the reissued route"
+        );
+
+        let group = target
+            .logical_peer_ids_for_test()
+            .into_iter()
+            .next()
+            .expect("seed group");
+        assert!(matches!(
+            target.remove(group),
+            Some(RemovedLogicalPeer::Group(legs)) if legs.len() == 1
+        ));
+        assert_eq!(router_counts(&router), (0, 0));
+        assert_eq!(target.peers_for_ip(seed.ip()), 0);
+    }
+
+    /// Destination adoption enforces `max_peers_per_ip` before committing
+    /// the leg, without charging the target or retaining the home's source
+    /// count.
+    #[test]
+    fn adoption_enforces_destination_max_peers_per_ip() {
+        let extension = relocation_extension();
+        let options = bonded_listener_options(0x2222);
+        let telemetry = IngressTelemetry::new();
+        let router = new_relocation_router();
+        let limits = PeerTableConfig {
+            max_peers_per_ip: 1,
+            ..PeerTableConfig::default()
+        };
+        let mut target = relocation_member(limits, 0, &router);
+        let mut source = relocation_member(PeerTableConfig::default(), 1, &router);
+        let seed = relocation_address(220);
+        let leg = relocation_address(221);
+        let _seed =
+            established_bonded_leg(&mut target, seed, 0x6300, extension, &options, &telemetry);
+        let _source =
+            established_bonded_leg(&mut source, leg, 0x6301, extension, &options, &telemetry);
+        assert_eq!(target.peers_for_ip(seed.ip()), 1);
+        let (relocated, slot) = take_relocation(&mut source);
+
+        let returned = target
+            .adopt(relocated)
+            .expect_err("destination max_peers_per_ip must refuse another peer from the IP");
+        assert_eq!(returned.home, 1);
+        assert_eq!(
+            returned.entry.conn.state(),
+            srt_proto::ConnectionState::Connected
+        );
+        assert_eq!(target.peers_for_ip(seed.ip()), 1);
+        assert_eq!((target.len(), target.established_count()), (1, 1));
+        assert_eq!(source.peers_for_ip(seed.ip()), 0);
+        assert!(source.reclaim_lent_slot(slot));
+
+        let group = target
+            .logical_peer_ids_for_test()
+            .into_iter()
+            .next()
+            .expect("seed group");
+        assert!(matches!(
+            target.remove(group),
+            Some(RemovedLogicalPeer::Group(legs)) if legs.len() == 1
+        ));
+        assert_eq!(router_counts(&router), (0, 0));
+        assert_eq!(target.peers_for_ip(seed.ip()), 0);
+    }
+
+    /// A successful relocation keeps both tuple routes until retirement and
+    /// releases them once; its home slot release is likewise inert.
+    #[test]
+    #[expect(
+        clippy::cognitive_complexity,
+        reason = "linear relocation accounting scenario with one assertion per invariant"
+    )]
+    fn successful_relocation_keeps_router_until_retirement_and_releases_once() {
+        let extension = relocation_extension();
+        let options = bonded_listener_options(0x2222);
+        let telemetry = IngressTelemetry::new();
+        let success_router = new_relocation_router();
+        let limits = PeerTableConfig {
+            max_peers_per_ip: 2,
+            ..PeerTableConfig::default()
+        };
+        let mut target = relocation_member(limits, 0, &success_router);
+        let mut source = relocation_member(limits, 1, &success_router);
+        let seed = relocation_address(100);
+        let leg = relocation_address(101);
+        let _seed =
+            established_bonded_leg(&mut target, seed, 0x6000, extension, &options, &telemetry);
+        let _caller =
+            established_bonded_leg(&mut source, leg, 0x6001, extension, &options, &telemetry);
+        let (relocated, source_slot) = take_relocation(&mut source);
+        target.adopt(relocated).expect("target has room");
+        assert_eq!(router_counts(&success_router), (2, 1));
+        assert_eq!(
+            (
+                source.len(),
+                source.established_count(),
+                source.lent_slot_count()
+            ),
+            (0, 0, 1)
+        );
+        assert_eq!(source.peers_for_ip(seed.ip()), 0);
+        assert_eq!((target.len(), target.established_count()), (2, 2));
+        assert_eq!(target.peers_for_ip(seed.ip()), 2);
+        assert_eq!(target.bonded_stats()[0].connection.legs.len(), 2);
+
+        let group = target
+            .logical_peer_ids_for_test()
+            .into_iter()
+            .next()
+            .expect("joined group");
+        assert!(matches!(
+            target.remove(group),
+            Some(RemovedLogicalPeer::Group(legs)) if legs.len() == 2
+        ));
+        assert_eq!(
+            router_counts(&success_router),
+            (0, 0),
+            "retirement releases both routes once"
+        );
+        assert_eq!(target.peers_for_ip(seed.ip()), 0);
+        let mut released = Vec::new();
+        target.take_released_slots(&mut released);
+        assert_eq!(released.len(), 1);
+        let (home, slot) = released[0];
+        assert_eq!(home, 1);
+        assert_eq!(slot, source_slot);
+
+        // As on the failed path, a route reissued at the relocated address is
+        // untouched by the home member's later slot release.
+        assign_route(&success_router, leg, extension);
+        assert_eq!(router_counts(&success_router), (1, 1));
+        assert!(source.reclaim_lent_slot(slot));
+        assert!(!source.reclaim_lent_slot(slot), "a release applies once");
+        assert_eq!(
+            router_counts(&success_router),
+            (1, 1),
+            "the home slot release double-released the reissued route"
+        );
+        assert_eq!(source.lent_slot_count(), 0);
+        success_router.lock().expect("router lock").release(&leg);
+        assert_eq!(router_counts(&success_router), (0, 0));
     }
 
     #[test]

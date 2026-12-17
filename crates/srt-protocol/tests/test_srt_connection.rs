@@ -2495,8 +2495,7 @@ fn key_rotation_exchanges_km_control_packets_and_data_keeps_flowing() {
     assert_eq!(listener.state(), ConnectionState::Connected);
 }
 
-#[test]
-fn automatic_key_refresh_rejects_nonce_reuse_before_admission() {
+fn assert_nonce_reuse_rejected_before_admission(automatic_key_refresh: bool) {
     let options = || ConnectionOptions {
         passphrase: Some("rotation-passphrase".to_owned()),
         cipher_mode: CipherMode::Gcm,
@@ -2507,7 +2506,9 @@ fn automatic_key_refresh_rejects_nonce_reuse_before_admission() {
         let mut caller = SrtConnection::new_caller(options());
         let mut listener = SrtConnection::new_listener(options());
         establish_connection(&mut caller, &mut listener).expect("encrypted handshake");
-        caller.enable_automatic_key_refresh();
+        if automatic_key_refresh {
+            caller.enable_automatic_key_refresh();
+        }
         caller
     };
 
@@ -2539,6 +2540,16 @@ fn automatic_key_refresh_rejects_nonce_reuse_before_admission() {
         .unwrap_err();
     assert_eq!(err.kind, ErrorKind::CryptoError);
     assert_eq!(aligned.next_sequence_number(), Some(used));
+}
+
+#[test]
+fn automatic_key_refresh_rejects_nonce_reuse_before_admission() {
+    assert_nonce_reuse_rejected_before_admission(true);
+}
+
+#[test]
+fn manual_key_refresh_rejects_nonce_reuse_before_admission() {
+    assert_nonce_reuse_rejected_before_admission(false);
 }
 
 /// V01: sequence numbers wrapping mid-stream (the 31-bit space SRT DATA
