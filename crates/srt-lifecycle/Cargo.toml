@@ -1,6 +1,6 @@
 [package]
 name = "srt-lifecycle"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.96"
 publish = false
@@ -12,7 +12,7 @@ repository = "https://github.com/krsna1729/srt-rs"
 include = ["/src/**", "LICENSE", "README.md"]
 
 [dependencies]
-srt_proto = { package = "srt-proto", version = "=0.1.0", path = "../srt-protocol" }
+srt_proto = { package = "srt-proto", version = "=1.0.0", path = "../srt-protocol" }
 # SYN-cookie MAC (`cookie.rs`): the HMAC-SHA1 the protocol crate already
 # uses for its key derivation, so no new crate enters the tree.
 hmac = "0.13"
