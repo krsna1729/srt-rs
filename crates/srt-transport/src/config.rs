@@ -2755,11 +2755,15 @@ mod tests {
 
     #[test]
     fn explicit_material_replacement_keeps_latest_material() {
+        let first_salt: [u8; 16] = std::array::from_fn(|i| (i + 1) as u8);
+        let first_sek: Vec<u8> = (0..32).map(|i| (i + 2) as u8).collect();
+        let second_salt: [u8; 16] = std::array::from_fn(|i| (i + 3) as u8);
+        let second_sek: Vec<u8> = (0..32).map(|i| (i + 4) as u8).collect();
         let encryption = EncryptionConfig::new("production-secret")
-            .explicit_material([1; 16], vec![2; 32])
-            .explicit_material([3; 16], vec![4; 32]);
-        assert_eq!(encryption.explicit_salt, Some([3; 16]));
-        assert_eq!(encryption.explicit_sek, Some(vec![4; 32]));
+            .explicit_material(first_salt, first_sek)
+            .explicit_material(second_salt, second_sek.clone());
+        assert_eq!(encryption.explicit_salt, Some(second_salt));
+        assert_eq!(encryption.explicit_sek, Some(second_sek));
     }
 
     #[test]

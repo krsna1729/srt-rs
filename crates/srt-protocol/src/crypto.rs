@@ -2016,16 +2016,17 @@ mod tests {
         assert!(crypto.should_pre_announce());
     }
 
+    fn test_crypto_bytes(seed: u8) -> [u8; 16] {
+        std::array::from_fn(|i| seed.wrapping_add(i as u8))
+    }
+
     #[test]
     fn test_km_refresh_skip_only_exhaustion_drives_rotation() {
-        let mut crypto = CryptoContext::new_sender(
-            "passphrase",
-            KeyLength::Aes128,
-            [0; 16],
-            &[0x42; 16],
-            CipherMode::Ctr,
-        )
-        .expect("sender context");
+        let salt = test_crypto_bytes(0);
+        let sek = test_crypto_bytes(0x42);
+        let mut crypto =
+            CryptoContext::new_sender("passphrase", KeyLength::Aes128, salt, &sek, CipherMode::Ctr)
+                .expect("sender context");
         crypto.encrypted_packet_count = 1;
         crypto.skip_tx_sequences((1 << 31) - 1);
         assert!(crypto.has_tx_sequence_space(0), "exact exhaustion is legal");
@@ -2053,14 +2054,11 @@ mod tests {
 
     #[test]
     fn test_km_refresh_skips_do_not_count_toward_periodic_cadence() {
-        let mut crypto = CryptoContext::new_sender(
-            "passphrase",
-            KeyLength::Aes128,
-            [0; 16],
-            &[0x42; 16],
-            CipherMode::Ctr,
-        )
-        .expect("sender context");
+        let salt = test_crypto_bytes(0);
+        let sek = test_crypto_bytes(0x42);
+        let mut crypto =
+            CryptoContext::new_sender("passphrase", KeyLength::Aes128, salt, &sek, CipherMode::Ctr)
+                .expect("sender context");
         crypto.encrypted_packet_count = CryptoContext::KM_REFRESH_PERIOD / 2;
         crypto.skip_tx_sequences(CryptoContext::KM_REFRESH_PERIOD as u32);
         assert!(
@@ -2135,8 +2133,8 @@ mod tests {
 
     #[test]
     fn receiver_rejects_corrupted_wrapped_sek() {
-        let salt = [0x42; 16];
-        let sek = [0x24; 16];
+        let salt = test_crypto_bytes(0x42);
+        let sek = test_crypto_bytes(0x24);
         let sender =
             CryptoContext::new_sender("passphrase", KeyLength::Aes128, salt, &sek, CipherMode::Ctr)
                 .expect("valid sender");
