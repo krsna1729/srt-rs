@@ -1,6 +1,6 @@
 [package]
 name = "srt-transport"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 rust-version = "1.96"
 publish = false
@@ -12,11 +12,11 @@ repository = "https://github.com/krsna1729/srt-rs"
 include = ["/src/**", "/tests/**", "/benches/**", "/examples/**", "LICENSE", "README.md"]
 
 [dependencies]
-srt_proto = { package = "srt-proto", version = "=1.0.0", path = "../srt-protocol" }
+srt_proto = { package = "srt-proto", version = "=1.1.0", path = "../srt-protocol" }
 # The admission table applies admission policy (cookie routing, terminal
 # checks), so mechanism depends on policy. Acyclic: lifecycle depends only
 # on the protocol crate and never on this one.
-srt-lifecycle = { version = "=1.0.0", path = "../srt-lifecycle" }
+srt-lifecycle = { version = "=1.1.0", path = "../srt-lifecycle" }
 getrandom = "0.4"
 # `BytesRecvBatch`: datagrams received straight into refcounted chunks, so a
 # DATA payload is a zero-copy slice (`SrtConnection::feed_recv_bytes`).
