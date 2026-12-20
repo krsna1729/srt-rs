@@ -305,7 +305,7 @@ impl SrtGroup {
         Ok(sent)
     }
 
-    /// One Backup send. After a carrier stops hearing from its peer, or its
+    /// One Backup send. After a carrier stops making ACK progress, or its
     /// window fills, a standby can take over by replaying the unacknowledged
     /// flight before the new payload. Partial takeovers are refused, except
     /// that live drop skips what the history bound evicted.
@@ -370,14 +370,14 @@ impl SrtGroup {
         let admitted = sender
             .oldest_packet_time()?
             .max(self.backup_carrier_started_at);
-        let heard = connection
-            .last_recv_time()
-            .unwrap_or_default()
-            .max(admitted);
+        // Reverse-path controls prove the peer is alive, not that the
+        // carrier's forward DATA path works. Only cumulative ACK progress
+        // or the beginning of a new submitted flight restarts this clock.
+        let progress = connection.send_progress_at().max(admitted);
         let timeout = self.backup_stability_timeout_micros(member.id)?;
         // Preserve the strict stability test: elapsed time must exceed the
         // threshold. The first eligible microsecond is the scheduled wake.
-        Some(heard.add_micros(timeout + 1))
+        Some(progress.add_micros(timeout + 1))
     }
 
     /// Prepare the member at `index` to carry the next Backup send: the

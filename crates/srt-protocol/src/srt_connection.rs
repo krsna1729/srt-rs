@@ -939,8 +939,8 @@ pub struct SrtConnection {
     /// even if it arrives in the same ingress batch as CONCLUSION.
     pending_group_receive_time: Option<GroupReceiveTime>,
 
-    /// Last ACK send time.
-    last_ack_time: Option<Timestamp>,
+    /// When the submitted DATA flight began or last made cumulative ACK progress.
+    send_progress_at: Timestamp,
     /// Last NAK send time.
     last_nak_time: Option<Timestamp>,
     /// Loss sequence the next periodic NAK resumes from (oldest first), when
@@ -1563,7 +1563,7 @@ impl SrtConnection {
             timer_productive: 0,
             emitted_datagrams: 0,
             pending_group_receive_time: None,
-            last_ack_time: None,
+            send_progress_at: Timestamp::default(),
             last_nak_time: None,
             periodic_nak_resume: None,
             periodic_nak_packets: Vec::new(),
@@ -1635,7 +1635,7 @@ impl SrtConnection {
             timer_productive: 0,
             emitted_datagrams: 0,
             pending_group_receive_time: None,
-            last_ack_time: None,
+            send_progress_at: Timestamp::default(),
             last_nak_time: None,
             periodic_nak_resume: None,
             periodic_nak_packets: Vec::new(),
@@ -2084,7 +2084,6 @@ impl SrtConnection {
         if let Some(crypto) = self.crypto.as_deref_mut() {
             crypto.start_rx_sequence(peer_initial_seq);
         }
-        self.last_ack_time = Some(now);
         self.last_nak_time = Some(now);
         self.periodic_nak_resume = None;
     }
@@ -2424,6 +2423,10 @@ impl SrtConnection {
         }
     }
 
+    pub(crate) fn send_progress_at(&self) -> Timestamp {
+        self.send_progress_at
+    }
+
     /// Record that a DATA datagram left the protocol for the transport.
     ///
     /// `poll_output_into` is the boundary that means this: the caller has
@@ -2438,14 +2441,15 @@ impl SrtConnection {
     /// would otherwise fire microseconds after going out and allow a second
     /// blind probe with nothing behind it. The backoff count is preserved --
     /// only cumulative ACK progress may reset that.
-    fn note_data_submitted(&mut self, sequence: u32) {
-        let Some(arm) = self
-            .sender
-            .as_mut()
-            .map(|sender| sender.note_data_submitted(sequence))
-        else {
+    fn note_data_submitted(&mut self, sequence: u32, now: Timestamp) {
+        let Some(sender) = self.sender.as_mut() else {
             return;
         };
+        let idle = !sender.has_outstanding_submitted_data();
+        let arm = sender.note_data_submitted(sequence);
+        if idle && sender.has_outstanding_submitted_data() {
+            self.send_progress_at = now;
+        }
         let timeout = match arm {
             RtoArm::Nothing => return,
             RtoArm::Start => self.sender.as_mut().map(|sender| sender.rto_start()),
@@ -3226,11 +3230,6 @@ impl SrtConnection {
         self.sender.as_ref()
     }
 
-    /// When this connection last received any packet from its peer.
-    pub(crate) fn last_recv_time(&self) -> Option<Timestamp> {
-        self.last_recv_time
-    }
-
     /// Advance the next expected receive sequence number, discarding any
     /// buffered or in-flight-loss packets it leaves behind.
     ///
@@ -3559,6 +3558,16 @@ impl SrtConnection {
     /// If the output is a timer action:
     /// - Pops the action from the output queue and returns the action.
     pub fn poll_output_into(&mut self, dst: &mut [u8]) -> Result<Option<OutputInto>, Error> {
+        self.poll_output_into_at(dst, self.last_now)
+    }
+
+    /// Like [`Self::poll_output_into`], with the current transport timestamp.
+    /// Use this when output can wait after the last time-bearing protocol call.
+    pub fn poll_output_into_at(
+        &mut self,
+        dst: &mut [u8],
+        now: Timestamp,
+    ) -> Result<Option<OutputInto>, Error> {
         self.check_output_queue()?;
         let front = match self.output_queue.front() {
             Some(f) => f,
@@ -3606,7 +3615,7 @@ impl SrtConnection {
                 }
                 self.output_queue_bytes = self.output_queue_bytes.saturating_sub(wire_len);
                 if let Some(sequence) = submitted_sequence {
-                    self.note_data_submitted(sequence);
+                    self.note_data_submitted(sequence, now);
                 }
                 if let Some((first, last)) = dropreq_range
                     && let Some(sender) = self.sender.as_mut()
@@ -3653,13 +3662,18 @@ impl SrtConnection {
     /// front datagram failed (`InvalidData`); both are terminal conditions the
     /// caller must handle rather than read as "nothing to send".
     pub fn poll_output(&mut self) -> Result<Option<ConnectionOutput>, Error> {
+        self.poll_output_at(self.last_now)
+    }
+
+    /// Like [`Self::poll_output`], with the current transport timestamp.
+    pub fn poll_output_at(&mut self, now: Timestamp) -> Result<Option<ConnectionOutput>, Error> {
         let Some(meta) = self.peek_output() else {
             return Ok(None);
         };
         match meta {
             OutputMeta::Datagram { wire_len, .. } => {
                 let mut buf = vec![0u8; wire_len];
-                match self.poll_output_into(&mut buf)? {
+                match self.poll_output_into_at(&mut buf, now)? {
                     Some(OutputInto::Datagram { len, .. }) => {
                         buf.truncate(len);
                         Ok(Some(ConnectionOutput::SendPacket(buf)))
@@ -5182,6 +5196,7 @@ impl SrtConnection {
         // after the fresh feedback above has been applied, so a restart uses the
         // most recent RTT measurement.
         if ack_progressed {
+            self.send_progress_at = now;
             self.on_sender_ack_progress();
         }
 
@@ -5828,7 +5843,6 @@ impl SrtConnection {
         };
         let ack_number = receiver.ack_number();
         receiver.record_ack_sent();
-        self.last_ack_time = Some(now);
         // The reopened window is only actually advertised by a Small/Full
         // ACK; a Light ACK that slipped in first leaves the flag set so the
         // next tick sends the full one.

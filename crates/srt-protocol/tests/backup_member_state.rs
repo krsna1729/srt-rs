@@ -521,7 +521,8 @@ fn backup_idle_replay_uses_exact_window_and_preserves_the_flight() {
         .iter()
         .map(|p| p.as_slice())
         .filter_map(decode_data);
-    let before = ts(100_000 + group.backup_stability_timeout_micros(1).unwrap());
+    let submitted_at = 100_000 + (u64::from(MIN_FLOW_WINDOW_PACKETS) - 1) * 10;
+    let before = ts(submitted_at + group.backup_stability_timeout_micros(1).unwrap());
     let due = before.add_micros(1);
     assert_eq!(group.next_backup_replay_deadline(), Some(due));
     group.service_backup_replay(before);
@@ -619,6 +620,77 @@ fn backup_idle_replay_observes_the_ack_before_the_due_turn() {
     group.service_backup_replay(due);
     assert_eq!(group.member(1).unwrap().state(), GroupMemberState::Active);
     assert!(data_sequences(group.member_mut(2).unwrap().connection_mut()).is_empty());
+}
+
+#[test]
+fn backup_replay_waits_a_full_interval_after_delayed_first_submission() {
+    let (mut group, _) = idle_backup_fixture(true);
+    let submitted_at = ts(1_000_000);
+    group.send(b"queued DATA", ts(100_000)).unwrap();
+    group.service_backup_replay(submitted_at);
+    assert_eq!(group.next_backup_replay_deadline(), None);
+
+    let carrier = group.member_mut(1).unwrap().connection_mut();
+    while carrier.poll_output_at(submitted_at).unwrap().is_some() {}
+    let due = submitted_at.add_micros(group.backup_stability_timeout_micros(1).unwrap() + 1);
+    assert_eq!(group.next_backup_replay_deadline(), Some(due));
+    group.service_backup_replay(submitted_at);
+    assert_eq!(group.member(1).unwrap().state(), GroupMemberState::Active);
+    group.service_backup_replay(due);
+    assert_eq!(group.member(2).unwrap().state(), GroupMemberState::Active);
+}
+
+#[test]
+fn backup_replay_waits_for_ack_progress_not_reverse_path_activity() {
+    use srt_proto::wire::{ControlPacket, ControlType};
+
+    let (mut group, mut peer) = idle_backup_fixture(true);
+    let original = submit_backup_flight(&mut group, 2);
+    let mut data = original
+        .iter()
+        .filter(|packet| decode_data(packet).is_some());
+    let prefix = data.next().unwrap();
+    let tail = decode_data(data.next().unwrap()).unwrap();
+
+    let original_due = group.next_backup_replay_deadline().unwrap();
+    let ack_at = ts(original_due.as_micros() - 1);
+    peer.feed_recv_buf(prefix, ack_at).unwrap();
+    while peer.poll_event().is_some() {}
+    peer.handle_timer(TimerId::Ack, ack_at).unwrap();
+    let ack = packets_from(&mut peer);
+    feed_into_group(&mut group, 1, ack.clone(), ack_at);
+
+    let due = ack_at.add_micros(group.backup_stability_timeout_micros(1).unwrap() + 1);
+    assert_eq!(group.next_backup_replay_deadline(), Some(due));
+    group.service_backup_replay(original_due);
+    assert_eq!(group.member(1).unwrap().state(), GroupMemberState::Active);
+
+    // Control traffic on the reverse path, including a duplicate cumulative
+    // ACK, must not postpone replay of the tail that never reached the peer.
+    let mut keepalive = Vec::new();
+    SrtPacket::Control(ControlPacket {
+        control_type: ControlType::Keepalive,
+        subtype: 0,
+        type_specific_info: 0,
+        timestamp: 0,
+        dest_socket_id: group.member(1).unwrap().connection().socket_id(),
+        control_info: Vec::new(),
+    })
+    .encode(&mut keepalive)
+    .unwrap();
+    feed_into_group(&mut group, 1, ack, due);
+    feed_into_group(&mut group, 1, vec![keepalive], due);
+    assert_eq!(group.next_backup_replay_deadline(), Some(due));
+    group.service_backup_replay(due);
+    assert_eq!(group.member(2).unwrap().state(), GroupMemberState::Active);
+    let replay = packets_from(group.member_mut(2).unwrap().connection_mut());
+    assert_eq!(
+        replay
+            .iter()
+            .filter_map(|packet| decode_data(packet))
+            .collect::<Vec<_>>(),
+        [tail]
+    );
 }
 
 /// The idle replay also takes over a flight longer than the history bound:

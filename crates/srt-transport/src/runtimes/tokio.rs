@@ -120,7 +120,7 @@ impl Conn {
     ) -> io::Result<OutputDrainReport> {
         let budget = budget.intersect(self.output_drain);
         let (work, budget_exhausted) =
-            collect_output_work(&mut self.conn, &mut self.pending_outputs, budget)
+            collect_output_work(&mut self.conn, &mut self.pending_outputs, now, budget)
                 .map_err(|error| io::Error::other(error.to_string()))?;
         let mut report = OutputDrainReport {
             status: if budget_exhausted {
@@ -137,7 +137,7 @@ impl Conn {
             prepend_outputs(&mut self.pending_outputs, work.into_iter());
             self.sock.writable().await?;
             let (work, second_budget_exhausted) =
-                collect_output_work(&mut self.conn, &mut self.pending_outputs, budget)
+                collect_output_work(&mut self.conn, &mut self.pending_outputs, now, budget)
                     .map_err(|error| io::Error::other(error.to_string()))?;
             if second_budget_exhausted {
                 report.status = report.status.combine(OutputDrainStatus::BudgetExhausted);

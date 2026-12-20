@@ -81,7 +81,7 @@ impl Conn {
         budget: OutputDrainBudget,
     ) -> io::Result<OutputDrainReport> {
         let (work, exhausted) =
-            collect_output_work(&mut self.conn, &mut self.pending_outputs, budget)
+            collect_output_work(&mut self.conn, &mut self.pending_outputs, now, budget)
                 .map_err(|error| io::Error::other(error.to_string()))?;
         // S05: stage every collected action back into the driver-owned queue
         // before the first per-item await. `self.pending_outputs` is popped

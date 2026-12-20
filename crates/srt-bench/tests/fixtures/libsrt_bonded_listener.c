@@ -1,4 +1,4 @@
-// Minimal black-box libsrt listener for Rust broadcast-group interop tests.
+// Minimal black-box libsrt listener for Rust bonded-group interop tests.
 // srt-live-transmit deliberately closes its listener socket after one accept,
 // so only this public-C-API fixture can receive both group legs.
 #define _DEFAULT_SOURCE
@@ -86,16 +86,43 @@ static int wait_for_connected_members(SRTSOCKET group, size_t expected) {
     return -2;
 }
 
+static int recv_backup_replay(SRTSOCKET group) {
+    char payload[SRT_LIVE_MAX_PLSIZE];
+    int received = 0;
+    int attempts = 500;
+    while (attempts-- > 0) {
+        int length = srt_recvmsg(group, payload, sizeof(payload));
+        if (length > 0) {
+            fwrite(payload, 1, (size_t)length, stdout);
+            fputc('\n', stdout);
+            if (++received > 2) {
+                fprintf(stderr, "Backup replay delivered an extra message\n");
+                return 1;
+            }
+            // Keep reading for 500 ms to catch any duplicate after replay.
+            if (received == 2) attempts = 50;
+        } else if (srt_getlasterror(NULL) != SRT_EASYNCRCV) {
+            return fail("srt_recvmsg(Backup replay)");
+        }
+        usleep(10 * 1000);
+    }
+    if (received != 2) {
+        fprintf(stderr, "Backup replay delivered %d/2 messages\n", received);
+        report_members(group);
+        return 1;
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
-    // The optional second argument is how many group members this listener
-    // expects (default 2: both legs land on this one listener; 1: an
-    // independent listener that receives a single leg of a multi-destination
-    // group).
+    // Two listeners that do not share a mirror use one member each.
+    // The Backup replay scenario uses both legs and expects two messages.
     if (argc != 2 && argc != 3) {
-        fprintf(stderr, "usage: %s <port> [expected-members 1|2]\n", argv[0]);
+        fprintf(stderr, "usage: %s <port> [1|2|backup-replay]\n", argv[0]);
         return 2;
     }
-    int expected_members = argc == 3 ? atoi(argv[2]) : 2;
+    int backup_replay = argc == 3 && strcmp(argv[2], "backup-replay") == 0;
+    int expected_members = argc == 3 && !backup_replay ? atoi(argv[2]) : 2;
     if (expected_members != 1 && expected_members != 2) {
         fprintf(stderr, "expected-members must be 1 or 2\n");
         return 2;
@@ -189,6 +216,14 @@ int main(int argc, char** argv) {
             fprintf(stderr, "mirror group did not connect the expected members\n");
             result = 1;
         }
+        srt_close(group);
+        srt_close(listener);
+        srt_cleanup();
+        return result;
+    }
+
+    if (backup_replay) {
+        int result = recv_backup_replay(group);
         srt_close(group);
         srt_close(listener);
         srt_cleanup();
