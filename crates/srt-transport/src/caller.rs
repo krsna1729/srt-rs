@@ -2714,7 +2714,7 @@ fn drain_caller_direct_meta<S: DatagramSink + ?Sized>(
             };
             let materialized = {
                 let buf = slot.bytes_mut();
-                match connection.poll_output_into(buf) {
+                match connection.poll_output_into_at(buf, now) {
                     Ok(Some(OutputInto::Datagram {
                         len,
                         class,
@@ -2831,6 +2831,7 @@ pub(crate) fn prepend_outputs(
 pub(crate) fn collect_output_work(
     conn: &mut SrtConnection,
     pending: &mut VecDeque<ConnectionOutput>,
+    now: Timestamp,
     budget: OutputDrainBudget,
 ) -> Result<(VecDeque<ConnectionOutput>, bool), srt_proto::Error> {
     // `max_actions == 0` performs no work. A composed owner budget can
@@ -2850,7 +2851,7 @@ pub(crate) fn collect_output_work(
     while work.len() < max_actions {
         let output = match pending.pop_front() {
             Some(output) => output,
-            None => match conn.poll_output()? {
+            None => match conn.poll_output_at(now)? {
                 Some(output) => output,
                 None => return Ok((work, false)),
             },

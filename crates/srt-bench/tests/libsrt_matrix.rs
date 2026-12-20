@@ -11,6 +11,8 @@
 //! `SRT_REQUIRE_INTEROP=1` turns a missing tool into a failure;
 //! `SRT_REQUIRE_GCM=1` makes the GCM capability gate fail closed instead of
 //! skipping when the libsrt on PATH was built without AEAD preview support.
+//! `SRT_INTEROP_PKG_CONFIG` selects an explicit C fixture SDK package, e.g.
+//! `robotweax-srt`. An explicitly selected SDK never falls back to system libsrt.
 //!
 //! Test names are grouped for CI:
 //! - `mandatory_*`: small conformance subset run on every change.
@@ -173,6 +175,7 @@ struct DataObservation {
     timestamp: u32,
     retransmitted: bool,
     position: PacketPosition,
+    wire_bytes: usize,
 }
 
 fn observe_data(datagram: &[u8]) -> Option<DataObservation> {
@@ -187,6 +190,7 @@ fn observe_data(datagram: &[u8]) -> Option<DataObservation> {
         timestamp: packet.timestamp,
         retransmitted: packet.retransmitted,
         position: packet.position,
+        wire_bytes: datagram.len(),
     })
 }
 
@@ -276,6 +280,7 @@ impl Trace {
                     timestamp: packet.timestamp,
                     retransmitted: packet.retransmitted,
                     position: packet.position,
+                    wire_bytes: datagram.len(),
                 };
                 if from_rust {
                     self.rust_data.push((summary, at));
@@ -572,7 +577,16 @@ impl Drop for Proxy {
 
 fn spawn_proxy(
     listener: SocketAddr,
+    transform: impl FnMut(&[u8], &mut ProxyObservation) -> Vec<Vec<u8>> + Send + 'static,
+) -> Proxy {
+    spawn_proxy_with_outage(listener, transform, || false, None)
+}
+
+fn spawn_proxy_with_outage(
+    listener: SocketAddr,
     mut transform: impl FnMut(&[u8], &mut ProxyObservation) -> Vec<Vec<u8>> + Send + 'static,
+    path_is_cut: impl Fn() -> bool + Send + 'static,
+    cut_reverse_path: Option<bool>,
 ) -> Proxy {
     let socket = UdpSocket::bind(("127.0.0.1", 0)).expect("bind UDP proxy");
     let addr = socket.local_addr().expect("read proxy address");
@@ -586,7 +600,23 @@ fn spawn_proxy(
             .expect("set proxy timeout");
         let mut caller: Option<SocketAddr> = None;
         let mut buf = [0u8; 2048];
+        let mut last_ack = Vec::new();
+        let mut next_ack = Instant::now();
         while !thread_stop.load(Ordering::Relaxed) {
+            let cut = path_is_cut();
+            // Keep reverse traffic deterministic: repeat the peer's ACK for
+            // the delivered prefix, never an ACK for the dropped tail.
+            if cut
+                && cut_reverse_path == Some(false)
+                && let Some(caller) = caller
+                && !last_ack.is_empty()
+                && Instant::now() >= next_ack
+            {
+                socket
+                    .send_to(&last_ack, caller)
+                    .expect("repeat prefix ACK");
+                next_ack = Instant::now() + Duration::from_millis(15);
+            }
             let (size, from) = match socket.recv_from(&mut buf) {
                 Ok(packet) => packet,
                 Err(error)
@@ -602,8 +632,16 @@ fn spawn_proxy(
                     break;
                 }
             };
+            let cut = path_is_cut();
             if from == listener {
-                if let Some(caller) = caller {
+                if let Some(caller) = caller.filter(|_| !(cut && cut_reverse_path == Some(true))) {
+                    if !cut
+                        && cut_reverse_path == Some(false)
+                        && matches!(SrtPacket::decode(&buf[..size]), Ok(SrtPacket::Control(packet)) if packet.control_type == ControlType::Ack)
+                    {
+                        last_ack.clear();
+                        last_ack.extend_from_slice(&buf[..size]);
+                    }
                     let _ = socket.send_to(&buf[..size], caller);
                 }
             } else {
@@ -612,7 +650,16 @@ fn spawn_proxy(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if let Some(data) = observe_data(&buf[..size]) {
+                    if cut {
+                        observation
+                            .target_drop_sequence
+                            .get_or_insert(data.sequence_number);
+                    }
                     observation.data_from_caller.push(data);
+                }
+                if cut {
+                    observation.dropped += 1;
+                    continue;
                 }
                 let outputs = transform(&buf[..size], &mut observation);
                 drop(observation);
@@ -1650,6 +1697,32 @@ fn rust_caller_to_libsrt_listener(
     (trace, output)
 }
 
+fn assert_gcm_data_accounting(
+    packets: &[(DataObservation, Instant)],
+    payload_bytes: usize,
+    packet_count: usize,
+    reported_srt_bytes: u64,
+) {
+    let original_packets = packets.iter().filter(|(data, _)| !data.retransmitted);
+    let mut count = 0;
+    let mut original_wire_bytes = 0;
+    for (data, _) in original_packets {
+        count += 1;
+        original_wire_bytes += data.wire_bytes;
+    }
+    assert_eq!(count, packet_count, "number of original DATA packets");
+    assert_eq!(
+        original_wire_bytes,
+        payload_bytes + packet_count * (16 + 16),
+        "each DATA packet must carry the 16-byte SRT header and 16-byte GCM tag"
+    );
+    let all_wire_bytes: usize = packets.iter().map(|(data, _)| data.wire_bytes).sum();
+    assert_eq!(
+        reported_srt_bytes, all_wire_bytes as u64,
+        "DATA stats must match the observed datagram lengths, excluding IP/UDP"
+    );
+}
+
 #[test]
 fn extended_gcm_interop_or_fail_closed_gate() {
     let _guard = matrix_test_lock();
@@ -1735,6 +1808,13 @@ fn extended_gcm_interop_or_fail_closed_gate() {
         .expect("Rust GCM caller did not send KMREQ")
         .expect("Rust GCM KMREQ decode");
     assert_eq!(CipherMode::from_km(&km), Some(CipherMode::Gcm));
+    let sender = trace.last_stats.and_then(|stats| stats.sender).unwrap();
+    assert_gcm_data_accounting(
+        &trace.rust_data,
+        payload.len(),
+        3,
+        sender.total_srt_bytes_sent,
+    );
 
     // Reverse: libsrt GCM caller -> Rust listener.
     let (socket, port) = listener_socket();
@@ -1779,6 +1859,179 @@ fn extended_gcm_interop_or_fail_closed_gate() {
         output.status.success(),
         "libsrt GCM caller failed: {}",
         String::from_utf8_lossy(&output.stderr)
+    );
+    let receiver = listener_trace
+        .last_stats
+        .and_then(|stats| stats.receiver)
+        .unwrap();
+    assert_gcm_data_accounting(
+        &listener_trace.peer_data,
+        payload.len(),
+        3,
+        receiver.total_srt_bytes_received,
+    );
+    cell_passed(cell);
+}
+
+const STARTUP_ONE_WAY_DELAY: Duration = Duration::from_millis(100);
+
+struct DelayedStartupLink {
+    socket: UdpSocket,
+    caller: SocketAddr,
+    listener: SocketAddr,
+    pending: std::collections::VecDeque<(Instant, SocketAddr, Vec<u8>)>,
+    first_reply_at: Option<Instant>,
+    dropped_data: Option<DataObservation>,
+}
+
+impl DelayedStartupLink {
+    fn poll(&mut self) {
+        let mut buf = [0; 2048];
+        loop {
+            let (size, from) = match self.socket.recv_from(&mut buf) {
+                Ok(packet) => packet,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("receive delayed startup datagram: {error}"),
+            };
+            let at = Instant::now();
+            let to = if from == self.listener {
+                self.first_reply_at.get_or_insert(at);
+                if self.dropped_data.is_none()
+                    && let Some(data) = observe_data(&buf[..size])
+                {
+                    self.dropped_data = Some(data);
+                    continue;
+                }
+                self.caller
+            } else {
+                assert_eq!(from, self.caller, "unexpected startup relay source");
+                self.listener
+            };
+            self.pending
+                .push_back((at + STARTUP_ONE_WAY_DELAY, to, buf[..size].to_vec()));
+        }
+        while let Some((due, to, bytes)) = self.pending.front() {
+            if Instant::now() < *due {
+                break;
+            }
+            self.socket
+                .send_to(bytes, to)
+                .expect("forward delayed startup datagram");
+            self.pending.pop_front();
+        }
+    }
+}
+
+#[test]
+fn extended_encrypted_listener_sender_startup_under_delay_and_loss() {
+    use std::io::{BufRead, BufReader};
+
+    let _guard = matrix_test_lock();
+    let cell = "encrypted-listener-sender-startup-under-delay-and-loss";
+    let Some(fixture) = compile_libsrt_fixture("libsrt_encrypted_listener_sender") else {
+        cell_skipped(cell, "fixture-unavailable");
+        return;
+    };
+    let mut child = Command::new(fixture)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn encrypted libsrt listener");
+    let mut ready = String::new();
+    BufReader::new(child.stdout.take().expect("listener stdout"))
+        .read_line(&mut ready)
+        .expect("read encrypted listener readiness");
+    let Ok(port @ 1..=u16::MAX) = ready.trim().parse::<u16>() else {
+        let output = stop_child(child);
+        panic!(
+            "encrypted listener did not report a bound port ({ready:?}): {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+
+    let (socket, _) = listener_socket();
+    let (relay, _) = listener_socket();
+    socket
+        .connect(relay.local_addr().expect("relay address"))
+        .expect("connect Rust caller to delayed relay");
+    relay.set_nonblocking(true).expect("nonblocking relay");
+    let mut link = DelayedStartupLink {
+        socket: relay,
+        caller: socket.local_addr().expect("Rust caller address"),
+        listener: SocketAddr::from(([127, 0, 0, 1], port)),
+        pending: Default::default(),
+        first_reply_at: None,
+        dropped_data: None,
+    };
+
+    let payload = test_payload_bytes(3_000);
+    let mut caller = SrtConnection::new_caller(ConnectionOptions {
+        congestion_control: "live".to_string(),
+        passphrase: Some("interop-passphrase".to_string()),
+        key_length: KeyLength::Aes128,
+        cipher_mode: CipherMode::Ctr,
+        tsbpd_delay: 1_000,
+        ..Default::default()
+    });
+    let start = Instant::now();
+    caller
+        .connect(Timestamp::from_micros(0))
+        .expect("start encrypted Rust caller");
+    let mut trace = Trace::default();
+    drive_connection(
+        &mut caller,
+        &socket,
+        true,
+        start,
+        Duration::from_secs(6),
+        &mut trace,
+        |_conn, trace, _, _| {
+            link.poll();
+            trace
+                .received
+                .iter()
+                .map(ReceivedPayload::len)
+                .sum::<usize>()
+                >= payload.len()
+        },
+    );
+    drop(child.stdin.take());
+    let output =
+        wait_for_child_with_timeout(child, "encrypted libsrt listener", Duration::from_secs(3));
+    assert!(
+        output.status.success(),
+        "encrypted listener/sender failed ({}): {}; Rust events: {:?}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr),
+        trace.events
+    );
+    assert!(trace.connected, "Rust caller not ready: {:?}", trace.events);
+    assert_eq!(flatten_payloads(&trace.received), payload);
+
+    let (sent, sent_at) = trace
+        .rust_handshakes
+        .first()
+        .expect("Rust induction request");
+    let (reply, reply_at) = trace.peer_handshakes.first().expect("C induction response");
+    assert_eq!(sent.handshake_type, HandshakeType::Induction);
+    assert_eq!(reply.handshake_type, HandshakeType::Induction);
+    let relay_reply_at = link.first_reply_at.expect("C response at relay");
+    let outbound = relay_reply_at.duration_since(*sent_at);
+    let inbound = reply_at.duration_since(relay_reply_at);
+    assert!(
+        outbound >= STARTUP_ONE_WAY_DELAY && inbound >= STARTUP_ONE_WAY_DELAY,
+        "induction request/response bypassed link delay: {outbound:?} / {inbound:?}"
+    );
+    let dropped = link
+        .dropped_data
+        .expect("relay did not drop the first DATA");
+    assert!(!dropped.retransmitted);
+    assert!(
+        trace.peer_data.iter().any(|(data, _)| {
+            data.sequence_number == dropped.sequence_number && data.retransmitted
+        }),
+        "C sender did not retransmit the dropped DATA: {dropped:?}"
     );
     cell_passed(cell);
 }
@@ -2121,6 +2374,26 @@ fn extended_timestamp_wrap_semantics() {
     cell_passed(cell);
 }
 
+fn fixture_link_flags(package: Option<&std::ffi::OsStr>) -> Vec<Vec<String>> {
+    let Some(package) = package else {
+        return ["-lsrt", "-lsrt-gnutls", "-lsrt-openssl"]
+            .map(|flag| vec![flag.to_owned()])
+            .into();
+    };
+    let output = Command::new("pkg-config")
+        .args(["--cflags", "--libs"])
+        .arg(package)
+        .output()
+        .expect("explicit interop SDK requires pkg-config");
+    assert!(
+        output.status.success(),
+        "pkg-config could not resolve interop SDK {package:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let flags = String::from_utf8(output.stdout).expect("interop SDK flags are not UTF-8");
+    vec![flags.split_ascii_whitespace().map(str::to_owned).collect()]
+}
+
 fn compile_libsrt_fixture(name: &str) -> Option<std::path::PathBuf> {
     static COMPILED: OnceLock<Mutex<HashMap<String, std::path::PathBuf>>> = OnceLock::new();
     let compiled = COMPILED.get_or_init(Mutex::default);
@@ -2135,16 +2408,18 @@ fn compile_libsrt_fixture(name: &str) -> Option<std::path::PathBuf> {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/{name}.c"));
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("libsrt-matrix-fixtures");
     std::fs::create_dir_all(&dir).expect("create fixture dir");
-    let output = dir.join(name);
-    let staging = dir.join(format!("{name}.{}", std::process::id()));
+    // Concurrent runs can select different SDKs in the same Cargo target dir.
+    let output = dir.join(format!("{name}.{}", std::process::id()));
+    let staging = output.with_extension(format!("{}.tmp", std::process::id()));
+    let package = std::env::var_os("SRT_INTEROP_PKG_CONFIG");
     let mut diagnostics = Vec::new();
-    for library in ["srt", "srt-gnutls", "srt-openssl"] {
+    for flags in fixture_link_flags(package.as_deref()) {
         let result = Command::new("cc")
             .args(["-std=c11", "-Wall", "-Wextra", "-Werror"])
             .arg(&source)
             .arg("-o")
             .arg(&staging)
-            .arg(format!("-l{library}"))
+            .args(&flags)
             .output();
         match result {
             Ok(result) if result.status.success() => {
@@ -2156,10 +2431,10 @@ fn compile_libsrt_fixture(name: &str) -> Option<std::path::PathBuf> {
                 return Some(output);
             }
             Ok(result) => diagnostics.push(format!(
-                "-l{library}: {}",
+                "{flags:?}: {}",
                 String::from_utf8_lossy(&result.stderr).trim()
             )),
-            Err(error) => diagnostics.push(format!("-l{library}: {error}")),
+            Err(error) => diagnostics.push(format!("{flags:?}: {error}")),
         }
     }
     let _ = std::fs::remove_file(&staging);
@@ -2167,7 +2442,8 @@ fn compile_libsrt_fixture(name: &str) -> Option<std::path::PathBuf> {
         "C compiler and libsrt development library are required ({})",
         diagnostics.join("; ")
     );
-    if std::env::var_os("SRT_REQUIRE_BONDING").is_some()
+    if package.is_some()
+        || std::env::var_os("SRT_REQUIRE_BONDING").is_some()
         || std::env::var_os("SRT_REQUIRE_INTEROP").is_some()
     {
         panic!("{message}");
@@ -2381,6 +2657,259 @@ fn extended_backup_group_semantics() {
         "backup group delivered no logical payload: {stderr}"
     );
     cell_passed(cell);
+}
+
+#[cfg(target_os = "linux")]
+struct BackupListener {
+    child: Option<Child>,
+    reader: Option<std::thread::JoinHandle<Vec<u8>>>,
+}
+
+#[cfg(target_os = "linux")]
+impl BackupListener {
+    fn finish(&mut self) -> (Output, Vec<u8>) {
+        let output = stop_child(self.child.take().expect("Backup listener child"));
+        let received = self
+            .reader
+            .take()
+            .unwrap()
+            .join()
+            .expect("read Backup listener output");
+        (output, received)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for BackupListener {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_backup_listener(cell: &str) -> Option<(BackupListener, u16)> {
+    use std::io::{BufRead, BufReader, Read};
+
+    let Some(listener) = compile_libsrt_fixture("libsrt_bonded_listener") else {
+        cell_skipped(cell, "fixture-or-bonding-unavailable");
+        return None;
+    };
+    let mut child = Command::new(listener)
+        .args(["0", "backup-replay"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn Backup listener");
+    let mut stdout = BufReader::new(child.stdout.take().expect("piped listener stdout"));
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut line = String::new();
+        stdout
+            .read_line(&mut line)
+            .expect("read Backup listener port");
+        let _ = ready_tx.send(line);
+        let mut received = Vec::new();
+        stdout
+            .read_to_end(&mut received)
+            .expect("collect Backup payloads");
+        received
+    });
+    let mut listener = BackupListener {
+        child: Some(child),
+        reader: Some(reader),
+    };
+    let line = ready_rx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap_or_default();
+    let Some(port) = line
+        .trim()
+        .strip_prefix("listening ")
+        .and_then(|p| p.parse::<u16>().ok().filter(|&port| port != 0))
+    else {
+        let (output, _) = listener.finish();
+        if output.status.code() == Some(77) && std::env::var_os("SRT_REQUIRE_BONDING").is_none() {
+            cell_skipped(cell, "bonding-unavailable");
+            return None;
+        }
+        panic!(
+            "Backup listener did not announce a port: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    Some((listener, port))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn extended_backup_group_idle_replay() {
+    run_backup_group_idle_replay("backup-group-idle-replay", true);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn extended_backup_group_forward_outage() {
+    run_backup_group_idle_replay("backup-group-forward-outage", false);
+}
+
+#[cfg(target_os = "linux")]
+fn run_backup_group_idle_replay(cell: &str, cut_reverse_path: bool) {
+    use srt_proto::{GroupMemberState, handshake::GroupType};
+    use srt_transport::advanced::driver::OutputDrainBudget;
+    use srt_transport::advanced::group::{GroupCallerLeg, GroupConn, GroupDriveReport};
+    use srt_transport::{CallerConfig, GroupConfig, RuntimeFlavor};
+
+    let _guard = matrix_test_lock();
+    let Some((mut listener, port)) = spawn_backup_listener(cell) else {
+        return;
+    };
+    let remote = SocketAddr::from(([127, 0, 0, 1], port));
+    let cut_leg = Arc::new(AtomicU64::new(0));
+    let proxies = [1, 2].map(|id| {
+        let cut_leg = Arc::clone(&cut_leg);
+        spawn_proxy_with_outage(
+            remote,
+            |datagram, _| vec![datagram.to_vec()],
+            move || cut_leg.load(Ordering::Relaxed) == id,
+            Some(cut_reverse_path),
+        )
+    });
+    let legs = [1, 2].map(|id| {
+        let caller = CallerConfig::builder(proxies[id as usize - 1].addr)
+            .latency(Duration::from_millis(800))
+            .expect("configure Backup receiver latency")
+            .build()
+            .expect("configure Backup leg");
+        GroupCallerLeg::new(id, id as u16, caller)
+    });
+    let mut group = GroupConn::caller(
+        GroupConfig::new(0x1234, GroupType::Backup),
+        legs,
+        RuntimeFlavor::Mio,
+        Timestamp::default(),
+    )
+    .expect("build Backup caller");
+
+    let start = Instant::now();
+    let mut report = GroupDriveReport::default();
+    let mut old_id = None;
+    let mut takeover_acks = None;
+    let mut acks_at_cut = 0;
+    const PREFIX: &[u8] = b"acknowledged-prefix";
+    while start.elapsed() < Duration::from_secs(8) {
+        if listener
+            .child
+            .as_mut()
+            .unwrap()
+            .try_wait()
+            .expect("poll Backup listener")
+            .is_some()
+        {
+            break;
+        }
+        let now = Timestamp::from_micros(start.elapsed().as_micros() as u64);
+        group
+            .drive(now, OutputDrainBudget::default(), &mut report)
+            .expect("drive Backup caller");
+        let stats = group.stats();
+        if let Some(old_id) = old_id {
+            let old = stats
+                .legs
+                .iter()
+                .find(|leg| leg.member_id == old_id)
+                .unwrap();
+            let new = stats
+                .legs
+                .iter()
+                .find(|leg| leg.member_id != old_id)
+                .unwrap();
+            let sender = old.connection.sender.as_ref().expect("old sender stats");
+            if stats.aggregate.logical_payloads_sent == 1
+                && sender.total_bytes_acked >= PREFIX.len() as u64
+                && sender.total_dropped == 0
+                && sender.packets_in_buffer == 0
+            {
+                // Only the acknowledged prefix has crossed the old leg. Cut
+                // it before submitting a different, now-outstanding message.
+                acks_at_cut = sender.total_acks_received;
+                cut_leg.store(u64::from(old_id), Ordering::Relaxed);
+                assert_eq!(group.send(b"outstanding-tail", now).expect("send tail"), 1);
+            }
+            // No application writes after the tail: drive alone must replay it.
+            if old.state == GroupMemberState::Unstable && new.state == GroupMemberState::Active {
+                takeover_acks.get_or_insert(sender.total_acks_received);
+            }
+        } else if stats.aggregate.active_legs == 1 && stats.aggregate.standby_legs == 1 {
+            old_id = stats
+                .legs
+                .iter()
+                .find(|leg| leg.state == GroupMemberState::Active)
+                .map(|leg| leg.member_id);
+            assert_eq!(group.send(PREFIX, now).expect("send prefix"), 1);
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let (output, received) = listener.finish();
+    let [first, second] = proxies
+        .each_ref()
+        .map(|proxy| proxy.observation.lock().unwrap());
+    let stats = group.stats();
+    let diagnostics = format!(
+        "peer: {}; received: {:?}; old leg: {old_id:?}; ACKs at takeover: {takeover_acks:?}; \
+         wire DATA: {:?} / {:?}; dropped caller datagrams: {} / {}; stats: {:?}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&received),
+        first.data_from_caller,
+        second.data_from_caller,
+        first.dropped,
+        second.dropped,
+        stats.aggregate,
+    );
+    assert!(output.status.success(), "{diagnostics}");
+    assert_eq!(
+        received, b"acknowledged-prefix\noutstanding-tail\n",
+        "{diagnostics}"
+    );
+    assert_eq!(stats.aggregate.logical_payloads_sent, 2, "{diagnostics}");
+    let takeover_acks = takeover_acks.expect(&diagnostics);
+    assert!(
+        cut_reverse_path || takeover_acks > acks_at_cut,
+        "old leg must receive reverse ACK traffic before takeover: {diagnostics}"
+    );
+    assert_backup_replay_on_wire([&first, &second], old_id, &diagnostics);
+    cell_passed(cell);
+}
+
+#[cfg(target_os = "linux")]
+fn assert_backup_replay_on_wire(
+    [first, second]: [&ProxyObservation; 2],
+    old_id: Option<u32>,
+    diagnostics: &str,
+) {
+    let (old, new) = if old_id == Some(1) {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    let prefix = old.data_from_caller.first().expect(diagnostics);
+    let tail = old.target_drop_sequence.expect(diagnostics);
+    assert_eq!(
+        tail,
+        prefix.sequence_number.wrapping_add(1) & 0x7fff_ffff,
+        "{diagnostics}"
+    );
+    assert!(!new.data_from_caller.is_empty(), "{diagnostics}");
+    assert!(
+        new.data_from_caller
+            .iter()
+            .all(|packet| packet.sequence_number == tail),
+        "new leg must carry only the original outstanding sequence: {diagnostics}"
+    );
 }
 
 #[test]

@@ -349,6 +349,55 @@ fn timestamps_cross_the_32_bit_wrap_without_early_delivery() {
     assert_eq!(trace.delivered[2].play_time_us, first_due + 50_000_001);
 }
 
+/// Follow one receiver across 12 wire timestamp rollovers without waiting
+/// 14 hours. Check both sides of every deadline, including after the
+/// post-wrap packet has committed the new epoch.
+#[test]
+fn timestamps_cross_twelve_rollovers_at_the_correct_deadlines() {
+    const WRAPS: u64 = 12;
+    const EPOCH: u64 = 1 << 32;
+    let profile = Profile::live(1000, WINDOW);
+    let mut actions = Vec::new();
+    let mut expected = Vec::new();
+    let mut now = profile.time_base_us;
+    let mut seq = profile.initial_seq;
+    for epoch in 0..WRAPS {
+        for offset in [EPOCH - 10_000_000, EPOCH + 1_000_000, EPOCH + 40_000_000] {
+            let elapsed = epoch * EPOCH + offset;
+            let arrival = profile.time_base_us + elapsed;
+            let deadline = arrival + profile.latency_us();
+            actions.extend([
+                Action::Advance(arrival - now),
+                Action::Insert(Packet::solo(seq, (elapsed % EPOCH) as u32)),
+                Action::Advance(profile.latency_us() - 1),
+                Action::Read,
+                Action::Advance(1),
+                Action::Read,
+            ]);
+            expected.push((seq, deadline, seq.to_be_bytes().to_vec()));
+            now = deadline;
+            seq += 1;
+        }
+    }
+    let Some(trace) = agree(
+        "timestamps_cross_twelve_rollovers_at_the_correct_deadlines",
+        profile,
+        &actions,
+    ) else {
+        return;
+    };
+    for step in trace.snapshots.chunks_exact(6) {
+        assert!(!step[2].ready, "packet became ready before its deadline");
+        assert!(step[4].ready, "packet not ready at its deadline");
+    }
+    let actual: Vec<_> = trace
+        .delivered
+        .into_iter()
+        .map(|packet| (packet.seq, packet.play_time_us, packet.payload))
+        .collect();
+    assert_eq!(actual, expected);
+}
+
 #[test]
 fn an_empty_window_rejection_without_tlpktdrop_keeps_the_receiver_open() {
     let profile = Profile {

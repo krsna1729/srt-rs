@@ -3986,7 +3986,7 @@ impl PeerTable {
                 };
                 let materialized = {
                     let buf = slot.bytes_mut();
-                    match entry.conn.poll_output_into(buf) {
+                    match entry.conn.poll_output_into_at(buf, now) {
                         Ok(Some(OutputInto::Datagram {
                             len,
                             class,
@@ -4324,7 +4324,7 @@ impl PeerTable {
                 };
                 let materialized = {
                     let buf = slot.bytes_mut();
-                    match connection.poll_output_into(buf) {
+                    match connection.poll_output_into_at(buf, now) {
                         Ok(Some(OutputInto::Datagram {
                             len,
                             class,

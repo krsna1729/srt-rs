@@ -325,8 +325,8 @@ impl SrtGroup {
         })
     }
 
-    /// How long a Backup member may hold unacknowledged data without hearing
-    /// from its peer before a connected standby takes over:
+    /// How long a Backup member may hold submitted DATA without an advancing
+    /// cumulative ACK before a connected standby takes over:
     /// `max(60 ms, 2·SRTT + 4·RTTVar)` from its own RTT estimate, as libsrt.
     pub fn backup_stability_timeout_micros(&self, member_id: u32) -> Option<u64> {
         let (srtt, rttvar) = self

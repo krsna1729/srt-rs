@@ -953,7 +953,7 @@ pub(crate) fn drain_connected_outputs<F>(
 where
     F: FnMut(&[Vec<u8>]) -> io::Result<usize>,
 {
-    let (work, budget_exhausted) = collect_output_work(conn, pending, budget)
+    let (work, budget_exhausted) = collect_output_work(conn, pending, now, budget)
         .map_err(|error| io::Error::other(error.to_string()))?;
     let report = OutputDrainReport {
         status: if budget_exhausted {
@@ -1020,9 +1020,13 @@ mod tests {
     fn exhausted_action_budget_does_not_collect_one_extra_output() {
         let mut conn = caller_with_output();
         let mut pending = VecDeque::new();
-        let (work, exhausted) =
-            collect_output_work(&mut conn, &mut pending, OutputDrainBudget::new(0, 1, 1024))
-                .expect("collection is infallible here");
+        let (work, exhausted) = collect_output_work(
+            &mut conn,
+            &mut pending,
+            Timestamp::default(),
+            OutputDrainBudget::new(0, 1, 1024),
+        )
+        .expect("collection is infallible here");
         assert!(work.is_empty());
         assert!(exhausted);
         assert!(

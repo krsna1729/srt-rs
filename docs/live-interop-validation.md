@@ -278,11 +278,11 @@ corresponding scenarios skip; the CI image explicitly requires bonding.
 
 The same selected matrix passed **18/18**, with no skips, on Linux x86-64.
 The Rust revision was `34a09ae9e1d30e43fce97bb419648cfb6f382850`.
-The peer was [Robotweax v0.3.7](https://github.com/Robotweax/srt/releases/tag/v0.3.7),
+The peer was [Robotweax v0.3.7](https://github.com/Robotweax/transport/releases/tag/v0.3.7),
 commit `9b5d629dd3da6e08508aa8f2cbe460c5e1fc1e69`, built with OpenSSL 3.5.5
 and `ENABLE_AEAD_API_PREVIEW=ON`.
 
-Build the CLI using the [tagged Robotweax recipe](https://github.com/Robotweax/srt/blob/v0.3.7/docs/srt-live-transmit.md)
+Build the CLI using the [tagged Robotweax recipe](https://github.com/Robotweax/transport/blob/v0.3.7/docs/srt-live-transmit.md)
 against that SDK and its pinned Haivision 1.5.7 CLI source. Put the resulting
 binary first on `PATH` as `srt-live-transmit` and its SDK library directory
 first on `LD_LIBRARY_PATH`. This run checked that `ldd` resolved `libsrt.so.0.3`
@@ -318,6 +318,42 @@ independent receiver: the second leg is answered by another mirror, so the
 caller rejects it with `SRT_REJ_GROUP`. libsrt 1.5.7 joins the existing
 mirror from either listener, so the fixture's earlier per-socket
 `srt_accept` passed only against Haivision.
+
+## Robotweax v0.5.2 live matrix
+
+Use [Robotweax Transport v0.5.2](https://github.com/Robotweax/transport/releases/tag/v0.5.2)
+at `0b8b60e12790be13a0065166e0e1c3eb26e15a38`, with OpenSSL, shared libraries
+and AEAD preview enabled. Build and install its SDK, then build its
+[tagged CLI recipe](https://github.com/Robotweax/transport/blob/v0.5.2/docs/srt-live-transmit.md)
+against that SDK and the pinned Haivision CLI source, not Haivision's library.
+Put the resulting CLI on `PATH` as `srt-live-transmit`. Set `sdk_lib` to the
+Robotweax SDK library directory, which contains `pkgconfig/robotweax-srt.pc`.
+
+```sh
+export LD_LIBRARY_PATH="$sdk_lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export PKG_CONFIG_PATH="$sdk_lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+export SRT_INTEROP_PKG_CONFIG=robotweax-srt
+export SRT_REQUIRE_INTEROP=1 SRT_REQUIRE_BONDING=1 SRT_REQUIRE_GCM=1
+ldd "$(command -v srt-live-transmit)" | grep -F "$sdk_lib/librobotweax-srt.so.0.5"
+cargo test --locked -p srt-bench --test libsrt_matrix -- \
+  --test-threads=1 --nocapture \
+  mandatory_caller_listener_wire_state_stats_teardown mandatory_encryption_passphrase_fail_closed \
+  mandatory_shutdown_and_reconnect_both_directions extended_gcm_ extended_tsbpd_ \
+  extended_tlpktdrop_ extended_loss_ extended_timestamp_wrap_ \
+  extended_broadcast_group_ extended_backup_group_ extended_encrypted_listener_sender_startup_
+```
+
+The selected C fixtures link against the Robotweax SDK; the test does not fall
+back to Haivision if SDK selection fails. Keep the system pkg-config search
+directories available for the SDK's OpenSSL dependency. The CLI has no File or bonding
+frontend: the C fixtures cover bonding separately and the selection excludes
+the cell that requires `srt-file-transmit`. Run the same selection with the
+Haivision v1.5.7 tools and `SRT_INTEROP_PKG_CONFIG=srt` against its isolated
+SDK for comparison. The live cases check idle Backup replay after either a
+forward-only or two-way path outage and encrypted listener startup at 200 ms
+simulated RTT with a deterministically dropped DATA datagram. They do not enable proprietary
+extensions. Repeated timestamp wraps are tested with a synthetic clock in the
+receiver differential below, not by running a live session for hours.
 
 ## Deterministic receiver differential
 

@@ -58,14 +58,16 @@ Every cell in this document and its assertions are labeled with one of:
 
 | Cell | Test | Semantics asserted | Classification |
 |---|---|---|---|
-| AES-GCM fail-closed gate | `libsrt_matrix::extended_gcm_interop_or_fail_closed_gate`; existing GCM tests | With AEAD libsrt: Rust GCM KMREQ observed, bidirectional GCM transfer byte-exact. Without AEAD: `SRT_REQUIRE_GCM=1` fails the cell; otherwise a GCM-required Rust caller still advertises GCM in KMREQ and must fail closed (never Connected, empty peer output) rather than downgrade. | SRT spec + srt-rs legacy-GCM/implementation limit |
+| AES-GCM fail-closed gate | `libsrt_matrix::extended_gcm_interop_or_fail_closed_gate`; existing GCM tests | With AEAD libsrt: Rust GCM KMREQ observed, GCM transfer byte-exact in both directions, and Rust sender/receiver DATA statistics match UDP datagram lengths including the 16-byte GCM tag. Without AEAD: `SRT_REQUIRE_GCM=1` fails the cell; otherwise a GCM-required Rust caller still advertises GCM in KMREQ and must fail closed (never Connected, empty peer output) rather than downgrade. | SRT spec + srt-rs legacy-GCM/implementation limit |
+| Encrypted listener startup under delay and loss | `libsrt_matrix::extended_encrypted_listener_sender_startup_under_delay_and_loss` | C listener sends as soon as it accepts. A proxy adds 100 ms one way in each direction and drops the first listener DATA datagram. Rust must connect and receive the exact payload; the proxy must observe retransmission. | SRT spec |
 | TSBPD delivery timing | `libsrt_matrix::extended_tsbpd_delivery_timing` | 300 ms negotiated receiver delay: first DataReceived occurs 150–1200 ms after wire DATA arrival, delivery times monotonic, stats report ≥300 ms negotiated delay. | SRT spec |
 | TLPKTDROP | `libsrt_matrix::extended_tlpktdrop_late_packet_semantics` | Proxy drops one sequence's every transmission; receiver reports loss + dropped, skips exactly that gap, delivers remaining ordered payload with visible +2 sequence gap. | SRT spec |
 | Loss, reorder, retransmit | `libsrt_matrix::extended_loss_reorder_retransmit_semantics` | Deterministic DATA drop + adjacent packet swap; libsrt retransmits with R flag observed, receiver reports lost/retransmitted/NAK, Rust ACK sequence progresses past its first value, output byte-exact and strictly sequence-ordered. | SRT spec |
-| Timestamp wrap/drift | `libsrt_matrix::extended_timestamp_wrap_semantics`; `receiver-differential` job | Proxy rewrites handshake/DATA timestamps across the 32-bit wrap; observed wire timestamps decrease at wrap, all payloads deliver in order with zero loss/drop. Clock-drift estimator equivalence is covered against pinned libsrt 1.5.7 by `crates/srt-libsrt-diff` (10,000 deterministic cases plus ASan/UBSan). | SRT spec |
+| Timestamp wrap/drift | `libsrt_matrix::extended_timestamp_wrap_semantics`; `receiver-differential` job | Proxy rewrites handshake/DATA timestamps across the 32-bit wrap; observed wire timestamps decrease at wrap, all payloads deliver in order with zero loss/drop. A pinned libsrt 1.5.7 receiver differential also checks exact deadlines, order, and payload over 12 synthetic rollovers. ACKACK-driven clock drift is not covered. | SRT spec |
 | Message + stream semantics | `libsrt_matrix::extended_message_and_stream_semantics`; existing max-payload and `send_message` cells | libsrt message-API caller sends three distinct messages → Rust preserves three message boundaries, message numbers advance, DATA positions are Single; Rust `send_message` fragments 2500 bytes into First/Last packets and libsrt reassembles one 2500-byte message. | SRT spec + srt-rs live-fragmentation extension |
 | Broadcast group | `libsrt_matrix::extended_broadcast_group_semantics`; existing broadcast cells | libsrt two-leg Broadcast group: wire GROUP type 1 echoed, two active legs, one logical deduplicated payload. | SRT spec (bonding) |
 | Backup group | `libsrt_matrix::extended_backup_group_semantics` (`fixtures/libsrt_backup_caller.c`) | libsrt two-leg Backup group: wire GROUP type 2 echoed, two legs with exactly one active and one standby, one logical payload delivered. | SRT spec (bonding) |
+| Backup replay during outage | `libsrt_matrix::extended_backup_group_idle_replay`, `extended_backup_group_forward_outage` | Cut both directions or just the forward direction on the active leg. The standby must replay the outstanding tail without another application write; the C listener receives the prefix and tail exactly once and in order. A deterministic protocol test verifies that a duplicate ACK and KEEPALIVE do not postpone replay, but an advancing ACK does. | SRT spec (bonding) |
 | Rendezvous | `libsrt_matrix::extended_rendezvous_handler_is_fail_closed` | Crafted WAVEAHAND fed to a Rust listener: state remains non-Connected and no response is emitted. | srt-rs implementation limit (unsupported) |
 | Flow-window bound | documented here; protocol unit tests pin `MAX_FLOW_WINDOW` clamping | 65,536 packets is an srt-rs implementation/resource limit, not an SRT wire limit. | srt-rs implementation limit |
 
@@ -91,6 +93,11 @@ collision/receiver-group identity. They are run unchanged.
 - Tests never fabricate a pass when a binary is absent: skip status is logged
   as `INTEROP_CELL cell=<id> status=skip reason=...`; pass as
   `INTEROP_CELL cell=<id> status=pass`.
+
+- `SRT_INTEROP_PKG_CONFIG` explicitly selects the SDK for matrix C fixtures,
+  with no fallback to system libsrt. See the
+  [Robotweax Transport recipe](live-interop-validation.md#robotweax-v052-live-matrix)
+  for matching CLI and fixture providers.
 
 ## CI structure
 
