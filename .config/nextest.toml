@@ -1,0 +1,6 @@
+# Scheduled Miri extended job (.github/workflows/ci.yml). Start the tests
+# that took 45+ min under Miri on run 52072376483 first, so a partition does
+# not start one of them after its other tests have finished.
+[[profile.miri-extended.overrides]]
+filter = 'test(/^srt_connection::tests::(libsrt_both_key_announcement_installs_both_receive_slots_|same_selector_replacement_after_connect_is_installed_|gcm_with_a_peer_at_srt_1_5_3_or_older_is_refused_in_both_roles$|late_initial_kmrsp_cannot_announce_connected_after_terminal_close$|default_aes256_gcm_and_explicit_legacy_ctr_exchange_data$)/)'
+priority = 100
