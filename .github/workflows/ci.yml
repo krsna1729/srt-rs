@@ -109,11 +109,11 @@ jobs:
     needs: quality
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
-    # Job time is bounded by the slowest single test, not the partition count:
-    # each real KM handshake runs 2048 PBKDF2 iterations per side under Miri.
-    # Looped encrypted-handshake tests are split per variant, so no single
-    # test approaches the limit. On run 50727489675 (nightly 2026-12-20), two
-    # looped tests were still running when the partition hit 180 minutes.
+    # Each real KM handshake runs 2048 PBKDF2 iterations per side under Miri,
+    # so a looped encrypted-handshake test is a long serial tail that more
+    # partitions cannot shorten. Those tests are split per variant. On run
+    # 50727489675 (nightly 2026-12-20), two looped tests were still running
+    # when partition 3 of 3 hit 180 minutes.
     timeout-minutes: 180
     strategy:
       fail-fast: false
