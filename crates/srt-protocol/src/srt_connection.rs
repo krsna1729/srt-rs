@@ -14919,13 +14919,7 @@ mod tests {
     fn libsrt_km_body(kk: u8, salt: [u8; 16], seks: &[&[u8]], cipher_mode: CipherMode) -> Vec<u8> {
         use aes_gcm::KeyInit;
         let key_len = seks[0].len();
-        let mut kek = vec![0u8; key_len];
-        pbkdf2::pbkdf2_hmac::<sha1::Sha1>(
-            KM_FIXTURE_PASSPHRASE.as_bytes(),
-            &salt[8..],
-            2048,
-            &mut kek,
-        );
+        let kek = libsrt_fixture_kek(salt, key_len);
         let plain = seks.concat();
         let mut wrapped = vec![0u8; plain.len() + 8];
         let wrapped_ok = match key_len {
@@ -14953,6 +14947,34 @@ mod tests {
         body
     }
 
+    /// The fixture KEK for `salt`, derived once per salt and key length on
+    /// each thread. Each derivation is 2048 PBKDF2 iterations, and tests
+    /// announce several KM bodies under one salt, which Miri pays for in
+    /// full every time.
+    fn libsrt_fixture_kek(salt: [u8; 16], key_len: usize) -> Vec<u8> {
+        thread_local! {
+            static KEKS: std::cell::RefCell<Vec<([u8; 16], Vec<u8>)>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        KEKS.with_borrow_mut(|keks| {
+            if let Some((_, kek)) = keks
+                .iter()
+                .find(|(cached, kek)| *cached == salt && kek.len() == key_len)
+            {
+                return kek.clone();
+            }
+            let mut kek = vec![0u8; key_len];
+            pbkdf2::pbkdf2_hmac::<sha1::Sha1>(
+                KM_FIXTURE_PASSPHRASE.as_bytes(),
+                &salt[8..],
+                2048,
+                &mut kek,
+            );
+            keks.push((salt, kek.clone()));
+            kek
+        })
+    }
+
     /// Whether `connection` decrypts what a sender keyed with `salt`/`sek`
     /// encrypted, when the DATA carries `flag` -- the same decrypt calls
     /// the DATA receive path makes.
@@ -14965,9 +14987,10 @@ mod tests {
         let crypto = connection.crypto.as_ref().expect("secured connection");
         let mode = crypto.cipher_mode();
         let key_length = KeyLength::from_len(sek.len()).expect("AES key");
-        let mut oracle =
-            CryptoContext::new_sender(KM_FIXTURE_PASSPHRASE, key_length, salt, sek, mode)
-                .expect("oracle sender");
+        // DATA encryption needs only the SEK and salt; a passphrase oracle
+        // would repeat the 2048-iteration PBKDF2 the handshake already ran.
+        let mut oracle = CryptoContext::data_oracle_for_test(key_length, salt, sek, mode)
+            .expect("oracle sender");
         let plaintext = b"key-material oracle payload".to_vec();
         let header = fixture_key(0x42);
         match mode {

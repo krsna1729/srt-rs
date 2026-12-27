@@ -1366,6 +1366,21 @@ impl CryptoContext {
         self.encrypted_packet_count = count;
     }
 
+    /// A DATA-only encryption context for test oracles: `sek` under `salt`
+    /// as the even key, built by the same `seeded` path as `new_sender`
+    /// but without its PBKDF2 run. The KEK is a zero placeholder, so the
+    /// context must never wrap or unwrap key material.
+    #[cfg(test)]
+    pub(crate) fn data_oracle_for_test(
+        key_length: KeyLength,
+        salt: [u8; 16],
+        sek: &[u8],
+        cipher_mode: CipherMode,
+    ) -> Result<Self, Error> {
+        let kek = Zeroizing::new(vec![0; key_length.len()]);
+        Self::seeded("", kek, salt, sek, KeyFlag::Even, key_length, cipher_mode)
+    }
+
     /// Force `current_key`'s cipher schedule out. No production path
     /// reaches this state -- transmit schedules are built only from
     /// validated local keys, and a peer's KM touches only the receive keys.
