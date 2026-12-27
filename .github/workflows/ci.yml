@@ -105,18 +105,20 @@ jobs:
           MIRIFLAGS: -Zmiri-tree-borrows
 
   miri-extended:
-    name: Miri extended (${{ matrix.partition }}/3)
+    name: Miri extended (${{ matrix.partition }}/4)
     needs: quality
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
-    # Keep all extended tests in three nextest partitions. On run 46262010376,
-    # partition 1 finished in 64 minutes, but partition 3 was still executing
-    # two encrypted-handshake cases at the 90-minute job limit.
+    # Job time is bounded by the slowest single test, not the partition count:
+    # each real KM handshake runs 2048 PBKDF2 iterations per side under Miri.
+    # Looped encrypted-handshake tests are split per variant, so no single
+    # test approaches the limit. On run 50727489675 (nightly 2026-12-20), two
+    # looped tests were still running when the partition hit 180 minutes.
     timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
-        partition: [1, 2, 3]
+        partition: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
@@ -128,7 +130,7 @@ jobs:
       - name: Miri test (full tail-recovery and handshake scale)
         run: >-
           cargo +nightly miri nextest run -p srt-proto --features miri-extended
-          --no-fail-fast --partition hash:${{ matrix.partition }}/3 srt_connection::tests
+          --no-fail-fast --partition hash:${{ matrix.partition }}/4 srt_connection::tests
         env:
           MIRIFLAGS: -Zmiri-tree-borrows
 

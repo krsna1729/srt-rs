@@ -15021,55 +15021,81 @@ mod tests {
         (caller, listener)
     }
 
-    /// KM-3: libsrt's ordinary refresh announces the current and the next
-    /// SEK in one KM message (KK = 3, even SEK first) under the unchanged
-    /// salt, then the switched-to key alone once the old one is retired.
+    // A real KM handshake derives its KEK via 2048 PBKDF2-HMAC-SHA1
+    // iterations (per the SRT spec) on each side, which dominates Miri time.
+    // These properties are unrelated to PBKDF2's iteration count, so default
+    // Miri skips them and the scheduled miri-extended job runs them. Each
+    // cipher variant is its own test so no single Miri test outlasts the job.
     #[test]
     #[cfg_attr(
         all(miri, not(feature = "miri-extended")),
-        ignore = "a real KM handshake derives its KEK via 2048 PBKDF2-HMAC-SHA1 iterations   \
-                  (per the SRT spec) on each side under Miri, which dominates this job's     \
-                  time; correctness is proven outside Miri, and this property is unrelated   \
-                  to PBKDF2's own iteration count. Run in the miri-extended scheduled job."
+        ignore = "real KM handshake"
     )]
-    fn libsrt_both_key_announcement_installs_both_receive_slots() {
-        for (cipher_mode, key_length) in [
-            (CipherMode::Ctr, KeyLength::Aes128),
-            (CipherMode::Ctr, KeyLength::Aes256),
-            (CipherMode::Gcm, KeyLength::Aes128),
-            (CipherMode::Gcm, KeyLength::Aes256),
-        ] {
-            let (_caller, mut listener) = quiet_encrypted_pair(cipher_mode, key_length);
-            let len = key_length.len();
-            let (current, next, after) = (
-                listener
-                    .crypto
-                    .as_ref()
-                    .unwrap()
-                    .key_state_for_test()
-                    .rx_even
-                    .unwrap()
-                    .0,
-                fixture_key_vec(0x6C, len),
-                fixture_key_vec(0x7E, len),
-            );
-            let salt = test_km_salt();
-            let now = Timestamp::from_micros(10_000_000);
+    fn libsrt_both_key_announcement_installs_both_receive_slots_ctr_aes128() {
+        assert_libsrt_both_key_announcement(CipherMode::Ctr, KeyLength::Aes128);
+    }
 
-            let even_to_odd = libsrt_km_body(0b11, salt, &[&current, &next], cipher_mode);
-            assert_eq!(even_to_odd.len(), 16 + 16 + 2 * len + 8);
-            feed_kmreq_expect_echo(&mut listener, &even_to_odd, now);
-            assert!(receives_under(&listener, KeyFlag::Even, salt, &current));
-            assert!(receives_under(&listener, KeyFlag::Odd, salt, &next));
+    #[test]
+    #[cfg_attr(
+        all(miri, not(feature = "miri-extended")),
+        ignore = "real KM handshake"
+    )]
+    fn libsrt_both_key_announcement_installs_both_receive_slots_ctr_aes256() {
+        assert_libsrt_both_key_announcement(CipherMode::Ctr, KeyLength::Aes256);
+    }
 
-            // After the switch: the odd key alone, then odd -> even.
-            let odd_only = libsrt_km_body(0b10, salt, &[&next], cipher_mode);
-            feed_kmreq_expect_echo(&mut listener, &odd_only, now.add_micros(1));
-            let odd_to_even = libsrt_km_body(0b11, salt, &[&after, &next], cipher_mode);
-            feed_kmreq_expect_echo(&mut listener, &odd_to_even, now.add_micros(2));
-            assert!(receives_under(&listener, KeyFlag::Even, salt, &after));
-            assert!(receives_under(&listener, KeyFlag::Odd, salt, &next));
-        }
+    #[test]
+    #[cfg_attr(
+        all(miri, not(feature = "miri-extended")),
+        ignore = "real KM handshake"
+    )]
+    fn libsrt_both_key_announcement_installs_both_receive_slots_gcm_aes128() {
+        assert_libsrt_both_key_announcement(CipherMode::Gcm, KeyLength::Aes128);
+    }
+
+    #[test]
+    #[cfg_attr(
+        all(miri, not(feature = "miri-extended")),
+        ignore = "real KM handshake"
+    )]
+    fn libsrt_both_key_announcement_installs_both_receive_slots_gcm_aes256() {
+        assert_libsrt_both_key_announcement(CipherMode::Gcm, KeyLength::Aes256);
+    }
+
+    /// KM-3: libsrt's ordinary refresh announces the current and the next
+    /// SEK in one KM message (KK = 3, even SEK first) under the unchanged
+    /// salt, then the switched-to key alone once the old one is retired.
+    fn assert_libsrt_both_key_announcement(cipher_mode: CipherMode, key_length: KeyLength) {
+        let (_caller, mut listener) = quiet_encrypted_pair(cipher_mode, key_length);
+        let len = key_length.len();
+        let (current, next, after) = (
+            listener
+                .crypto
+                .as_ref()
+                .unwrap()
+                .key_state_for_test()
+                .rx_even
+                .unwrap()
+                .0,
+            fixture_key_vec(0x6C, len),
+            fixture_key_vec(0x7E, len),
+        );
+        let salt = test_km_salt();
+        let now = Timestamp::from_micros(10_000_000);
+
+        let even_to_odd = libsrt_km_body(0b11, salt, &[&current, &next], cipher_mode);
+        assert_eq!(even_to_odd.len(), 16 + 16 + 2 * len + 8);
+        feed_kmreq_expect_echo(&mut listener, &even_to_odd, now);
+        assert!(receives_under(&listener, KeyFlag::Even, salt, &current));
+        assert!(receives_under(&listener, KeyFlag::Odd, salt, &next));
+
+        // After the switch: the odd key alone, then odd -> even.
+        let odd_only = libsrt_km_body(0b10, salt, &[&next], cipher_mode);
+        feed_kmreq_expect_echo(&mut listener, &odd_only, now.add_micros(1));
+        let odd_to_even = libsrt_km_body(0b11, salt, &[&after, &next], cipher_mode);
+        feed_kmreq_expect_echo(&mut listener, &odd_to_even, now.add_micros(2));
+        assert!(receives_under(&listener, KeyFlag::Even, salt, &after));
+        assert!(receives_under(&listener, KeyFlag::Odd, salt, &next));
     }
 
     /// KM-2: a peer's key announcement configures this side's receive
@@ -15150,35 +15176,43 @@ mod tests {
         );
     }
 
+    #[test]
+    #[cfg_attr(
+        all(miri, not(feature = "miri-extended")),
+        ignore = "real KM handshake"
+    )]
+    fn same_selector_replacement_after_connect_is_installed_ctr() {
+        assert_same_selector_replacement_in_both_roles(CipherMode::Ctr);
+    }
+
+    #[test]
+    #[cfg_attr(
+        all(miri, not(feature = "miri-extended")),
+        ignore = "real KM handshake"
+    )]
+    fn same_selector_replacement_after_connect_is_installed_gcm() {
+        assert_same_selector_replacement_in_both_roles(CipherMode::Gcm);
+    }
+
     /// KM-1: Robotweax replaces the handshake's even key right after
     /// establishment with independently generated material -- a new salt and
     /// SEK under the same selector (`prepare_bidirectional_sender`). libsrt
     /// installs a changed same-selector KM, salt included
     /// (`hcrypt_ctx_rx.c`); so does an SEK-only change.
-    #[test]
-    #[cfg_attr(
-        all(miri, not(feature = "miri-extended")),
-        ignore = "a real KM handshake derives its KEK via 2048 PBKDF2-HMAC-SHA1 iterations   \
-                  (per the SRT spec) on each side under Miri, which dominates this job's     \
-                  time; correctness is proven outside Miri, and this property is unrelated   \
-                  to PBKDF2's own iteration count. Run in the miri-extended scheduled job."
-    )]
-    fn same_selector_replacement_after_connect_is_installed() {
-        for cipher_mode in [CipherMode::Ctr, CipherMode::Gcm] {
-            for (salt, sek) in [
-                (fresh_salt(), fixture_key(0x7D)),
-                (test_km_salt(), fixture_key(0x7E)),
-            ] {
-                for caller_is_target in [true, false] {
-                    let (mut caller, mut listener) =
-                        quiet_encrypted_pair(cipher_mode, KeyLength::Aes128);
-                    let (target, peer) = if caller_is_target {
-                        (&mut caller, &mut listener)
-                    } else {
-                        (&mut listener, &mut caller)
-                    };
-                    assert_same_selector_replacement(target, peer, cipher_mode, salt, &sek);
-                }
+    fn assert_same_selector_replacement_in_both_roles(cipher_mode: CipherMode) {
+        for (salt, sek) in [
+            (fresh_salt(), fixture_key(0x7D)),
+            (test_km_salt(), fixture_key(0x7E)),
+        ] {
+            for caller_is_target in [true, false] {
+                let (mut caller, mut listener) =
+                    quiet_encrypted_pair(cipher_mode, KeyLength::Aes128);
+                let (target, peer) = if caller_is_target {
+                    (&mut caller, &mut listener)
+                } else {
+                    (&mut listener, &mut caller)
+                };
+                assert_same_selector_replacement(target, peer, cipher_mode, salt, &sek);
             }
         }
     }
