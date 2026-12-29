@@ -1,6 +1,22 @@
-# Scheduled Miri extended job (.github/workflows/ci.yml). Start the tests
-# that took 30+ min under Miri on run 52149528512 first, so a partition does
-# not start one of them after its other tests have finished.
+# Real-process suites. cargo test ran one test binary at a time, and each of
+# these binaries serializes its own tests with a mutex, so none of their tests
+# ever overlapped another test. nextest runs each test in its own process,
+# where that mutex serializes nothing; run each of these tests alone.
+[[profile.default.overrides]]
+filter = 'binary_id(srt-bench::bonded_smoke) | binary_id(srt-bench::libsrt_interop) | binary_id(srt-bench::libsrt_matrix)'
+threads-required = 'num-test-threads'
+
+# Miri jobs (.github/workflows/ci.yml). A partition takes at least its
+# longest test, so start the longest tests first: a partition must not start
+# one of them after its other tests have finished.
+
+# Miri ownership smoke: the tests that took 5+ min on run 52223715966.
+[[profile.miri-smoke.overrides]]
+filter = 'test(/^srt_connection::tests::(manual_key_refresh_enforces_group_replay_sequence_space|a_deferred_nak_proves_peer_activity_only_once_it_validates|a_large_ack_leaves_dropping_packets_to_the_continuation)$/)'
+priority = 100
+
+# Miri extended: the tests that took 15+ min on run 52223715966 or, after
+# the per-case splits, on run 52451776157.
 [[profile.miri-extended.overrides]]
-filter = 'test(/^srt_connection::tests::(same_selector_replacement_after_connect_is_installed_|gcm_with_a_peer_at_srt_1_5_3_or_older_is_refused_in_both_roles$|late_initial_kmrsp_cannot_announce_connected_after_terminal_close$|default_aes256_gcm_and_explicit_legacy_ctr_exchange_data$)/)'
+filter = 'test(/^srt_connection::tests::(same_selector_replacement_after_connect_is_installed_|libsrt_both_key_announcement_installs_both_receive_slots_(ctr|gcm)_aes256$|fresh_salt_kek_derivations_are_bounded_per_connection$|an_identical_current_kmreq_is_answered_without_reinstalling$|a_known_receive_key_cannot_change_selector_or_salt$|acknowledged_km_response_switches_|a_failed_unwrap_under_a_fresh_salt_leaves_every_key_untouched$|a_both_key_announcement_of_one_key_twice_is_refused$|a_reflected_transmit_key_is_not_installed_as_a_receive_key$|default_aes256_gcm_and_explicit_legacy_ctr_exchange_data_default_pair$)/)'
 priority = 100

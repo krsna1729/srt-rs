@@ -200,7 +200,7 @@ cargo xtask install-hooks   # sets core.hooksPath to .githooks
 The full CI suite and the fast pre-commit gate:
 
 ```sh
-cargo xtask ci              # everything CI runs (fmt, clippy, reportcard, doc, typos, test, deny, package)
+cargo xtask ci              # fmt, clippy, reportcard, doc, typos, test, loom, deny, package, fuzz-build
 cargo xtask precommit       # fast gate only (fmt, clippy, reportcard, doc, typos)
 ```
 
@@ -212,14 +212,15 @@ cargo xtask lint            # clippy --workspace -D warnings
 cargo xtask reportcard      # complexity ratchet and report (needs rust-code-analysis-cli)
 cargo xtask doc             # rustdoc -D warnings
 cargo xtask typos           # spellcheck (needs typos-cli)
-cargo xtask test            # cargo test --workspace
+cargo xtask test            # cargo nextest run --workspace, then doctests
+cargo xtask loom            # loom concurrency models
 cargo xtask deny            # cargo-deny: published + workspace policy
 cargo xtask package         # dry-run crate package
 cargo xtask geiger          # unsafe surface inventory (needs cargo-geiger)
 ```
 
 External tools (`typos-cli`, `cargo-deny`, `rust-code-analysis-cli`,
-`cargo-geiger`) are not
+`cargo-nextest`, `cargo-geiger`) are not
 auto-installed. If missing, xtask prints the exact `cargo install` command
 and fails.
 

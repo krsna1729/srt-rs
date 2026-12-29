@@ -45,8 +45,10 @@ jobs:
       - run: rustup component add rustfmt clippy
       - uses: taiki-e/install-action@v2
         with:
-          tool: typos-cli,cargo-audit@0.22.2,cargo-deny@0.20.2,rust-code-analysis-cli@0.0.25
-      - run: cargo xtask ci
+          tool: typos-cli,cargo-audit@0.22.2,cargo-deny@0.20.2,rust-code-analysis-cli@0.0.25,cargo-nextest
+      # `cargo xtask ci` without fuzz-build: Fuzz build and smoke builds every
+      # target. Loom stays here, in a required check.
+      - run: cargo xtask ci-quality
 
   msrv:
     name: Protocol MSRV 1.93
@@ -83,13 +85,13 @@ jobs:
       - run: go run github.com/zricethezav/gitleaks/v8@v8.30.1 git --no-banner --redact .
 
   miri:
-    name: Miri ownership smoke
+    name: Miri ownership smoke (${{ matrix.partition }}/2)
     needs: quality
     runs-on: ubuntu-24.04
     # Miri is ~1000x slower than native and hosted runners vary by ~2x for the
     # same commit, so the budget is set well above the observed worst case
     # rather than close to it: a timeout would report runner weather as a
-    # correctness failure. On push/PR this targets ~7-9 min: tests that drive
+    # correctness failure. On push/PR, tests that drive
     # hundreds of real protocol ticks (e.g. `FlightHarness`-based tail-recovery
     # coverage) are `#[cfg_attr(all(miri, not(feature = "miri-extended")),
     # ignore = ...)]`-marked, since that scale is already proven by the
@@ -99,7 +101,14 @@ jobs:
     # push.
     # nextest runs one Miri process per test, using every runner core.
     # `cargo miri test` interprets libtest's threads on one host thread.
+    # Two hash partitions, with the longest tests started first
+    # (`miri-smoke` profile in .config/nextest.toml), take about as long as
+    # the longest test (11 min on run 52223715966).
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        partition: [1, 2]
     steps:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
@@ -109,7 +118,10 @@ jobs:
         with:
           tool: cargo-nextest
       - name: Miri test (fast set)
-        run: cargo "+$MIRI_TOOLCHAIN" miri nextest run -p srt-proto srt_connection::tests
+        run: >-
+          cargo "+$MIRI_TOOLCHAIN" miri nextest run -p srt-proto
+          --profile miri-smoke --no-fail-fast --partition hash:${{ matrix.partition }}/2
+          srt_connection::tests
         env:
           MIRIFLAGS: -Zmiri-tree-borrows
 
@@ -120,9 +132,10 @@ jobs:
     runs-on: ubuntu-24.04
     # Each real KM handshake runs 2048 PBKDF2 iterations per side under Miri,
     # so looped encrypted-handshake tests are split per variant. A partition
-    # takes at least its longest test (49 min on run 52149528512). Eight hash
-    # partitions, with the longest tests started first (`miri-extended`
-    # profile in .config/nextest.toml), keep each near that floor.
+    # takes at least its longest test (21.5 min on run 52451776157, once the
+    # 30+ min tests were split per case). Eight hash partitions, with the
+    # longest tests started first (`miri-extended` profile in
+    # .config/nextest.toml), took 15-31 min on that run.
     timeout-minutes: 180
     strategy:
       fail-fast: false
@@ -236,8 +249,9 @@ jobs:
           build-args: |
             LIBSRT_REF=899348d8318eb9a3c5a5b6ec43c4a1114288773a
             LIBSRT_LABEL=v1.5.7
-          cache-from: type=gha,scope=libsrt-ci-mandatory-v1.5.7
-          cache-to: type=gha,mode=max,scope=libsrt-ci-mandatory-v1.5.7
+          # One cache scope per libsrt version, shared with interop-image.yml.
+          cache-from: type=gha,scope=libsrt-v1.5.7
+          cache-to: type=gha,mode=max,scope=libsrt-v1.5.7
       - name: Run mandatory conformance matrix in pinned libsrt container
         run: >-
           docker run --rm
@@ -274,8 +288,8 @@ jobs:
           build-args: |
             LIBSRT_REF=${{ matrix.ref }}
             LIBSRT_LABEL=${{ matrix.label }}
-          cache-from: type=gha,scope=libsrt-ci-full-${{ matrix.label }}
-          cache-to: type=gha,mode=max,scope=libsrt-ci-full-${{ matrix.label }}
+          cache-from: type=gha,scope=libsrt-${{ matrix.label }}
+          cache-to: type=gha,mode=max,scope=libsrt-${{ matrix.label }}
       - name: Run full conformance matrix in pinned libsrt container
         run: >-
           docker run --rm
