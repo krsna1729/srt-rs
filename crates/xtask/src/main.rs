@@ -83,10 +83,23 @@ const REPORTCARD: Step = Step {
     informational: false,
 };
 
+/// Every unit and integration test. nextest runs tests from all binaries
+/// together, up to one per core, instead of one binary at a time; it does
+/// not run doctests, so DOCTEST runs those.
 const TEST: Step = Step {
     name: "test",
     cmd: "cargo",
-    args: &["test", "--workspace", "--all-features"],
+    args: &["nextest", "run", "--workspace", "--all-features"],
+    env: &[],
+    tool: Some(("cargo-nextest", "cargo-nextest")),
+    cwd: None,
+    informational: false,
+};
+
+const DOCTEST: Step = Step {
+    name: "doctest",
+    cmd: "cargo",
+    args: &["test", "--workspace", "--all-features", "--doc"],
     env: &[],
     tool: None,
     cwd: None,
@@ -250,6 +263,20 @@ const LOOM: Step = Step {
 };
 
 const PRECOMMIT: &[&Step] = &[&FMT, &CLIPPY, &REPORTCARD, &DOC, &TYPOS];
+/// The CI quality job. Loom and the fuzz targets run in their own CI jobs.
+const CI_QUALITY: &[&Step] = &[
+    &FMT,
+    &CLIPPY,
+    &REPORTCARD,
+    &DOC,
+    &TYPOS,
+    &TEST,
+    &DOCTEST,
+    &AUDIT,
+    &DENY_PUBLISHED,
+    &DENY_WORKSPACE,
+    &PACKAGE,
+];
 const CI: &[&Step] = &[
     &FMT,
     &CLIPPY,
@@ -257,6 +284,7 @@ const CI: &[&Step] = &[
     &DOC,
     &TYPOS,
     &TEST,
+    &DOCTEST,
     &LOOM,
     &AUDIT,
     &DENY_PUBLISHED,
@@ -264,22 +292,34 @@ const CI: &[&Step] = &[
     &PACKAGE,
     &FUZZ_BUILD,
 ];
-fn main() -> ExitCode {
-    let arg = env::args().nth(1).unwrap_or_default();
-    match arg.as_str() {
+/// Commands that run one check step or a group of them.
+fn run_check(arg: &str) -> Option<ExitCode> {
+    Some(match arg {
         "fmt" => run_one(&FMT),
         "lint" => run_one(&CLIPPY),
         "doc" => run_one(&DOC),
         "typos" => run_one(&TYPOS),
-        "test" => run_one(&TEST),
+        "test" => run_group(&[&TEST, &DOCTEST]),
+        "loom" => run_one(&LOOM),
         "deny" => run_group(&[&DENY_PUBLISHED, &DENY_WORKSPACE]),
         "package" => run_one(&PACKAGE),
         "fuzz-build" => run_one(&FUZZ_BUILD),
         "geiger" => run_group(&[&GEIGER_PROTOCOL, &GEIGER_TRANSPORT, &GEIGER_LIFECYCLE]),
-        "reportcard" => reportcard::run(&env::args().skip(2).collect::<Vec<_>>()),
         "asan" => run_group(&[&ASAN_PROTOCOL, &ASAN_TRANSPORT]),
         "precommit" => run_group(PRECOMMIT),
         "ci" | "check-all" => run_group(CI),
+        "ci-quality" => run_group(CI_QUALITY),
+        _ => return None,
+    })
+}
+
+fn main() -> ExitCode {
+    let arg = env::args().nth(1).unwrap_or_default();
+    if let Some(code) = run_check(&arg) {
+        return code;
+    }
+    match arg.as_str() {
+        "reportcard" => reportcard::run(&env::args().skip(2).collect::<Vec<_>>()),
         "install-hooks" => install_hooks(),
         "pgo" => run_pgo(&env::args().skip(2).collect::<Vec<_>>()),
         "audit" => audit::run(&env::args().skip(2).collect::<Vec<_>>()),
@@ -293,7 +333,8 @@ fn main() -> ExitCode {
             eprintln!("  lint           clippy with -D warnings");
             eprintln!("  doc            rustdoc with -D warnings");
             eprintln!("  typos          spellcheck (needs typos-cli)");
-            eprintln!("  test           workspace tests");
+            eprintln!("  test           workspace tests (needs cargo-nextest) and doctests");
+            eprintln!("  loom           loom concurrency models");
             eprintln!("  deny           advisory and license audit (needs cargo-deny)");
             eprintln!("  package        dry-run package of srt-proto");
             eprintln!("  fuzz-build     compile fuzz targets (needs cargo-fuzz + nightly)");
@@ -303,6 +344,7 @@ fn main() -> ExitCode {
             eprintln!("  precommit      fast gate: fmt + clippy + reportcard + doc + typos");
             eprintln!("  ci             full gate: all checks + report card");
             eprintln!("  check-all      alias for ci");
+            eprintln!("  ci-quality     the CI quality job: ci without loom and fuzz-build");
             eprintln!("  install-hooks  set core.hooksPath to .githooks");
             eprintln!(
                 "  pgo            generate, build, or run benchmarks under x86-64-v3 PGO (--reuse-profile skips regen)"

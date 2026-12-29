@@ -78,8 +78,9 @@ jobs:
           build-args: |
             LIBSRT_REF=${{ matrix.ref }}
             LIBSRT_LABEL=${{ matrix.label }}
-          cache-from: type=gha,scope=libsrt-publish-validate-${{ matrix.label }}
-          cache-to: type=gha,mode=max,scope=libsrt-publish-validate-${{ matrix.label }}
+          # One cache scope per libsrt version, shared with ci.yml.
+          cache-from: type=gha,scope=libsrt-${{ matrix.label }}
+          cache-to: type=gha,mode=max,scope=libsrt-${{ matrix.label }}
       - run: >-
           docker run --rm
           --security-opt seccomp=unconfined
@@ -149,5 +150,5 @@ jobs:
           build-args: |
             LIBSRT_REF=${{ matrix.ref }}
             LIBSRT_LABEL=${{ matrix.label }}
-          cache-from: type=gha,scope=libsrt-publish-${{ matrix.label }}
-          cache-to: type=gha,mode=max,scope=libsrt-publish-${{ matrix.label }}
+          cache-from: type=gha,scope=libsrt-${{ matrix.label }}
+          cache-to: type=gha,mode=max,scope=libsrt-${{ matrix.label }}

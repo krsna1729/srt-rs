@@ -6833,17 +6833,96 @@ mod tests {
         assert_eq!(opts.cipher_mode, CipherMode::Gcm);
     }
 
-    /// Raw options default to AES-256-GCM. A default listener accepts a
-    /// legacy caller's CTR offer, with or without a key-length preference.
-    /// A caller can also explicitly offer AES-128-CTR to a legacy listener.
-    /// Verify negotiated crypto and DATA in both directions.
+    // Raw options default to AES-256-GCM. A default listener accepts a
+    // legacy caller's CTR offer, with or without a key-length preference.
+    // A caller can also explicitly offer AES-128-CTR to a legacy listener.
+    // Each case verifies negotiated crypto and DATA in both directions, in
+    // its own test so Miri runs the handshakes in parallel.
     #[test]
     #[cfg_attr(
         all(miri, not(feature = "miri-extended")),
-        ignore = "real KM handshakes derive a KEK via 2048 PBKDF2-HMAC-SHA1 iterations   \
-                  per side under Miri. Run in the miri-extended scheduled job."
+        ignore = "real KM handshake"
     )]
-    fn default_aes256_gcm_and_explicit_legacy_ctr_exchange_data() {
+    fn default_aes256_gcm_and_explicit_legacy_ctr_exchange_data_default_pair() {
+        assert_negotiated_session_exchanges_data(
+            default_crypto_options(1),
+            default_crypto_options(2),
+            (KeyLength::Aes256, CipherMode::Gcm),
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        all(miri, not(feature = "miri-extended")),
+        ignore = "real KM handshake"
+    )]
+    fn default_aes256_gcm_and_explicit_legacy_ctr_exchange_data_legacy_caller() {
+        assert_negotiated_session_exchanges_data(
+            legacy_ctr_options(1),
+            default_crypto_options(2),
+            (KeyLength::Aes256, CipherMode::Ctr),
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        all(miri, not(feature = "miri-extended")),
+        ignore = "real KM handshake"
+    )]
+    fn default_aes256_gcm_and_explicit_legacy_ctr_exchange_data_legacy_caller_chooses_length() {
+        assert_negotiated_session_exchanges_data(
+            legacy_ctr_options(1),
+            ConnectionOptions {
+                advertise_listener_key_length: false,
+                ..default_crypto_options(2)
+            },
+            (KeyLength::Aes128, CipherMode::Ctr),
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        all(miri, not(feature = "miri-extended")),
+        ignore = "real KM handshake"
+    )]
+    fn default_aes256_gcm_and_explicit_legacy_ctr_exchange_data_explicit_ctr_to_legacy_listener() {
+        assert_negotiated_session_exchanges_data(
+            explicit_ctr_options(1),
+            legacy_ctr_options(2),
+            (KeyLength::Aes128, CipherMode::Ctr),
+        );
+    }
+
+    fn default_crypto_options(socket_id: u32) -> ConnectionOptions {
+        ConnectionOptions {
+            socket_id,
+            syn_cookie: Some(7),
+            passphrase: Some(KM_FIXTURE_PASSPHRASE.to_owned()),
+            tsbpd_delay: 0,
+            ..ConnectionOptions::default()
+        }
+    }
+
+    fn explicit_ctr_options(socket_id: u32) -> ConnectionOptions {
+        ConnectionOptions {
+            key_length: KeyLength::Aes128,
+            cipher_mode: CipherMode::Ctr,
+            ..default_crypto_options(socket_id)
+        }
+    }
+
+    fn legacy_ctr_options(socket_id: u32) -> ConnectionOptions {
+        ConnectionOptions {
+            srt_version: LEGACY_GCM_MAX_SRT_VERSION,
+            ..explicit_ctr_options(socket_id)
+        }
+    }
+
+    fn assert_negotiated_session_exchanges_data(
+        caller_side: ConnectionOptions,
+        listener_side: ConnectionOptions,
+        negotiated: (KeyLength, CipherMode),
+    ) {
         fn assert_delivers(from: &mut SrtConnection, to: &mut SrtConnection, now: Timestamp) {
             const PAYLOAD: &[u8] = b"interoperable payload";
             while to.poll_event().is_some() {}
@@ -6862,47 +6941,16 @@ mod tests {
                 to.role
             );
         }
-        let options = |socket_id| ConnectionOptions {
-            socket_id,
-            syn_cookie: Some(7),
-            passphrase: Some(KM_FIXTURE_PASSPHRASE.to_owned()),
-            tsbpd_delay: 0,
-            ..ConnectionOptions::default()
-        };
-        let ctr = |socket_id| ConnectionOptions {
-            key_length: KeyLength::Aes128,
-            cipher_mode: CipherMode::Ctr,
-            ..options(socket_id)
-        };
-        let legacy = |socket_id| ConnectionOptions {
-            srt_version: LEGACY_GCM_MAX_SRT_VERSION,
-            ..ctr(socket_id)
-        };
-        let caller_chooses_length = ConnectionOptions {
-            advertise_listener_key_length: false,
-            ..options(2)
-        };
-        for (caller_side, listener_side, negotiated) in [
-            (options(1), options(2), (KeyLength::Aes256, CipherMode::Gcm)),
-            (legacy(1), options(2), (KeyLength::Aes256, CipherMode::Ctr)),
-            (
-                legacy(1),
-                caller_chooses_length,
-                (KeyLength::Aes128, CipherMode::Ctr),
-            ),
-            (ctr(1), legacy(2), (KeyLength::Aes128, CipherMode::Ctr)),
-        ] {
-            let mut caller = SrtConnection::new_caller(caller_side);
-            let mut listener = SrtConnection::new_listener(listener_side);
-            drive_handshake_to_connected(&mut caller, &mut listener);
-            for side in [&caller, &listener] {
-                let crypto = side.crypto.as_deref().expect("encrypted session");
-                assert_eq!((crypto.key_length(), crypto.cipher_mode()), negotiated);
-            }
-            let now = Timestamp::from_micros(100_000);
-            assert_delivers(&mut caller, &mut listener, now);
-            assert_delivers(&mut listener, &mut caller, now.add_micros(100_000));
+        let mut caller = SrtConnection::new_caller(caller_side);
+        let mut listener = SrtConnection::new_listener(listener_side);
+        drive_handshake_to_connected(&mut caller, &mut listener);
+        for side in [&caller, &listener] {
+            let crypto = side.crypto.as_deref().expect("encrypted session");
+            assert_eq!((crypto.key_length(), crypto.cipher_mode()), negotiated);
         }
+        let now = Timestamp::from_micros(100_000);
+        assert_delivers(&mut caller, &mut listener, now);
+        assert_delivers(&mut listener, &mut caller, now.add_micros(100_000));
     }
 
     #[test]
@@ -14423,27 +14471,31 @@ mod tests {
         }
     }
 
-    /// libsrt uses its legacy GCM layout with a peer at SRT 1.5.3 or older.
-    /// A GCM session whose peer advertises 0x010503 is refused in both
-    /// roles (listener: `SRT_REJ_CRYPTO`); 0x010504 connects and is
-    /// recorded as the peer version; CTR is unaffected.
+    // libsrt uses its legacy GCM layout with a peer at SRT 1.5.3 or older.
+    // A GCM session whose peer advertises 0x010503 is refused in both
+    // roles (listener: `SRT_REJ_CRYPTO`); 0x010504 connects and is
+    // recorded as the peer version; CTR is unaffected. One handshake per
+    // test, so Miri runs them in parallel.
+    fn srt_version_rewrite(version: Option<u32>) -> HandshakeRewrite {
+        let mut rewrite = HandshakeRewrite::mss(1500, IpFamily::V4);
+        rewrite.srt_version = version;
+        rewrite
+    }
+
     #[test]
     #[cfg_attr(
         all(miri, not(feature = "miri-extended")),
-        ignore = "constructs a real CryptoContext, deriving its KEK via 2048               \
-                  PBKDF2-HMAC-SHA1 iterations (per the SRT spec) under Miri; correctness    \
-                  is proven outside Miri, and this property is unrelated to PBKDF2's own    \
-                  iteration count. Run in the miri-extended scheduled job."
+        ignore = "real KM handshake"
     )]
-    fn gcm_with_a_peer_at_srt_1_5_3_or_older_is_refused_in_both_roles() {
-        let plain = HandshakeRewrite::mss(1500, IpFamily::V4);
-        let mut legacy = plain;
-        legacy.srt_version = Some(0x0001_0503);
-        let mut modern = plain;
-        modern.srt_version = Some(0x0001_0504);
-        let gcm = |id| cipher_options(id, CipherMode::Gcm);
-
-        let mut attempt = handshake_with_options(&legacy, &plain, gcm(1), gcm(2));
+    fn gcm_with_a_peer_at_srt_1_5_3_or_older_is_refused_in_both_roles_by_the_listener() {
+        let legacy = srt_version_rewrite(Some(0x0001_0503));
+        let plain = srt_version_rewrite(None);
+        let mut attempt = handshake_with_options(
+            &legacy,
+            &plain,
+            cipher_options(1, CipherMode::Gcm),
+            cipher_options(2, CipherMode::Gcm),
+        );
         let error = attempt.listener_result.expect_err("legacy GCM caller");
         assert_eq!(error.kind, crate::ErrorKind::HandshakeRejected);
         assert_eq!(
@@ -14451,21 +14503,60 @@ mod tests {
             Some(SRT_REJ_CRYPTO)
         );
         assert_ne!(attempt.listener.state(), ConnectionState::Connected);
+    }
 
-        let attempt = handshake_with_options(&plain, &legacy, gcm(1), gcm(2));
+    #[test]
+    #[cfg_attr(
+        all(miri, not(feature = "miri-extended")),
+        ignore = "real KM handshake"
+    )]
+    fn gcm_with_a_peer_at_srt_1_5_3_or_older_is_refused_in_both_roles_by_the_caller() {
+        let legacy = srt_version_rewrite(Some(0x0001_0503));
+        let plain = srt_version_rewrite(None);
+        let attempt = handshake_with_options(
+            &plain,
+            &legacy,
+            cipher_options(1, CipherMode::Gcm),
+            cipher_options(2, CipherMode::Gcm),
+        );
         attempt.listener_result.expect("listener accepts");
         let error = attempt.caller_result.expect_err("legacy GCM listener");
         assert_eq!(error.kind, crate::ErrorKind::HandshakeRejected);
         assert_ne!(attempt.caller.state(), ConnectionState::Connected);
+    }
 
-        let attempt = handshake_with_options(&modern, &modern, gcm(1), gcm(2));
+    #[test]
+    #[cfg_attr(
+        all(miri, not(feature = "miri-extended")),
+        ignore = "real KM handshake"
+    )]
+    fn gcm_with_a_peer_at_srt_1_5_3_or_older_is_refused_in_both_roles_1_5_4_connects() {
+        let modern = srt_version_rewrite(Some(0x0001_0504));
+        let attempt = handshake_with_options(
+            &modern,
+            &modern,
+            cipher_options(1, CipherMode::Gcm),
+            cipher_options(2, CipherMode::Gcm),
+        );
         attempt.listener_result.expect("1.5.4 caller");
         attempt.caller_result.expect("1.5.4 listener");
         assert_eq!(attempt.listener.peer_srt_version(), Some(0x0001_0504));
         assert_eq!(attempt.caller.peer_srt_version(), Some(0x0001_0504));
+    }
 
-        let ctr = |id| cipher_options(id, CipherMode::Ctr);
-        let attempt = handshake_with_options(&legacy, &legacy, ctr(1), ctr(2));
+    #[test]
+    #[cfg_attr(
+        all(miri, not(feature = "miri-extended")),
+        ignore = "real KM handshake"
+    )]
+    fn gcm_with_a_peer_at_srt_1_5_3_or_older_is_refused_in_both_roles_ctr_unaffected() {
+        let legacy = srt_version_rewrite(Some(0x0001_0503));
+        let attempt = handshake_with_options(
+            &legacy,
+            &legacy,
+            cipher_options(1, CipherMode::Ctr),
+            cipher_options(2, CipherMode::Ctr),
+        );
         attempt.listener_result.expect("legacy CTR caller");
         attempt.caller_result.expect("legacy CTR listener");
     }
@@ -15204,8 +15295,8 @@ mod tests {
         all(miri, not(feature = "miri-extended")),
         ignore = "real KM handshake"
     )]
-    fn same_selector_replacement_after_connect_is_installed_ctr() {
-        assert_same_selector_replacement_in_both_roles(CipherMode::Ctr);
+    fn same_selector_replacement_after_connect_is_installed_ctr_caller() {
+        assert_same_selector_replacement_in_role(CipherMode::Ctr, true);
     }
 
     #[test]
@@ -15213,8 +15304,26 @@ mod tests {
         all(miri, not(feature = "miri-extended")),
         ignore = "real KM handshake"
     )]
-    fn same_selector_replacement_after_connect_is_installed_gcm() {
-        assert_same_selector_replacement_in_both_roles(CipherMode::Gcm);
+    fn same_selector_replacement_after_connect_is_installed_ctr_listener() {
+        assert_same_selector_replacement_in_role(CipherMode::Ctr, false);
+    }
+
+    #[test]
+    #[cfg_attr(
+        all(miri, not(feature = "miri-extended")),
+        ignore = "real KM handshake"
+    )]
+    fn same_selector_replacement_after_connect_is_installed_gcm_caller() {
+        assert_same_selector_replacement_in_role(CipherMode::Gcm, true);
+    }
+
+    #[test]
+    #[cfg_attr(
+        all(miri, not(feature = "miri-extended")),
+        ignore = "real KM handshake"
+    )]
+    fn same_selector_replacement_after_connect_is_installed_gcm_listener() {
+        assert_same_selector_replacement_in_role(CipherMode::Gcm, false);
     }
 
     /// KM-1: Robotweax replaces the handshake's even key right after
@@ -15222,21 +15331,18 @@ mod tests {
     /// SEK under the same selector (`prepare_bidirectional_sender`). libsrt
     /// installs a changed same-selector KM, salt included
     /// (`hcrypt_ctx_rx.c`); so does an SEK-only change.
-    fn assert_same_selector_replacement_in_both_roles(cipher_mode: CipherMode) {
+    fn assert_same_selector_replacement_in_role(cipher_mode: CipherMode, caller_is_target: bool) {
         for (salt, sek) in [
             (fresh_salt(), fixture_key(0x7D)),
             (test_km_salt(), fixture_key(0x7E)),
         ] {
-            for caller_is_target in [true, false] {
-                let (mut caller, mut listener) =
-                    quiet_encrypted_pair(cipher_mode, KeyLength::Aes128);
-                let (target, peer) = if caller_is_target {
-                    (&mut caller, &mut listener)
-                } else {
-                    (&mut listener, &mut caller)
-                };
-                assert_same_selector_replacement(target, peer, cipher_mode, salt, &sek);
-            }
+            let (mut caller, mut listener) = quiet_encrypted_pair(cipher_mode, KeyLength::Aes128);
+            let (target, peer) = if caller_is_target {
+                (&mut caller, &mut listener)
+            } else {
+                (&mut listener, &mut caller)
+            };
+            assert_same_selector_replacement(target, peer, cipher_mode, salt, &sek);
         }
     }
 
@@ -15746,15 +15852,42 @@ mod tests {
     #[test]
     #[cfg_attr(
         all(miri, not(feature = "miri-extended")),
-        ignore = "real CTR/GCM handshakes"
+        ignore = "real CTR handshakes"
     )]
-    fn late_initial_kmrsp_cannot_announce_connected_after_terminal_close() {
-        for mode in [CipherMode::Ctr, CipherMode::Gcm] {
-            for listener_side in [false, true] {
-                for peer_shutdown in [false, true] {
-                    assert_late_initial_kmrsp_after_close(mode, listener_side, peer_shutdown);
-                }
-            }
+    fn late_initial_kmrsp_cannot_announce_connected_after_terminal_close_ctr_caller() {
+        assert_late_initial_kmrsp_after_either_close(CipherMode::Ctr, false);
+    }
+
+    #[test]
+    #[cfg_attr(
+        all(miri, not(feature = "miri-extended")),
+        ignore = "real CTR handshakes"
+    )]
+    fn late_initial_kmrsp_cannot_announce_connected_after_terminal_close_ctr_listener() {
+        assert_late_initial_kmrsp_after_either_close(CipherMode::Ctr, true);
+    }
+
+    #[test]
+    #[cfg_attr(
+        all(miri, not(feature = "miri-extended")),
+        ignore = "real GCM handshakes"
+    )]
+    fn late_initial_kmrsp_cannot_announce_connected_after_terminal_close_gcm_caller() {
+        assert_late_initial_kmrsp_after_either_close(CipherMode::Gcm, false);
+    }
+
+    #[test]
+    #[cfg_attr(
+        all(miri, not(feature = "miri-extended")),
+        ignore = "real GCM handshakes"
+    )]
+    fn late_initial_kmrsp_cannot_announce_connected_after_terminal_close_gcm_listener() {
+        assert_late_initial_kmrsp_after_either_close(CipherMode::Gcm, true);
+    }
+
+    fn assert_late_initial_kmrsp_after_either_close(mode: CipherMode, listener_side: bool) {
+        for peer_shutdown in [false, true] {
+            assert_late_initial_kmrsp_after_close(mode, listener_side, peer_shutdown);
         }
     }
 
