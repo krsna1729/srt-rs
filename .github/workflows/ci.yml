@@ -132,10 +132,10 @@ jobs:
     runs-on: ubuntu-24.04
     # Each real KM handshake runs 2048 PBKDF2 iterations per side under Miri,
     # so looped encrypted-handshake tests are split per variant. A partition
-    # takes at least its longest test (about 20 min once the 30+ min tests
-    # were split per case). Eight hash partitions, with the longest tests
-    # started first (`miri-extended` profile in .config/nextest.toml), keep
-    # each near that floor.
+    # takes at least its longest test (21.5 min on run 52451776157, once the
+    # 30+ min tests were split per case). Eight hash partitions, with the
+    # longest tests started first (`miri-extended` profile in
+    # .config/nextest.toml), took 15-31 min on that run.
     timeout-minutes: 180
     strategy:
       fail-fast: false
