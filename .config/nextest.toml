@@ -1,3 +1,11 @@
+# Real-process suites. cargo test ran one test binary at a time, and each of
+# these binaries serializes its own tests with a mutex, so none of their tests
+# ever overlapped another test. nextest runs each test in its own process,
+# where that mutex serializes nothing; run each of these tests alone.
+[[profile.default.overrides]]
+filter = 'binary_id(srt-bench::bonded_smoke) | binary_id(srt-bench::libsrt_interop) | binary_id(srt-bench::libsrt_matrix)'
+threads-required = 'num-test-threads'
+
 # Miri jobs (.github/workflows/ci.yml). A partition takes at least its
 # longest test, so start the longest tests first: a partition must not start
 # one of them after its other tests have finished. Times are from scheduled

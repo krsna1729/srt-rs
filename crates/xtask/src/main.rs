@@ -263,7 +263,7 @@ const LOOM: Step = Step {
 };
 
 const PRECOMMIT: &[&Step] = &[&FMT, &CLIPPY, &REPORTCARD, &DOC, &TYPOS];
-/// The CI quality job. Loom and the fuzz targets run in their own CI jobs.
+/// The CI quality job. The fuzz targets build in their own CI job.
 const CI_QUALITY: &[&Step] = &[
     &FMT,
     &CLIPPY,
@@ -272,6 +272,7 @@ const CI_QUALITY: &[&Step] = &[
     &TYPOS,
     &TEST,
     &DOCTEST,
+    &LOOM,
     &AUDIT,
     &DENY_PUBLISHED,
     &DENY_WORKSPACE,
@@ -344,7 +345,7 @@ fn main() -> ExitCode {
             eprintln!("  precommit      fast gate: fmt + clippy + reportcard + doc + typos");
             eprintln!("  ci             full gate: all checks + report card");
             eprintln!("  check-all      alias for ci");
-            eprintln!("  ci-quality     the CI quality job: ci without loom and fuzz-build");
+            eprintln!("  ci-quality     the CI quality job: ci without fuzz-build");
             eprintln!("  install-hooks  set core.hooksPath to .githooks");
             eprintln!(
                 "  pgo            generate, build, or run benchmarks under x86-64-v3 PGO (--reuse-profile skips regen)"

@@ -7,8 +7,10 @@ use std::time::Duration;
 // cargo test's default runner runs #[test] fns in this file concurrently on
 // separate threads. Each one spawns real bench-binary child processes that
 // do real protocol handshakes over real loopback sockets. Serialize just this
-// file's three tests rather than a blunt `--test-threads=1` for the whole
+// file's tests rather than a blunt `--test-threads=1` for the whole
 // workspace, which would also slow down every fast, unrelated test elsewhere.
+// Under nextest, which runs each test in its own process, .config/nextest.toml
+// runs each of these tests alone instead.
 static SERIAL: Mutex<()> = Mutex::new(());
 
 fn free_port() -> u16 {

@@ -46,19 +46,9 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: typos-cli,cargo-audit@0.22.2,cargo-deny@0.20.2,rust-code-analysis-cli@0.0.25,cargo-nextest
-      # `cargo xtask ci` without loom (job below) and fuzz-build (Fuzz build
-      # and smoke builds every target).
+      # `cargo xtask ci` without fuzz-build: Fuzz build and smoke builds every
+      # target. Loom stays here, in a required check.
       - run: cargo xtask ci-quality
-
-  loom:
-    name: Loom models
-    needs: quality
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo xtask loom
 
   msrv:
     name: Protocol MSRV 1.93
@@ -101,7 +91,7 @@ jobs:
     # Miri is ~1000x slower than native and hosted runners vary by ~2x for the
     # same commit, so the budget is set well above the observed worst case
     # rather than close to it: a timeout would report runner weather as a
-    # correctness failure. On push/PR this targets ~7-9 min: tests that drive
+    # correctness failure. On push/PR, tests that drive
     # hundreds of real protocol ticks (e.g. `FlightHarness`-based tail-recovery
     # coverage) are `#[cfg_attr(all(miri, not(feature = "miri-extended")),
     # ignore = ...)]`-marked, since that scale is already proven by the
